@@ -1,4 +1,4 @@
-# modules/drt_single.py
+import os
 import numpy as np
 import pandas as pd
 from PyQt6.QtWidgets import QWidget, QFileDialog, QHBoxLayout
@@ -27,9 +27,6 @@ class ModDrtSingle(QWidget):
         self.ctrl_panel = ControlPanel()
         main_layout.addWidget(self.ctrl_panel)
         
-        # ==========================================
-        # 核心交互路由控制链路
-        # ==========================================
         self.ctrl_panel.load_requested.connect(self._handle_data_load)
         self.ctrl_panel.run_inversion_requested.connect(self._start_inversion)
         self.ctrl_panel.export_config_requested.connect(self._export_config)
@@ -37,7 +34,6 @@ class ModDrtSingle(QWidget):
         self.ctrl_panel.axis_update_requested.connect(self._refresh_plot)
         self.plot_panel.dd_view.currentTextChanged.connect(self._refresh_plot)
         
-        # 真实挂载后处理计算线程
         self.ctrl_panel.run_peak_requested.connect(self._start_peak_deconv)
         self.ctrl_panel.run_kk_requested.connect(self._start_kk_check)
 
@@ -82,7 +78,7 @@ class ModDrtSingle(QWidget):
             self.data_state.freq = f_vec
             self.data_state.Z_exp = Z
             
-            self.log_ready.emit(f"✅ 成功加载单组阻抗谱: {file_path.split('/')[-1]} ({len(f_vec)} 个数据点)")
+            self.log_ready.emit(f"✅ 成功加载单组阻抗谱: {os.path.basename(file_path)} ({len(f_vec)} 个数据点)")
             self.ctrl_panel.enable_processing(True)
             self.ctrl_panel.enable_post_processing(False)
             self.plot_panel.dd_view.setCurrentText('Nyquist Plot (EIS Data)')
@@ -165,7 +161,7 @@ class ModDrtSingle(QWidget):
             self, "Export Config", "DRT_Parameters.txt", "Text Files (*.txt)"
         )
         if file_path: 
-            self.log_ready.emit(f"✅ 当前配置参数已导出到: {file_path.split('/')[-1]}")
+            self.log_ready.emit(f"✅ 当前配置参数已导出到: {os.path.basename(file_path)}")
 
     def _export_report(self):
         file_path, _ = QFileDialog.getSaveFileName(
@@ -189,7 +185,7 @@ class ModDrtSingle(QWidget):
                     })
                     df_drt.to_excel(writer, sheet_name='DRT_Distribution', index=False)
                     
-            self.log_ready.emit(f"✅ 完整分析报告生成成功: {file_path.split('/')[-1]}")
+            self.log_ready.emit(f"✅ 完整分析报告生成成功: {os.path.basename(file_path)}")
         except Exception as e:
             self.log_ready.emit(f"❌ 报告导出失败: {e}")
 

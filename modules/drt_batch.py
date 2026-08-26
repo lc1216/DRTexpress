@@ -1,4 +1,3 @@
-# modules/drt_batch.py
 import os
 import sys
 import numpy as np
@@ -185,14 +184,11 @@ class ModDrtBatch(QWidget):
         left_layout.addWidget(grp_drt)
         left_layout.addStretch()
         
-        # ==========================================
-        # 右侧独立集成单视窗组件 (精简紧凑型控制面板)
-        # ==========================================
+        # 右侧独立集成单视窗组件
         right_layout = QVBoxLayout(self.plot_panel)
         right_layout.setContentsMargins(10, 10, 10, 10)
         right_layout.setSpacing(8)
         
-        # 精简格栅化布局控制台
         grid_ctrl = QGridLayout()
         grid_ctrl.setVerticalSpacing(6)
         grid_ctrl.setHorizontalSpacing(10)
@@ -242,7 +238,7 @@ class ModDrtBatch(QWidget):
         self._update_render_style_options("EIS Data Overlay")
 
     def _update_render_style_options(self, view_text):
-        """动态更新显示选项：实现 EIS 与 DRT 特有表现形态的精准阻断分流"""
+        """动态更新显示选项"""
         self.dd_render_style.blockSignals(True)
         self.dd_render_style.clear()
         if view_text == "EIS Data Overlay":
@@ -253,11 +249,12 @@ class ModDrtBatch(QWidget):
         self._render_current_view()
 
     def _apply_scientific_grid(self, ax, title, xlabel, ylabel, is_3d=False):
+        """应用学术规范网格（已修复 3D 模式下的 spines 访问异常）"""
         ax.grid(True, which='major', color='gray', linestyle='--', linewidth=0.8, alpha=0.5)
         if not is_3d:
             ax.grid(True, which='minor', color='gray', linestyle=':', linewidth=0.5, alpha=0.2)
-        for spine in ax.spines.values():
-            spine.set_linewidth(1.0)
+            for spine in ax.spines.values():
+                spine.set_linewidth(1.0)
         ax.set_title(title, fontweight='bold')
         ax.set_xlabel(xlabel, fontweight='bold')
         ax.set_ylabel(ylabel, fontweight='bold')
@@ -356,8 +353,8 @@ class ModDrtBatch(QWidget):
         success_count = 0
         for fp in self.raw_files:
             try:
-                try: data = np.loadtxt(fp)
-                except: data = np.loadtxt(fp, delimiter=',')
+                try: data = np.loadtxt(fp, comments=('#', '%'))
+                except: data = np.loadtxt(fp, delimiter=',', comments=('#', '%'))
                     
                 if data.ndim == 2 and data.shape[1] >= 3:
                     base_name = os.path.splitext(os.path.basename(fp))[0]
@@ -381,7 +378,7 @@ class ModDrtBatch(QWidget):
         self._update_render_style_options("DRT Results Overlay")
 
     def _render_current_view(self):
-        """核心渲染引擎：颜色渐变严格依据曲线文件编号的归一化路由(idx / total_lines)"""
+        """核心渲染引擎"""
         self.fig.clear()
         
         current_mode = self.dd_panel_view.currentText()
@@ -391,9 +388,6 @@ class ModDrtBatch(QWidget):
         if not style: return 
 
         if current_mode == "EIS Data Overlay":
-            # ==========================================
-            # 1. EIS 原始数据渲染流
-            # ==========================================
             pre_dir = self.edit_pre_dir.text()
             if not os.path.exists(pre_dir):
                 self.ax = self.fig.add_subplot(111)
@@ -414,7 +408,6 @@ class ModDrtBatch(QWidget):
             total_lines = len(files)
 
             if "3D Waterfall Point-Line" in style and total_lines >= 3:
-                # 选项 A：真正的 3D 瀑布点线图 (颜色按文件编号由蓝到红渐变，每条线自身颜色统一)
                 self.fig.subplots_adjust(left=0.05, right=0.95, top=0.95, bottom=0.05)
                 self.ax = self.fig.add_subplot(111, projection='3d')
                 
@@ -422,12 +415,10 @@ class ModDrtBatch(QWidget):
                     try:
                         data = np.loadtxt(os.path.join(pre_dir, fname), delimiter=',' if fname.endswith('.csv') else None)
                         v = {0:data[:,0], 1:data[:,1], 2:data[:,2], 3:np.hypot(data[:,1], data[:,2]), 4:np.degrees(np.arctan2(data[:,2], data[:,1])), 5:-data[:,2]}
-                        
-                        # === 核心修改：色彩映射完全由曲线的编号 idx 归一化决定 ===
                         line_color = plt.get_cmap(cmap_key)(idx / max(1, total_lines - 1))
                         
                         x_data = v[x_idx]
-                        y_data = np.full_like(x_data, idx)  # Y轴代表曲线编号
+                        y_data = np.full_like(x_data, idx)
                         z_data = v[y_idx]
                         
                         self.ax.plot(x_data, y_data, z_data, linestyle='-', marker='o', 
@@ -437,7 +428,6 @@ class ModDrtBatch(QWidget):
                 self.ax.set_zlabel(y_label, fontweight='bold')
                 self._apply_scientific_grid(self.ax, f"EIS 3D Waterfall Profile ({total_lines} lines)", x_label, "Batch Process Index", is_3d=True)
             else:
-                # 选项 B：平面曲线 (2D叠图，颜色仍按编号 idx 从蓝到红渐变)
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)
                 self.ax = self.fig.add_subplot(111)
                 
@@ -445,8 +435,6 @@ class ModDrtBatch(QWidget):
                     try:
                         data = np.loadtxt(os.path.join(pre_dir, fname), delimiter=',' if fname.endswith('.csv') else None)
                         v = {0:data[:,0], 1:data[:,1], 2:data[:,2], 3:np.hypot(data[:,1], data[:,2]), 4:np.degrees(np.arctan2(data[:,2], data[:,1])), 5:-data[:,2]}
-                        
-                        # === 核心修改：色彩映射完全由曲线的编号 idx 归一化决定 ===
                         line_color = plt.get_cmap(cmap_key)(idx / max(1, total_lines - 1))
                         
                         self.ax.plot(v[x_idx], v[y_idx], '-', color=line_color, linewidth=1.5, alpha=0.8)
@@ -459,9 +447,6 @@ class ModDrtBatch(QWidget):
             self.canvas.draw()
             
         else: 
-            # ==========================================
-            # 2. DRT 结果谱图渲染流
-            # ==========================================
             drt_dir = self.edit_drt_dir.text()
             if not os.path.exists(drt_dir):
                 self.ax = self.fig.add_subplot(111)
@@ -500,17 +485,14 @@ class ModDrtBatch(QWidget):
             self.ax = self.fig.add_subplot(111)
 
             if "Plane Curve" in style:
-                # 样式 1：平面曲线 (颜色完全按编号从蓝到红渐变)
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)
                 for idx, mat in enumerate(all_data):
-                    # === 核心修改：色彩映射完全由曲线的编号 idx 归一化决定 ===
                     line_color = plt.get_cmap(cmap_key)(idx / max(1, valid_files_count - 1))
                     self.ax.plot(mat[:, x_idx], mat[:, y_idx], '-', color=line_color, linewidth=1.5, alpha=0.8)
                 if x_idx < 2: self.ax.set_xscale('log')
                 self._apply_scientific_grid(self.ax, f"DRT Plane Curves ({valid_files_count} lines)", x_label, y_label)
                 
             elif "2D Map" in style:
-                # 样式 2：二维图 (等高线云图，颜色本身代表 Gamma 强度，其纵轴自然表现为编号扩展)
                 self.fig.subplots_adjust(left=0.15, right=0.82, top=0.92, bottom=0.15)
                 
                 z_matrix = np.zeros((valid_files_count, len(x_vec)))
@@ -530,7 +512,6 @@ class ModDrtBatch(QWidget):
                 self._apply_scientific_grid(self.ax, f"DRT 2D Contour Map", x_label, "Batch Process Sequence Index")
                 
             elif "Ridge Plot" in style:
-                # 样式 3：3D 悬浮山脉图 (每座山脊拥有一致颜色，且颜色随编号 idx 从蓝到红演变)
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)
                 
                 max_peak = np.max([np.max(m[:, y_idx]) for m in all_data]) if len(all_data) > 0 else 1.0
@@ -540,8 +521,6 @@ class ModDrtBatch(QWidget):
                     mat = all_data[idx]
                     y_base = idx * vertical_spacing
                     y_wave = mat[:, y_idx] + y_base
-                    
-                    # === 核心修改：色彩映射完全由曲线的编号 idx 归一化决定 ===
                     line_color = plt.get_cmap(cmap_key)(idx / max(1, valid_files_count - 1))
                     
                     self.ax.fill_between(mat[:, x_idx], y_base, y_wave, facecolor=line_color, edgecolor='whitesmoke', linewidth=0.3, alpha=0.85, zorder=idx)

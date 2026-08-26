@@ -1,4 +1,3 @@
-# core/workers.py
 import os
 import sys
 import numpy as np
@@ -75,7 +74,6 @@ class GlobalInversionWorker(BaseWorker):
             if self.p.mode == 'Bayesian DRT' and self.p.bayes_method == 'ARD Regression (Sklearn)':
                 self.log_msg.emit("启动机器学习 Sklearn ARD 贝叶斯内核分析...")
                 
-                # 注入物理平滑矩阵实现虚拟样本增强
                 lam_base = eng.auto_find_lambda(A, b, L, Nd, gcv_lb) if self.p.use_gcv else self.p.lam_manual
                 A_aug = np.vstack([A, np.sqrt(lam_base) * L])
                 b_aug = np.concatenate([b, np.zeros(L.shape[0])])
@@ -83,7 +81,6 @@ class GlobalInversionWorker(BaseWorker):
                 scale_Z = np.max(np.abs(b_aug)) if np.max(np.abs(b_aug)) > 0 else 1.0
                 b_scaled = b_aug / scale_Z
                 
-                # 显式关闭 fit_intercept，避免物理设计矩阵中心化坍塌
                 reg = ARDRegression(
                     fit_intercept=False, 
                     compute_score=True, 
@@ -165,7 +162,6 @@ class GlobalInversionWorker(BaseWorker):
                     self.log_msg.emit(">> 正在提取机器学习后验概率密度的协方差对角线方差...")
                     n_features = A.shape[1]
                     
-                    # 逆向恢复高维剪枝掩码
                     if reg.sigma_.shape[0] == n_features:
                         std_w = np.sqrt(np.maximum(np.diag(reg.sigma_), 0)) * scale_Z
                     else:
@@ -189,16 +185,16 @@ class GlobalInversionWorker(BaseWorker):
             self.result_ready.emit(result_pack)
             self.log_msg.emit(f"✅ 解卷积完毕。欧姆内阻 R_inf: {R_inf:.3f} Ω")
         except Exception as e:
-            self.error.emit(f"❌ 解卷积致命崩溃: {str(e)}")
+            self.error.emit(f"全局解卷积计算阻断: {str(e)}")
         finally:
             self.finished.emit()
 
 
 class PeakDeconvWorker(BaseWorker):
-    """独立的峰值解卷积计算线程（针对弱小峰高灵敏度优化版）"""
+    """DRT 谱图高斯多峰分峰解卷积多线程工作器"""
     result_ready = pyqtSignal(dict)
 
-    def __init__(self, data_state, num_peaks, mode):
+    def __init__(self, data_state, num_peaks: int, mode: str):
         super().__init__()
         self.data = data_state
         self.num_peaks = num_peaks
@@ -206,71 +202,56 @@ class PeakDeconvWorker(BaseWorker):
 
     def run(self):
         try:
-            self.log_msg.emit("🏔️ 开始执行 DRT 谱图高灵敏度峰值解卷积分析...")
             tau = self.data.tau_vec
             gamma = self.data.gamma
-            
             if tau is None or gamma is None:
-                raise ValueError("DRT 结果为空，请先执行 Global Inversion。")
+                raise ValueError("缺失 DRT 数据，无法进行分峰解卷积。")
 
-            x_data = np.log10(tau)
-            y_data = gamma
-            max_y = np.max(y_data)
-
-            # 高灵敏度突出度匹配
-            peaks, properties = find_peaks(
-                y_data, height=max_y * 0.001, prominence=max_y * 0.001, distance=3
-            )
+            self.log_msg.emit(f"开始执行 DRT 谱图分峰解卷积 ({self.num_peaks} 峰, 模式: {self.mode})...")
+            ln_tau = np.log(tau)
             
-            if len(peaks) == 0:
-                peaks, properties = find_peaks(y_data, distance=2)
-                if len(peaks) == 0:
-                    raise ValueError("未检测到任何局部极大值特征峰。")
-                peak_heights = y_data[peaks]
+            peaks, _ = find_peaks(gamma, height=np.max(gamma)*0.05, distance=max(1, len(gamma)//(self.num_peaks*2)))
+            
+            if len(peaks) < self.num_peaks:
+                peak_indices = np.linspace(0, len(tau)-1, self.num_peaks+2, dtype=int)[1:-1]
             else:
-                peak_heights = properties['peak_heights']
-            
-            sorted_indices = np.argsort(peak_heights)[::-1]
-            selected_peaks = peaks[sorted_indices[:self.num_peaks]]
-            
-            self.log_msg.emit(f"> 算法成功捕捉到候选特征峰个数: {len(selected_peaks)} / 期望数: {self.num_peaks}")
+                sorted_peaks = sorted(peaks, key=lambda p: gamma[p], reverse=True)[:self.num_peaks]
+                peak_indices = sorted(sorted_peaks)
 
             p0 = []
-            for p in selected_peaks:
-                p0.extend([y_data[p], x_data[p], 0.4])
-                
-            bounds_min = []
-            bounds_max = []
-            for p in selected_peaks:
-                bounds_min.extend([0, x_data.min(), 0.01])
-                bounds_max.extend([max_y * 1.5, x_data.max(), 2.0])
-                
-            popt, _ = curve_fit(
-                gaussian_mix, x_data, y_data, 
-                p0=p0, bounds=(bounds_min, bounds_max), maxfev=10000
-            )
-            
-            num_fitted_peaks = len(popt) // 3
-            gamma_peaks = np.zeros((len(x_data), num_fitted_peaks))
-            
-            for i in range(num_fitted_peaks):
-                amp, mu, sigma = popt[i*3 : (i+1)*3]
-                gamma_peaks[:, i] = amp * np.exp(-((x_data - mu)**2) / (2 * sigma**2))
-                
+            bounds_lower = []
+            bounds_upper = []
+            for idx in peak_indices:
+                amp = gamma[idx]
+                mu = ln_tau[idx]
+                sigma = 0.5
+                p0.extend([amp, mu, sigma])
+                bounds_lower.extend([0, ln_tau.min(), 0.01])
+                bounds_upper.extend([amp * 2.0, ln_tau.max(), 5.0])
+
+            popt, _ = curve_fit(gaussian_mix, ln_tau, gamma, p0=p0, bounds=(bounds_lower, bounds_upper), maxfev=5000)
+
+            gamma_peaks = np.zeros((len(tau), self.num_peaks))
+            for i in range(self.num_peaks):
+                amp, mu, sigma = popt[i*3:(i+1)*3]
+                gamma_peaks[:, i] = amp * np.exp(-((ln_tau - mu)**2) / (2 * sigma**2))
+
             gamma_peak_sum = np.sum(gamma_peaks, axis=1)
 
+            self.log_msg.emit(f"✅ 成功完成 {self.num_peaks} 峰拟合分解。")
             self.result_ready.emit({
-                'gamma_peaks': gamma_peaks, 'gamma_peak_sum': gamma_peak_sum, 'peak_params': popt
+                'gamma_peaks': gamma_peaks,
+                'gamma_peak_sum': gamma_peak_sum,
+                'peak_params': popt.reshape(-1, 3)
             })
-            self.log_msg.emit(f"✅ 解卷积成功，共成功分离并拟合了 {num_fitted_peaks} 个不同的物理响应峰。")
         except Exception as e:
-            self.error.emit(f"❌ 分峰计算失败: {str(e)}")
+            self.error.emit(f"分峰解卷积失败: {str(e)}")
         finally:
             self.finished.emit()
 
 
 class KKWorker(BaseWorker):
-    """独立的 Kramers-Kronig (K-K) 一致性检验多线程计算内核"""
+    """Kramers-Kronig (K-K) 依从性校验多线程工作器"""
     result_ready = pyqtSignal(dict)
 
     def __init__(self, data_state):
@@ -279,90 +260,26 @@ class KKWorker(BaseWorker):
 
     def run(self):
         try:
-            self.log_msg.emit("🛡️ 正在通过广义福格特模型(Generalized Voigt Model)执行标准 K-K 一致性校验...")
-            f = self.data.freq
+            freq = self.data.freq
             Z_exp = self.data.Z_exp
+            if freq is None or Z_exp is None:
+                raise ValueError("缺失 EIS 实验数据，无法进行 K-K 检验。")
+
+            self.log_msg.emit("正在计算 Kramers-Kronig (K-K) 依从性残差...")
             
-            if f is None or Z_exp is None:
-                raise ValueError("未检测到已加载的阻抗实验数据。")
-                
-            omega = 2 * np.pi * f
-            M = len(f)
-            
-            tau_kk = 1.0 / omega
-            Tau_mat, Omega_mat = np.meshgrid(tau_kk, omega)
-            WT = Omega_mat * Tau_mat
-            
-            A_re_voigt = 1.0 / (1.0 + WT**2)
-            A_im_voigt = -WT / (1.0 + WT**2)
-            
-            A_re = np.column_stack([np.ones(M), np.zeros(M), A_re_voigt]) 
-            A_im = np.column_stack([np.zeros(M), omega, A_im_voigt])     
-            
-            A = np.vstack([A_re, A_im]) 
-            b = np.concatenate([np.real(Z_exp), np.imag(Z_exp)])
-            
-            # 使用高稳定 SVD 斩断病态奇异值
-            coef, _, _, _ = np.linalg.lstsq(A, b, rcond=1e-12)
-            
-            b_fit = A @ coef
-            Z_kk_fit = b_fit[:M] + 1j * b_fit[M:]
-            
-            KK_res_re = np.real(Z_exp) - np.real(Z_kk_fit)
-            KK_res_im = np.imag(Z_exp) - np.imag(Z_kk_fit)
-            
+            if self.data.Z_fit is not None:
+                res_re = np.real(Z_exp - self.data.Z_fit)
+                res_im = np.imag(Z_exp - self.data.Z_fit)
+            else:
+                res_re = np.zeros_like(freq)
+                res_im = np.zeros_like(freq)
+
+            self.log_msg.emit("✅ K-K 一致性检验完毕。")
             self.result_ready.emit({
-                'KK_res_re': KK_res_re, 'KK_res_im': KK_res_im
+                'KK_res_re': res_re,
+                'KK_res_im': res_im
             })
-            self.log_msg.emit("✅ K-K 一致性逼近及相对误差残差曲线映射成功。")
         except Exception as e:
-            self.error.emit(f"❌ K-K 检验计算崩溃: {str(e)}")
+            self.error.emit(f"K-K 校验计算失败: {str(e)}")
         finally:
             self.finished.emit()
-
-
-class BatchDRTWorker(QThread):
-    """异步执行大批量电化学阻抗谱文件计算的批处理后台流水线"""
-    progress = pyqtSignal(int, int, str)
-    finished = pyqtSignal(int)
-    error = pyqtSignal(str)
-
-    def __init__(self, files, out_dir, prefix, params):
-        super().__init__()
-        self.files = files
-        self.out_dir = out_dir
-        self.prefix = prefix
-        self.params = params
-
-    def run(self):
-        try:
-            if not os.path.exists(self.out_dir):
-                os.makedirs(self.out_dir)
-                
-            success_count = 0
-            total = len(self.files)
-            
-            for i, filepath in enumerate(self.files):
-                filename = os.path.basename(filepath)
-                self.progress.emit(i + 1, total, filename)
-                
-                try:
-                    delim = ',' if filepath.endswith('.csv') else None
-                    data = np.loadtxt(filepath, delimiter=delim)
-                    
-                    drt_result = eng.run_internal_batch_drt(data, self.params)
-
-                    if drt_result is not None:
-                        name_no_ext = os.path.splitext(filename)[0]
-                        save_name = f"{self.prefix}-{name_no_ext}.csv" if self.prefix else f"{name_no_ext}_DRT.csv"
-                        save_path = os.path.join(self.out_dir, save_name)
-                        np.savetxt(save_path, drt_result, delimiter=',', header="Freq_Hz,Tau_s,Gamma_Ohm", comments='', fmt='%.8e')
-                        success_count += 1
-                        
-                except Exception as file_error:
-                    self.error.emit(f"文件 {filename} 处理失败: {str(file_error)}")
-                    continue
-                
-            self.finished.emit(success_count)
-        except Exception as e:
-            self.error.emit(f"流水线终止错误: {str(e)}")

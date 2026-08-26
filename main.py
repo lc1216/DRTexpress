@@ -1,15 +1,12 @@
-# main.py
 import sys
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
                              QVBoxLayout, QStackedWidget, QTextEdit, QSplitter, QLabel, QComboBox)
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont
 
-# 全方位动态挂载解耦路由
 from modules.drt_single import ModDrtSingle
 from modules.drt_batch import ModDrtBatch
 from modules.chi_macro import ModChiMacro
-# 【已修复】严格遵循非 global 命名规范，导入 settings 模块
 from modules.settings import ModSettings
 
 class WorkstationPlatform(QMainWindow):
@@ -19,7 +16,6 @@ class WorkstationPlatform(QMainWindow):
         self.resize(1350, 880)
         self.module_cache = {}
         
-        # 【已修复】改用 ModSettings 的静态主题编译算子，完美初始化前沿海洋电化学(ocean)蓝色主题
         initial_qss = ModSettings.get_theme_qss("ocean", "Arial", 11)
         self._apply_global_theme(initial_qss, "Arial", 11)
         
@@ -34,7 +30,6 @@ class WorkstationPlatform(QMainWindow):
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(10)
         
-        # 左侧边模块切换控制面板
         sidebar = QWidget()
         sidebar.setMinimumWidth(380); sidebar.setMaximumWidth(450)
         sidebar_layout = QVBoxLayout(sidebar)
@@ -47,10 +42,9 @@ class WorkstationPlatform(QMainWindow):
         self.nav_combo = QComboBox()
         self.nav_combo.setStyleSheet("font-size: 13px; font-weight: bold; padding: 5px;")
         
-        # 【已修复】路由完全对齐新类名 ModSettings
         self.routes = [
             ("🔍 Advanced Single DRT Analysis", ModDrtSingle),
-            ("⚡ EIS-DRT Batch Pipeline Pipeline", ModDrtBatch),
+            ("⚡ EIS-DRT Batch Pipeline", ModDrtBatch),
             ("📄 CHI Smart Macro Generator", ModChiMacro),
             ("⚙️ Global UI Settings", ModSettings)
         ]
@@ -75,7 +69,6 @@ class WorkstationPlatform(QMainWindow):
         self.txt_log.setText("> Workstation framework fully decoupled. Standard core active.")
         sidebar_layout.addWidget(self.txt_log)
         
-        # 右侧独立的高性能数据渲染栈
         self.stack_plots = QStackedWidget()
         
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -97,7 +90,6 @@ class WorkstationPlatform(QMainWindow):
             
             if hasattr(instance, 'log_ready'):
                 instance.log_ready.connect(self.log_msg)
-            # 【已修复】将旧的 theme_updated 信号监听修改为匹配 settings.py 真实的 theme_changed 信号
             if "Global UI Settings" in route_name and hasattr(instance, 'theme_changed'):
                 instance.theme_changed.connect(self._apply_global_theme)
                 
@@ -108,7 +100,6 @@ class WorkstationPlatform(QMainWindow):
         self.stack_controls.setCurrentWidget(self.module_cache[index])
         self.stack_plots.setCurrentWidget(self.module_cache[index].plot_panel)
 
-    # 【已修复】修改接收参数签名，完美适配 theme_changed 发射的 (qss, font_family, font_size) 多元控制参数
     def _apply_global_theme(self, qss: str, font_family: str, font_size: int):
         app = QApplication.instance()
         if app:
