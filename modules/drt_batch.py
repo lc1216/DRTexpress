@@ -249,7 +249,7 @@ class ModDrtBatch(QWidget):
         self._render_current_view()
 
     def _apply_scientific_grid(self, ax, title, xlabel, ylabel, is_3d=False):
-        """应用学术规范网格（已修复 3D 模式下的 spines 访问异常）"""
+        """应用学术规范网格"""
         ax.grid(True, which='major', color='gray', linestyle='--', linewidth=0.8, alpha=0.5)
         if not is_3d:
             ax.grid(True, which='minor', color='gray', linestyle=':', linewidth=0.5, alpha=0.2)
@@ -299,6 +299,7 @@ class ModDrtBatch(QWidget):
             QMessageBox.critical(self, "Parse Error", f"Failed to parse config file: {e}")
 
     def get_active_parameters(self) -> dict:
+        """解析实时计算参数并同步映射至 core/math_engine.py"""
         if self.drt_params:
             return self.drt_params
 
@@ -312,22 +313,26 @@ class ModDrtBatch(QWidget):
 
         if single_mod and hasattr(single_mod, 'ctrl_panel'):
             ui = single_mod.ctrl_panel
+            if hasattr(ui, 'get_params') and callable(ui.get_params):
+                return ui.get_params()
+            
             return {
-                'Use_GCV': ui.cb_gcv.isChecked(),
-                'Manual_Lambda': ui.spin_lam.value(),
-                'Grid_Density': ui.spin_density.value(),
-                'Tau_Ext': ui.spin_tau_ext.value(),
+                'Use_GCV': ui.cb_gcv.isChecked() if hasattr(ui, 'cb_gcv') else True,
+                'Manual_Lambda': ui.spin_lam.value() if hasattr(ui, 'spin_lam') else 0.001,
+                'Grid_Density': ui.spin_density.value() if hasattr(ui, 'spin_density') else 20,
+                'Tau_Ext': ui.spin_tau_ext.value() if hasattr(ui, 'spin_tau_ext') else 1000.0,
                 'Use_Edge': ui.cb_edge.isChecked() if hasattr(ui, 'cb_edge') else True,
-                'Data_Used': ui.dd_data.currentText(),
-                'Reg_Kernel': ui.dd_kernel.currentText() if hasattr(ui, 'dd_kernel') else 'Standard L2',
-                'Sparsity_Alpha': ui.spin_alpha.value() if hasattr(ui, 'spin_alpha') else 0.15,
-                'Deriv_Order': ui.dd_deriv.currentText() if hasattr(ui, 'dd_deriv') else '2nd-order'
+                'L1_Ratio': ui.spin_l1.value() if hasattr(ui, 'spin_l1') else (ui.spin_alpha.value() if hasattr(ui, 'spin_alpha') else 0.0),
+                'Use_RBF': ui.cb_rbf.isChecked() if hasattr(ui, 'cb_rbf') else True,
+                'Use_L0': ui.cb_l0.isChecked() if hasattr(ui, 'cb_l0') else True,
+                'Use_C0': ui.cb_c0.isChecked() if hasattr(ui, 'cb_c0') else False,
+                'Data_Used': ui.dd_data.currentText() if hasattr(ui, 'dd_data') else 'Combined Re-Im Data'
             }
         else:
             return {
                 'Use_GCV': True, 'Manual_Lambda': 0.001, 'Grid_Density': 20, 'Tau_Ext': 1000.0,
-                'Use_Edge': True, 'Data_Used': 'Combined Re-Im Data', 'Reg_Kernel': 'Standard L2',
-                'Sparsity_Alpha': 0.15, 'Deriv_Order': '2nd-order'
+                'Use_Edge': True, 'L1_Ratio': 0.0, 'Use_RBF': True, 'Use_L0': True, 'Use_C0': False,
+                'Data_Used': 'Combined Re-Im Data'
             }
 
     def _handle_load_files(self):

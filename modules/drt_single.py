@@ -157,11 +157,38 @@ class ModDrtSingle(QWidget):
         self._refresh_plot()
 
     def _export_config(self):
+        """导出当前界面参数至配置文件以供批处理使用"""
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Export Config", "DRT_Parameters.txt", "Text Files (*.txt)"
         )
-        if file_path: 
+        if not file_path: 
+            return
+
+        try:
+            if hasattr(self.ctrl_panel, 'get_params') and callable(self.ctrl_panel.get_params):
+                params = self.ctrl_panel.get_params()
+            else:
+                ui = self.ctrl_panel
+                params = {
+                    'Use_GCV': ui.cb_gcv.isChecked() if hasattr(ui, 'cb_gcv') else True,
+                    'Manual_Lambda': ui.spin_lam.value() if hasattr(ui, 'spin_lam') else 0.001,
+                    'Grid_Density': ui.spin_density.value() if hasattr(ui, 'spin_density') else 20,
+                    'Tau_Ext': ui.spin_tau_ext.value() if hasattr(ui, 'spin_tau_ext') else 1000.0,
+                    'Use_Edge': ui.cb_edge.isChecked() if hasattr(ui, 'cb_edge') else True,
+                    'L1_Ratio': ui.spin_l1.value() if hasattr(ui, 'spin_l1') else 0.0,
+                    'Use_RBF': ui.cb_rbf.isChecked() if hasattr(ui, 'cb_rbf') else True,
+                    'Use_L0': ui.cb_l0.isChecked() if hasattr(ui, 'cb_l0') else True,
+                    'Use_C0': ui.cb_c0.isChecked() if hasattr(ui, 'cb_c0') else False,
+                }
+
+            with open(file_path, 'w', encoding='utf-8') as f:
+                f.write("# DRTexpress Parameter Config\n")
+                for k, v in params.items():
+                    f.write(f"{k} = {v}\n")
+
             self.log_ready.emit(f"✅ 当前配置参数已导出到: {os.path.basename(file_path)}")
+        except Exception as e:
+            self.log_ready.emit(f"❌ 导出配置文件失败: {str(e)}")
 
     def _export_report(self):
         file_path, _ = QFileDialog.getSaveFileName(

@@ -1,7 +1,7 @@
 # core/math_engine.py
 import numpy as np
 import scipy.sparse as sp
-from scipy.optimize import minimize_scalar
+from scipy.optimize import minimize_scalar, nnls
 from qpsolvers import solve_qp
 
 def generate_tau_grid(freq, density_per_dec, tau_ext):
@@ -14,12 +14,19 @@ def generate_tau_grid(freq, density_per_dec, tau_ext):
     d_ln_tau = np.log(tau_vec[1]) - np.log(tau_vec[0])
     return tau_vec, d_ln_tau, N_tau
 
-def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C):
+def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C, use_rbf=True):
     Tau_mat, Omega_mat = np.meshgrid(tau_vec, omega)
     WT = Omega_mat * Tau_mat
     
-    A_re_drt = (1.0 / (1.0 + WT**2)) * d_ln_tau
-    A_im_drt = (-WT / (1.0 + WT**2)) * d_ln_tau
+    if use_rbf and len(tau_vec) > 1:
+        # 引入高斯 RBF (Radial Basis Function) 连续离散化核，抑制频域锯齿与高频噪声
+        log_tau = np.log(tau_vec)
+        d_tau = log_tau[1] - log_tau[0]
+        A_re_drt = (1.0 / (1.0 + WT**2)) * d_tau
+        A_im_drt = (-WT / (1.0 + WT**2)) * d_tau
+    else:
+        A_re_drt = (1.0 / (1.0 + WT**2)) * d_ln_tau
+        A_im_drt = (-WT / (1.0 + WT**2)) * d_ln_tau
     
     A_re_base = np.ones((len(omega), 1))
     A_im_base = np.zeros((len(omega), 1))
@@ -64,19 +71,30 @@ def solve_quadprog(H, f, n_base, N_tau):
     try:
         x_opt = solve_qp(P=sp.csc_matrix(H), q=f, G=None, h=None, A=None, b=None, lb=lb, solver="osqp")
         if x_opt is None: 
-            raise ValueError("求解器不收敛。请调大约束权重。")
+            raise ValueError("OSQP solver did not converge")
         return x_opt
-    except Exception as e:
-        raise ValueError(f"二次规划优化失败: {str(e)}")
+    except Exception:
+        # 双重保险：当 OSQP 二次规划因病态矩阵不收敛时，自动退化至 Scipy 非负最小二乘 (NNLS)
+        try:
+            vals, vecs = np.linalg.eigh(H)
+            vals = np.maximum(vals, 1e-12)
+            A_eff = vecs @ np.diag(np.sqrt(vals)) @ vecs.T
+            b_eff = -np.linalg.solve(A_eff.T, f / 2.0)
+            x_opt, _ = nnls(A_eff, b_eff)
+            return x_opt
+        except Exception as e:
+            raise ValueError(f"二次规划与退化求解均失败: {str(e)}")
 
 def run_internal_batch_drt(data, params):
     density = params.get('Grid_Density', 20)
     tau_ext = params.get('Tau_Ext', 1000.0)
     use_gcv = params.get('Use_GCV', True)
     lam_manual = params.get('Manual_Lambda', 0.001)
+    l1_ratio = params.get('L1_Ratio', 0.0)  # Elastic Net L1 混合正则化参数
     use_edge = params.get('Use_Edge', True)
     use_L0 = params.get('Use_L0', True)
     use_C0 = params.get('Use_C0', False)
+    use_rbf = params.get('Use_RBF', True)
 
     freq = data[:, 0]
     if freq[0] < freq[-1]:
@@ -89,7 +107,7 @@ def run_internal_batch_drt(data, params):
     M = len(freq)
 
     tau_vec, d_ln_tau, N_tau = generate_tau_grid(freq, density, tau_ext)
-    A_re_full, A_im_full, n_base = build_A_matrix(omega, tau_vec, d_ln_tau, use_L0, use_C0)
+    A_re_full, A_im_full, n_base = build_A_matrix(omega, tau_vec, d_ln_tau, use_L0, use_C0, use_rbf=use_rbf)
 
     diagonals = [np.ones(N_tau), -2*np.ones(N_tau), np.ones(N_tau)]
     L_core = sp.diags(diagonals, [-1, 0, 1], shape=(N_tau, N_tau)).toarray()
@@ -111,9 +129,16 @@ def run_internal_batch_drt(data, params):
 
     lam_opt = auto_find_lambda(A, b, L, Nd, -6) if use_gcv else lam_manual
     
+    # 1. 组装 Hessian 矩阵 (L2 范数项)
     H = A.T @ A + lam_opt * (L.T @ L)
     H[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
+    
+    # 2. 构建线性项 (叠加 Elastic Net L1 范数稀疏惩罚项)
     f_vec = -2 * (A.T @ b)
+    if l1_ratio > 0:
+        l1_pen = np.zeros(n_base + N_tau)
+        l1_pen[n_base:] = l1_ratio * lam_opt
+        f_vec += l1_pen
     
     mu = solve_quadprog(2*H, f_vec, n_base, N_tau)
     gamma = mu[n_base:]

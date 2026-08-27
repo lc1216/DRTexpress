@@ -2,11 +2,57 @@
 import numpy as np
 from PyQt6.QtWidgets import (QWidget, QGridLayout, QPushButton, QComboBox, 
                              QCheckBox, QLabel, QTextEdit, QHBoxLayout, 
-                             QVBoxLayout, QGroupBox, QSpinBox, QDoubleSpinBox, QLineEdit)
+                             QVBoxLayout, QGroupBox, QSpinBox, QDoubleSpinBox, 
+                             QLineEdit, QAbstractSpinBox)
 from PyQt6.QtCore import pyqtSignal, Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from core.models import DRTParameters
+
+# 绿底白色对号与纯数值输入框（无上下按键）的 QSS 样式表
+PANEL_QSS = """
+QCheckBox {
+    color: #1F2937;
+    font-weight: 500;
+    spacing: 6px;
+}
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border: 1.5px solid #6B7280;
+    border-radius: 3px;
+    background-color: #FFFFFF;
+}
+QCheckBox::indicator:hover {
+    border-color: #10B981;
+}
+QCheckBox::indicator:checked {
+    background-color: #10B981;
+    border: 1.5px solid #059669;
+    image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'><path d='M2 6l3 3 5-5' stroke='white' stroke-width='2' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+}
+QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit {
+    padding: 3px 5px;
+    border: 1px solid #CBD5E1;
+    border-radius: 4px;
+    background-color: #FFFFFF;
+    color: #0F172A;
+}
+QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QLineEdit:focus {
+    border: 1.5px solid #10B981;
+}
+/* 隐藏数值输入框的上下调节微调按键 */
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
+    width: 0px;
+    height: 0px;
+    border: none;
+}
+QSpinBox::up-arrow, QSpinBox::down-arrow,
+QDoubleSpinBox::up-arrow, QDoubleSpinBox::down-arrow {
+    image: none;
+}
+"""
 
 class ControlPanel(QWidget):
     """单次高级分析的可视化控制面板类"""
@@ -20,14 +66,22 @@ class ControlPanel(QWidget):
 
     def __init__(self):
         super().__init__()
+        self.setStyleSheet(PANEL_QSS)
         self._init_ui()
+        self._remove_spin_buttons()  # 取消所有数值框的上下按键
         self._connect_signals()
         self._toggle_dynamic_ui()
 
+    def _remove_spin_buttons(self):
+        """批量去除所有 SpinBox 的上下按键并设为居中纯数值输入"""
+        for spin in self.findChildren((QSpinBox, QDoubleSpinBox)):
+            spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(10)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
 
         # 1. 数据输入区域
         self.btn_load = QPushButton("📂 1. Load EIS Data")
@@ -38,10 +92,14 @@ class ControlPanel(QWidget):
         # 2. 物理与算法网格参数配置
         grp_params = QGroupBox("Core Configuration")
         grid = QGridLayout(grp_params)
-        grid.setSpacing(8)
+        grid.setContentsMargins(6, 8, 6, 8)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
 
         row = 0
         hb_lc = QHBoxLayout()
+        hb_lc.setContentsMargins(0, 0, 0, 0)
+        hb_lc.setSpacing(10)
         self.cb_L0 = QCheckBox("Fit Inductance (L0)"); self.cb_L0.setChecked(True)
         self.cb_C0 = QCheckBox("Fit Capacitance (C0)")
         hb_lc.addWidget(self.cb_L0); hb_lc.addWidget(self.cb_C0)
@@ -68,47 +126,49 @@ class ControlPanel(QWidget):
         grid.addWidget(self.dd_bayes_method, row, 1); row += 1
 
         self.wg_ard_params = QWidget()
-        hb_ard = QHBoxLayout(self.wg_ard_params); hb_ard.setContentsMargins(0,0,0,0)
+        hb_ard = QHBoxLayout(self.wg_ard_params); hb_ard.setContentsMargins(0, 0, 0, 0); hb_ard.setSpacing(4)
         hb_ard.addWidget(QLabel("Max Iter:"))
-        self.spin_ard_iter = QSpinBox(); self.spin_ard_iter.setRange(10, 1000); self.spin_ard_iter.setValue(300)
+        self.spin_ard_iter = QSpinBox(); self.spin_ard_iter.setRange(10, 1000); self.spin_ard_iter.setValue(300); self.spin_ard_iter.setMaximumWidth(55)
         hb_ard.addWidget(self.spin_ard_iter)
         hb_ard.addWidget(QLabel("Tol:"))
-        self.spin_ard_tol = QDoubleSpinBox(); self.spin_ard_tol.setDecimals(4); self.spin_ard_tol.setValue(0.001)
+        self.spin_ard_tol = QDoubleSpinBox(); self.spin_ard_tol.setDecimals(4); self.spin_ard_tol.setValue(0.001); self.spin_ard_tol.setMaximumWidth(60)
         hb_ard.addWidget(self.spin_ard_tol)
         grid.addWidget(self.wg_ard_params, row, 0, 1, 2); row += 1
 
         self.wg_reg_kernel = QWidget()
-        hb_rk = QHBoxLayout(self.wg_reg_kernel); hb_rk.setContentsMargins(0,0,0,0)
+        hb_rk = QHBoxLayout(self.wg_reg_kernel); hb_rk.setContentsMargins(0, 0, 0, 0); hb_rk.setSpacing(4)
         lbl_ra = QLabel("Reg. Kernel:"); lbl_ra.setStyleSheet("color: #0072BD;")
         self.dd_kernel = QComboBox(); self.dd_kernel.addItems(['Elastic Net', 'Standard L2', 'TV Regularization'])
         hb_rk.addWidget(lbl_ra); hb_rk.addWidget(self.dd_kernel)
         grid.addWidget(self.wg_reg_kernel, row, 0, 1, 2); row += 1
 
         self.wg_reg_params = QWidget()
-        hb_rp = QHBoxLayout(self.wg_reg_params); hb_rp.setContentsMargins(0,0,0,0)
-        hb_rp.addWidget(QLabel("Sparsity α:"))
-        self.spin_alpha = QDoubleSpinBox(); self.spin_alpha.setRange(0.01, 1.0); self.spin_alpha.setValue(0.15)
+        hb_rp = QHBoxLayout(self.wg_reg_params); hb_rp.setContentsMargins(0, 0, 0, 0); hb_rp.setSpacing(4)
+        hb_rp.addWidget(QLabel("α:"))
+        self.spin_alpha = QDoubleSpinBox(); self.spin_alpha.setRange(0.01, 1.0); self.spin_alpha.setValue(0.15); self.spin_alpha.setMaximumWidth(50)
         hb_rp.addWidget(self.spin_alpha)
-        hb_rp.addWidget(QLabel("Deriv Order:"))
-        self.dd_deriv = QComboBox(); self.dd_deriv.addItems(['1st-order', '2nd-order']); self.dd_deriv.setCurrentText('2nd-order')
+        hb_rp.addWidget(QLabel("Deriv:"))
+        self.dd_deriv = QComboBox(); self.dd_deriv.addItems(['1st-order', '2nd-order']); self.dd_deriv.setCurrentText('2nd-order'); self.dd_deriv.setMaximumWidth(85)
         hb_rp.addWidget(self.dd_deriv)
         
-        self.cb_edge = QCheckBox("Edge Protection"); self.cb_edge.setChecked(True)
+        self.cb_edge = QCheckBox("Edge")
+        self.cb_edge.setToolTip("Edge Protection")
+        self.cb_edge.setChecked(True)
         hb_rp.addWidget(self.cb_edge)
         grid.addWidget(self.wg_reg_params, row, 0, 1, 2); row += 1
 
         self.wg_basis_select = QWidget()
-        hb_bs = QHBoxLayout(self.wg_basis_select); hb_bs.setContentsMargins(0,0,0,0)
+        hb_bs = QHBoxLayout(self.wg_basis_select); hb_bs.setContentsMargins(0, 0, 0, 0); hb_bs.setSpacing(4)
         self.cb_basis_auto = QCheckBox("Auto Basis"); self.cb_basis_auto.setChecked(True)
         self.dd_basis = QComboBox(); self.dd_basis.addItems(['Gaussian', 'C4 Matern', 'C2 Matern', 'B-Splines', 'Piecewise Linear'])
         hb_bs.addWidget(self.cb_basis_auto); hb_bs.addWidget(QLabel("Basis:")); hb_bs.addWidget(self.dd_basis)
         grid.addWidget(self.wg_basis_select, row, 0, 1, 2); row += 1
 
         self.wg_rbf_shape = QWidget()
-        hb_rbf = QHBoxLayout(self.wg_rbf_shape); hb_rbf.setContentsMargins(0,0,0,0)
+        hb_rbf = QHBoxLayout(self.wg_rbf_shape); hb_rbf.setContentsMargins(0, 0, 0, 0); hb_rbf.setSpacing(4)
         hb_rbf.addWidget(QLabel("RBF Shape:"))
         self.dd_rbf_shape = QComboBox(); self.dd_rbf_shape.addItems(['FWHM Coefficient', 'Shape Factor'])
-        self.spin_rbf_val = QDoubleSpinBox(); self.spin_rbf_val.setValue(2.0)
+        self.spin_rbf_val = QDoubleSpinBox(); self.spin_rbf_val.setValue(2.0); self.spin_rbf_val.setMaximumWidth(50)
         hb_rbf.addWidget(self.dd_rbf_shape); hb_rbf.addWidget(self.spin_rbf_val)
         grid.addWidget(self.wg_rbf_shape, row, 0, 1, 2); row += 1
 
@@ -119,12 +179,12 @@ class ControlPanel(QWidget):
         self.spin_lam = QDoubleSpinBox(); self.spin_lam.setDecimals(4); self.spin_lam.setRange(1e-6, 10.0); self.spin_lam.setValue(0.001); self.spin_lam.setEnabled(False)
         grid.addWidget(self.spin_lam, row, 1); row += 1
 
-        hb_grid = QHBoxLayout()
+        hb_grid = QHBoxLayout(); hb_grid.setSpacing(4)
         hb_grid.addWidget(QLabel("Grid Density:"))
-        self.spin_density = QSpinBox(); self.spin_density.setRange(5, 50); self.spin_density.setValue(20)
+        self.spin_density = QSpinBox(); self.spin_density.setRange(5, 50); self.spin_density.setValue(20); self.spin_density.setMaximumWidth(50)
         hb_grid.addWidget(self.spin_density)
         hb_grid.addWidget(QLabel("Tau Ext:"))
-        self.spin_tau_ext = QDoubleSpinBox(); self.spin_tau_ext.setRange(10, 10000); self.spin_tau_ext.setValue(1000)
+        self.spin_tau_ext = QDoubleSpinBox(); self.spin_tau_ext.setRange(10, 10000); self.spin_tau_ext.setValue(1000); self.spin_tau_ext.setMaximumWidth(60)
         hb_grid.addWidget(self.spin_tau_ext)
         grid.addLayout(hb_grid, row, 0, 1, 2); row += 1
         
@@ -136,19 +196,25 @@ class ControlPanel(QWidget):
         self.cb_manual_axis = QCheckBox("Enable Manual Axes")
         grid.addWidget(self.cb_manual_axis, row, 0, 1, 2); row += 1
 
+        # 2x4 紧凑网格显示范围控制
         self.wg_axes = QWidget()
-        hb_ax = QHBoxLayout(self.wg_axes)
-        hb_ax.setContentsMargins(0, 0, 0, 0)
+        grid_ax = QGridLayout(self.wg_axes)
+        grid_ax.setContentsMargins(0, 0, 0, 0)
+        grid_ax.setSpacing(4)
         
-        hb_ax.addWidget(QLabel("X(Log):"))
-        self.spin_x_min = QDoubleSpinBox(); self.spin_x_min.setRange(-15, 15); self.spin_x_min.setValue(-5)
-        self.spin_x_max = QDoubleSpinBox(); self.spin_x_max.setRange(-15, 15); self.spin_x_max.setValue(2)
-        hb_ax.addWidget(self.spin_x_min); hb_ax.addWidget(self.spin_x_max)
+        grid_ax.addWidget(QLabel("X(Log):"), 0, 0)
+        self.spin_x_min = QDoubleSpinBox(); self.spin_x_min.setRange(-15, 15); self.spin_x_min.setValue(-5); self.spin_x_min.setMaximumWidth(55)
+        self.spin_x_max = QDoubleSpinBox(); self.spin_x_max.setRange(-15, 15); self.spin_x_max.setValue(2); self.spin_x_max.setMaximumWidth(55)
+        grid_ax.addWidget(self.spin_x_min, 0, 1)
+        grid_ax.addWidget(QLabel("~"), 0, 2)
+        grid_ax.addWidget(self.spin_x_max, 0, 3)
 
-        hb_ax.addWidget(QLabel("Y:"))
-        self.spin_y_min = QDoubleSpinBox(); self.spin_y_min.setRange(-1000, 1000); self.spin_y_min.setValue(0)
-        self.spin_y_max = QDoubleSpinBox(); self.spin_y_max.setRange(-1000, 1000); self.spin_y_max.setValue(50)
-        hb_ax.addWidget(self.spin_y_min); hb_ax.addWidget(self.spin_y_max)
+        grid_ax.addWidget(QLabel("Y Range:"), 1, 0)
+        self.spin_y_min = QDoubleSpinBox(); self.spin_y_min.setRange(-1000, 1000); self.spin_y_min.setValue(0); self.spin_y_min.setMaximumWidth(55)
+        self.spin_y_max = QDoubleSpinBox(); self.spin_y_max.setRange(-1000, 1000); self.spin_y_max.setValue(50); self.spin_y_max.setMaximumWidth(55)
+        grid_ax.addWidget(self.spin_y_min, 1, 1)
+        grid_ax.addWidget(QLabel("~"), 1, 2)
+        grid_ax.addWidget(self.spin_y_max, 1, 3)
         
         grid.addWidget(self.wg_axes, row, 0, 1, 2); row += 1
         self.wg_axes.setEnabled(False) 
@@ -162,18 +228,20 @@ class ControlPanel(QWidget):
         # 3. 核心计算执行区域
         self.btn_run_inv = QPushButton("⚡ 2. Run Global Inversion")
         self.btn_run_inv.setStyleSheet("background-color: #0072BD; color: white; font-weight: bold;")
-        self.btn_run_inv.setMinimumHeight(40); self.btn_run_inv.setEnabled(False)
+        self.btn_run_inv.setMinimumHeight(38); self.btn_run_inv.setEnabled(False)
         layout.addWidget(self.btn_run_inv)
 
         self.btn_run_kk = QPushButton("🛡️ 2.1 Run K-K Consistency Check")
         self.btn_run_kk.setStyleSheet("background-color: #7A7A7A; color: white; font-weight: bold;")
-        self.btn_run_kk.setEnabled(False)
+        self.btn_run_kk.setMinimumHeight(30); self.btn_run_kk.setEnabled(False)
         layout.addWidget(self.btn_run_kk)
 
         # 4. 峰值多特征解卷积
         grp_peak = QGroupBox("------ Peak Deconvolution ------")
         grp_peak.setAlignment(Qt.AlignmentFlag.AlignCenter)
         peak_layout = QGridLayout(grp_peak)
+        peak_layout.setContentsMargins(6, 8, 6, 8)
+        peak_layout.setSpacing(4)
         
         peak_layout.addWidget(QLabel("Fit Mode:"), 0, 0)
         self.dd_peak_mode = QComboBox(); self.dd_peak_mode.addItems(['Auto Find', 'Manual Init'])
@@ -182,7 +250,7 @@ class ControlPanel(QWidget):
         self.lbl_peak_num = QLabel("Num Peaks:")
         peak_layout.addWidget(self.lbl_peak_num, 0, 2)
         
-        self.spin_peaks = QSpinBox(); self.spin_peaks.setRange(1, 10); self.spin_peaks.setValue(3)
+        self.spin_peaks = QSpinBox(); self.spin_peaks.setRange(1, 10); self.spin_peaks.setValue(3); self.spin_peaks.setMaximumWidth(45)
         peak_layout.addWidget(self.spin_peaks, 0, 3)
         
         self.lbl_manual_tau = QLabel("Init Taus:"); self.lbl_manual_tau.setVisible(False)
@@ -193,15 +261,15 @@ class ControlPanel(QWidget):
 
         self.btn_run_peak = QPushButton("🏔️ 3. Run Peak Deconvolution")
         self.btn_run_peak.setStyleSheet("background-color: #D95319; color: white; font-weight: bold;")
-        self.btn_run_peak.setEnabled(False)
+        self.btn_run_peak.setMinimumHeight(32); self.btn_run_peak.setEnabled(False)
         peak_layout.addWidget(self.btn_run_peak, 2, 0, 1, 4)
         
         layout.addWidget(grp_peak)
 
         # 5. 配置文件与 Excel 报告导出
-        hb_exp = QHBoxLayout()
-        self.btn_exp_config = QPushButton("💾 Export Config (.txt)")
-        self.btn_exp_report = QPushButton("📊 4. Export Report (.xlsx)")
+        hb_exp = QHBoxLayout(); hb_exp.setSpacing(6)
+        self.btn_exp_config = QPushButton("💾 Export Config")
+        self.btn_exp_report = QPushButton("📊 4. Export Report")
         self.btn_exp_report.setStyleSheet("background-color: #77AB30; color: white; font-weight: bold;")
         self.btn_exp_report.setEnabled(False)
         hb_exp.addWidget(self.btn_exp_config); hb_exp.addWidget(self.btn_exp_report)
@@ -212,18 +280,20 @@ class ControlPanel(QWidget):
         layout.addWidget(self.txt_log)
         
     def _connect_signals(self):
-        self.cb_gcv.stateChanged.connect(lambda: self.spin_lam.setEnabled(not self.cb_gcv.isChecked()))
+        self.cb_gcv.toggled.connect(lambda checked: self.spin_lam.setEnabled(not checked))
         self.dd_mode.currentTextChanged.connect(self._toggle_dynamic_ui)
         self.dd_fw.currentTextChanged.connect(self._toggle_dynamic_ui)
         self.dd_bayes_method.currentTextChanged.connect(self._toggle_dynamic_ui)
         self.dd_peak_mode.currentTextChanged.connect(self._toggle_peak_mode)
         
-        self.cb_manual_axis.stateChanged.connect(lambda: self.wg_axes.setEnabled(self.cb_manual_axis.isChecked()))
-        self.cb_manual_axis.stateChanged.connect(self.axis_update_requested.emit)
+        # 坐标轴与置信区间参数触发重绘绑定
+        self.cb_manual_axis.toggled.connect(self.wg_axes.setEnabled)
+        self.cb_manual_axis.toggled.connect(self.axis_update_requested.emit)
         self.spin_x_min.valueChanged.connect(self.axis_update_requested.emit)
         self.spin_x_max.valueChanged.connect(self.axis_update_requested.emit)
         self.spin_y_min.valueChanged.connect(self.axis_update_requested.emit)
         self.spin_y_max.valueChanged.connect(self.axis_update_requested.emit)
+        self.dd_ci.currentTextChanged.connect(self.axis_update_requested.emit)
         
         self.btn_load.clicked.connect(self.load_requested.emit)
         self.btn_run_inv.clicked.connect(self._emit_params)
@@ -368,12 +438,18 @@ class PlotPanel(QWidget):
                 self.ax.plot(np.real(Z_fit), -np.imag(Z_fit), 'k-', linewidth=2.0, label='Fit')
                 x_data = np.concatenate([x_data, np.real(Z_fit)])
                 y_data = np.concatenate([y_data, -np.imag(Z_fit)])
-            x_min, x_max = x_data.min(), x_data.max()
-            y_min, y_max = y_data.min(), y_data.max()
-            max_range = max(x_max - x_min, y_max - y_min) * 1.1 
-            x_mid = (x_max + x_min) / 2; y_mid = (y_max + y_min) / 2
-            self.ax.set_xlim(x_mid - max_range/2, x_mid + max_range/2)
-            self.ax.set_ylim(y_mid - max_range/2, y_mid + max_range/2)
+            
+            if axis_cfg and axis_cfg.get('enabled'):
+                self.ax.set_xlim(axis_cfg['x_min'], axis_cfg['x_max'])
+                self.ax.set_ylim(axis_cfg['y_min'], axis_cfg['y_max'])
+            else:
+                x_min, x_max = x_data.min(), x_data.max()
+                y_min, y_max = y_data.min(), y_data.max()
+                max_range = max(x_max - x_min, y_max - y_min) * 1.1 
+                x_mid = (x_max + x_min) / 2; y_mid = (y_max + y_min) / 2
+                self.ax.set_xlim(x_mid - max_range/2, x_mid + max_range/2)
+                self.ax.set_ylim(y_mid - max_range/2, y_mid + max_range/2)
+                
             self.ax.set_xlabel("Z' ($\\Omega$)"); self.ax.set_ylabel("-Z'' ($\\Omega$)")
             self.ax.legend()
             
@@ -382,7 +458,7 @@ class PlotPanel(QWidget):
             if gamma is not None:
                 if data_state.gamma_lower is not None and not np.array_equal(data_state.gamma_lower, data_state.gamma):
                     self.ax.fill_between(data_state.tau_vec, data_state.gamma_lower, data_state.gamma_upper, 
-                                         color='#D9D9FA', alpha=0.6, label='95% Confidence Interval')
+                                         color='#D9D9FA', alpha=0.6, label='Confidence Interval')
                 self.ax.semilogx(data_state.tau_vec, gamma, 'k-', linewidth=2.0, label='DRT Profile')
                 self.ax.set_xlabel("$\\tau$ (s)"); self.ax.set_ylabel("$\\gamma(\\ln \\tau)$ ($\\Omega$)")
                 self.ax.set_ylim(bottom=0)
@@ -426,9 +502,9 @@ class PlotPanel(QWidget):
                 self.ax.set_xlabel("Frequency (Hz)"); self.ax.set_ylabel("Relative Error (%)")
                 self.ax.legend()
 
-        if axis_cfg and axis_cfg.get('enabled'):
-            if view_mode in ['Relaxation Time (DRT)', 'Peak Deconvolution']:
-                self.ax.set_xlim(10**axis_cfg['x_min'], 10**axis_cfg['x_max'])
-                self.ax.set_ylim(axis_cfg['y_min'], axis_cfg['y_max'])
+        # 通用手动坐标轴覆盖逻辑
+        if axis_cfg and axis_cfg.get('enabled') and view_mode != 'Nyquist Plot (EIS Data)':
+            self.ax.set_xlim(10**axis_cfg['x_min'], 10**axis_cfg['x_max'])
+            self.ax.set_ylim(axis_cfg['y_min'], axis_cfg['y_max'])
 
         self.canvas.draw()
