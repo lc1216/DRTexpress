@@ -3,9 +3,8 @@ import sys
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, 
                              QLabel, QComboBox, QGroupBox, QGridLayout, QSpinBox, QTextEdit)
 from PyQt6.QtCore import pyqtSignal, Qt
-from PyQt6.QtGui import QFont, QFontDatabase
+from PyQt6.QtGui import QFont
 
-# 【已修复】类名变更为 ModSettings，移除所有 Global 冗余词汇
 class ModSettings(QWidget):
     """全局视觉样式、高端学术主题色调与跨平台科学字体动态渲染管理中心"""
     theme_changed = pyqtSignal(str, str, int)  # 向上层框架路由样式变更信号: (qss_style, font_family, font_size)
@@ -26,7 +25,7 @@ class ModSettings(QWidget):
         grid = QGridLayout(grp_style)
         grid.setSpacing(10)
 
-        # 1. 扩容至 10 种国际主流高档学术/科技主题色调
+        # 1. 10 种学术/科技主题色调
         grid.addWidget(QLabel("<b>Render Theme:</b>"), 0, 0)
         self.dd_theme = QComboBox()
         self.dd_theme.addItem("Classic Dark (极客深邃暗夜)", "dark")
@@ -40,11 +39,13 @@ class ModSettings(QWidget):
         self.dd_theme.addItem("Crimson Academic (顶刊严肃深红)", "crimson")
         self.dd_theme.addItem("Dracula High-Contrast (高对比炫彩暗黑)", "dracula")
         
-        # 默认高亮对齐主程序的海洋蓝
-        self.dd_theme.setCurrentIndex(1)
+        # 默认选中 Nordic Frost (北欧极简冷白)
+        nordic_index = self.dd_theme.findData("nordic")
+        if nordic_index != -1:
+            self.dd_theme.setCurrentIndex(nordic_index)
         grid.addWidget(self.dd_theme, 0, 1)
 
-        # 2. 扩容至 10 种跨平台高度优化、适合代码/图表/日志阅读的科学字库
+        # 2. 科学字库
         grid.addWidget(QLabel("<b>Global Font:</b>"), 1, 0)
         self.dd_font = QComboBox()
         scientific_fonts = [
@@ -60,7 +61,6 @@ class ModSettings(QWidget):
             "JetBrains Mono (极舒等宽字库)"
         ]
         self.dd_font.addItems(scientific_fonts)
-        # 默认选中现代无衬线高可读 Arial
         self.dd_font.setCurrentText("Arial (现代无衬线高可读)")
         grid.addWidget(self.dd_font, 1, 1)
 
@@ -73,56 +73,141 @@ class ModSettings(QWidget):
 
         layout.addWidget(grp_style)
 
-        # 全局全局样式渲染一键提交控制键
+        # 全局样式渲染一键提交控制键
         self.btn_apply = QPushButton("✨ Apply Global Styling")
-        self.btn_apply.setMinimumHeight(40)
-        self.btn_apply.setStyleSheet("background-color: #D95319; color: white; font-weight: bold; font-size: 13px;")
+        self.btn_apply.setMinimumHeight(36)
+        self.btn_apply.setStyleSheet("background-color: #5E81AC; color: white; font-weight: bold; font-size: 13px; border-radius: 4px;")
         self.btn_apply.clicked.connect(self._handle_styling_application)
         layout.addWidget(self.btn_apply)
 
         layout.addStretch()
         
-        # 为了符合工作站解耦架构，右侧占位视窗内部刷入精美的使用说明图层
+        # 右侧占位视窗说明图层
         right_lay = QVBoxLayout(self.plot_panel)
         self.txt_info = QTextEdit()
         self.txt_info.setReadOnly(True)
         self.txt_info.setPlainText(
             "🎨 Global Theme & Font Management Engine Active.\n\n"
             "支持一键下发 10×10 种全样式矩阵重新编译。系统会自动将样式覆盖传导给主视窗路由（MainRouter），"
-            "确保各子计算模块（Single / Batch Pipeline / Macro Generator）的代码文本编辑器、"
-            "控制格栅及底层系统输出日志同步完成渲染变换。"
+            "确保各子计算模块的代码文本编辑器、控制格栅及底层系统输出日志同步完成渲染变换。"
         )
         self.txt_info.setStyleSheet("background-color: transparent; border: none; color: gray; font-size: 12px;")
         right_lay.addWidget(self.txt_info)
 
     @staticmethod
     def _compile_qss(theme_key: str) -> str:
-        """核心色带编译算子：在底层构建 10 种完全独立的高端 QSS 样式控制表"""
-        base_widget = "QWidget { font-family: __FONT_PLACEHOLDER__; font-size: __SIZE_PLACEHOLDER__px; "
-        
-        if theme_key == "dark":
-            return base_widget + "background-color: #1E1E1E; color: #D4D4D4; } QGroupBox { border: 1px solid #3A3333; margin-top: 1ex; font-weight: bold; } QPushButton { background-color: #333333; border: 1px solid #555555; padding: 5px; color: white; } QPushButton:hover { background-color: #444444; }"
-        elif theme_key == "ocean":
-            return base_widget + "background-color: #0F1A24; color: #E0EBF5; } QGroupBox { border: 1px solid #1F3D4D; font-weight: bold; } QPushButton { background-color: #162D3D; border: 1px solid #2C5675; padding: 5px; color: #A6D2F5; } QPushButton:hover { background-color: #1F3D52; }"
-        elif theme_key == "light":
-            return base_widget + "background-color: #F5F5F5; color: #000000; } QGroupBox { border: 1px solid #CCCCCC; font-weight: bold; } QPushButton { background-color: #E0E0E0; border: 1px solid #B0B0B0; padding: 5px; color: black; } QPushButton:hover { background-color: #D5D5D5; }"
-        elif theme_key == "graphite":
-            return base_widget + "background-color: #2D2D30; color: #F5F5F5; } QGroupBox { border: 1px solid #434346; font-weight: bold; } QPushButton { background-color: #3E3E42; border: 1px solid #555557; padding: 5px; color: white; } QPushButton:hover { background-color: #505054; }"
-        elif theme_key == "emerald":
-            return base_widget + "background-color: #0B1D12; color: #E2F0E7; } QGroupBox { border: 1px solid #1B3B24; font-weight: bold; } QPushButton { background-color: #122E1B; border: 1px solid #245C36; padding: 5px; color: #8CE0A7; } QPushButton:hover { background-color: #19462B; }"
-        elif theme_key == "purple":
-            return base_widget + "background-color: #130F26; color: #F1EDFA; } QGroupBox { border: 1px solid #2B1F54; font-weight: bold; } QPushButton { background-color: #201743; border: 1px solid #41328A; padding: 5px; color: #C5B3FA; } QPushButton:hover { background-color: #2D205E; }"
-        elif theme_key == "solarized":
-            return base_widget + "background-color: #FDF6E3; color: #586E75; } QGroupBox { border: 1px solid #93A1A1; font-weight: bold; } QPushButton { background-color: #EEE8D5; border: 1px solid #93A1A1; padding: 5px; color: #586E75; } QPushButton:hover { background-color: #E0D9C5; }"
-        elif theme_key == "nordic":
-            return base_widget + "background-color: #ECEFF4; color: #2E3440; } QGroupBox { border: 1px solid #D8DEE9; font-weight: bold; } QPushButton { background-color: #E5E9F0; border: 1px solid #D8DEE9; padding: 5px; color: #2E3440; } QPushButton:hover { background-color: #D8DEE9; }"
-        elif theme_key == "crimson":
-            return base_widget + "background-color: #1E0A0C; color: #F7E9EA; } QGroupBox { border: 1px solid #4D1418; font-weight: bold; } QPushButton { background-color: #3D1013; border: 1px solid #731A20; padding: 5px; color: #F0A3A7; } QPushButton:hover { background-color: #521419; }"
-        elif theme_key == "dracula":
-            return base_widget + "background-color: #282A36; color: #F8F8F2; } QGroupBox { border: 1px solid #44475A; font-weight: bold; } QPushButton { background-color: #44475A; border: 1px solid #6272A4; padding: 5px; color: #50FA7B; } QPushButton:hover { background-color: #6272A4; color: #F8F8F2; }"
-        return ""
+        """核心色带编译算子：使用 relative em 与自适应 margin 防止挤压与溢出 Bug"""
+        theme_colors = {
+            "nordic": {
+                "bg": "#ECEFF4", "fg": "#2E3440", "border": "#D8DEE9",
+                "accent": "#5E81AC", "input_bg": "#FFFFFF", "btn_bg": "#E5E9F0",
+                "btn_fg": "#2E3440", "btn_hover": "#D8DEE9"
+            },
+            "dark": {
+                "bg": "#1E1E1E", "fg": "#D4D4D4", "border": "#3A3A3A",
+                "accent": "#569CD6", "input_bg": "#252526", "btn_bg": "#333333",
+                "btn_fg": "#FFFFFF", "btn_hover": "#444444"
+            },
+            "ocean": {
+                "bg": "#0F1A24", "fg": "#E0EBF5", "border": "#1F3D4D",
+                "accent": "#4FC3F7", "input_bg": "#162636", "btn_bg": "#162D3D",
+                "btn_fg": "#A6D2F5", "btn_hover": "#1F3D52"
+            },
+            "light": {
+                "bg": "#F5F5F5", "fg": "#000000", "border": "#CCCCCC",
+                "accent": "#0072BD", "input_bg": "#FFFFFF", "btn_bg": "#E0E0E0",
+                "btn_fg": "#000000", "btn_hover": "#D5D5D5"
+            },
+            "graphite": {
+                "bg": "#2D2D30", "fg": "#F5F5F5", "border": "#434346",
+                "accent": "#007ACC", "input_bg": "#333337", "btn_bg": "#3E3E42",
+                "btn_fg": "#FFFFFF", "btn_hover": "#505054"
+            },
+            "emerald": {
+                "bg": "#0B1D12", "fg": "#E2F0E7", "border": "#1B3B24",
+                "accent": "#4CAF50", "input_bg": "#122819", "btn_bg": "#122E1B",
+                "btn_fg": "#8CE0A7", "btn_hover": "#19462B"
+            },
+            "purple": {
+                "bg": "#130F26", "fg": "#F1EDFA", "border": "#2B1F54",
+                "accent": "#9C27B0", "input_bg": "#1C1738", "btn_bg": "#201743",
+                "btn_fg": "#C5B3FA", "btn_hover": "#2D205E"
+            },
+            "solarized": {
+                "bg": "#FDF6E3", "fg": "#586E75", "border": "#93A1A1",
+                "accent": "#268BD2", "input_bg": "#EEE8D5", "btn_bg": "#EEE8D5",
+                "btn_fg": "#586E75", "btn_hover": "#E0D9C5"
+            },
+            "crimson": {
+                "bg": "#1E0A0C", "fg": "#F7E9EA", "border": "#4D1418",
+                "accent": "#E91E63", "input_bg": "#2A0E11", "btn_bg": "#3D1013",
+                "btn_fg": "#F0A3A7", "btn_hover": "#521419"
+            },
+            "dracula": {
+                "bg": "#282A36", "fg": "#F8F8F2", "border": "#44475A",
+                "accent": "#BD93F9", "input_bg": "#343746", "btn_bg": "#44475A",
+                "btn_fg": "#50FA7B", "btn_hover": "#6272A4"
+            }
+        }
 
-    # 【新增静态公共方法】允许主程序无实例直接调用编译，保障系统初始化流程健全
+        c = theme_colors.get(theme_key, theme_colors["nordic"])
+
+        qss = f"""
+        QWidget {{
+            font-family: __FONT_PLACEHOLDER__;
+            font-size: __SIZE_PLACEHOLDER__px;
+            color: {c['fg']};
+            background-color: {c['bg']};
+        }}
+        QGroupBox {{
+            border: 1px solid {c['border']};
+            border-radius: 6px;
+            margin-top: 1.1em;
+            padding: 8px 4px 4px 4px;
+            font-weight: bold;
+        }}
+        QGroupBox::title {{
+            subcontrol-origin: margin;
+            subcontrol-position: top left;
+            padding: 0 4px;
+            left: 8px;
+            color: {c['accent']};
+        }}
+        QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {{
+            border: 1px solid {c['border']};
+            border-radius: 4px;
+            padding: 2px 4px;
+            min-height: 1.3em;
+            background-color: {c['input_bg']};
+            color: {c['fg']};
+        }}
+        QComboBox::drop-down {{
+            subcontrol-origin: padding;
+            subcontrol-position: top right;
+            width: 18px;
+            border-left-width: 0px;
+        }}
+        QPushButton {{
+            background-color: {c['btn_bg']};
+            border: 1px solid {c['border']};
+            border-radius: 4px;
+            padding: 4px 8px;
+            min-height: 1.3em;
+            color: {c['btn_fg']};
+            font-weight: bold;
+        }}
+        QPushButton:hover {{
+            background-color: {c['btn_hover']};
+        }}
+        QTextEdit, QPlainTextEdit {{
+            background-color: {c['input_bg']};
+            border: 1px solid {c['border']};
+            border-radius: 4px;
+            color: {c['fg']};
+        }}
+        """
+        return qss
+
     @staticmethod
     def get_theme_qss(theme_key: str, font_family: str, font_size: int) -> str:
         compiled_qss = ModSettings._compile_qss(theme_key)
@@ -133,14 +218,11 @@ class ModSettings(QWidget):
     def _handle_styling_application(self):
         theme_key = self.dd_theme.currentData()
         
-        # 清洗提取真实的字体族名称（截断括号和说明文字）
         font_raw = self.dd_font.currentText()
-        font_family = font_raw.split(" ")[0].strip()
+        font_family = font_raw.split("(")[0].strip()
         font_size = self.spin_size.value()
 
-        # 生成动态替换后的精准 QSS 全控制代码块
         compiled_qss = ModSettings.get_theme_qss(theme_key, font_family, font_size)
 
-        # 向上级总控框架（main.py 中的路由槽）抛出统一对齐的多元信号，全范围刷新
         self.theme_changed.emit(compiled_qss, font_family, font_size)
         self.log_ready.emit(f"✅ 全局视觉引擎完成动态重构。色带: {theme_key} | 科学字库: {font_family} | 基础字号: {font_size}pt")

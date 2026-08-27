@@ -1,6 +1,8 @@
+# main.py
 import sys
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
-                             QVBoxLayout, QStackedWidget, QTextEdit, QSplitter, QLabel, QComboBox)
+                             QVBoxLayout, QStackedWidget, QTextEdit, QSplitter, 
+                             QLabel, QComboBox, QScrollArea, QFrame)
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont
 
@@ -13,10 +15,12 @@ class WorkstationPlatform(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Pro Electrochemical Workstation Assistant (Modular Core V4)")
+        self.setMinimumSize(960, 600)  # 弹性适应低分辨率屏幕，交由 QScrollArea 吸收高度溢出
         self.resize(1350, 880)
         self.module_cache = {}
         
-        initial_qss = ModSettings.get_theme_qss("ocean", "Arial", 11)
+        # 默认加载 Nordic Frost (北欧极简冷白) 主题
+        initial_qss = ModSettings.get_theme_qss("nordic", "Arial", 11)
         self._apply_global_theme(initial_qss, "Arial", 11)
         
         self._init_ui()
@@ -31,16 +35,18 @@ class WorkstationPlatform(QMainWindow):
         main_layout.setSpacing(10)
         
         sidebar = QWidget()
-        sidebar.setMinimumWidth(380); sidebar.setMaximumWidth(450)
+        sidebar.setMinimumWidth(320)
+        sidebar.setMaximumWidth(450)
         sidebar_layout = QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
+        sidebar_layout.setSpacing(8)
         
         lbl_nav = QLabel("<b>MODULE NAVIGATION ROUTER</b>")
-        lbl_nav.setStyleSheet("color: #0072BD; font-size: 13px;")
+        lbl_nav.setStyleSheet("color: #5E81AC; font-size: 13px;")
         sidebar_layout.addWidget(lbl_nav)
         
         self.nav_combo = QComboBox()
-        self.nav_combo.setStyleSheet("font-size: 13px; font-weight: bold; padding: 5px;")
+        self.nav_combo.setStyleSheet("font-weight: bold; padding: 4px;")
         
         self.routes = [
             ("🔍 Advanced Single DRT Analysis", ModDrtSingle),
@@ -56,17 +62,26 @@ class WorkstationPlatform(QMainWindow):
         sidebar_layout.addWidget(self.nav_combo)
         
         self.stack_controls = QStackedWidget()
-        sidebar_layout.addWidget(self.stack_controls)
+        
+        # 【核心修复】使用 QScrollArea 包裹控制面板，防止字体放大时超出屏幕高度几何限制
+        scroll_controls = QScrollArea()
+        scroll_controls.setWidgetResizable(True)
+        scroll_controls.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_controls.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll_controls.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        scroll_controls.setWidget(self.stack_controls)
+        
+        sidebar_layout.addWidget(scroll_controls)
         
         self.lbl_log = QLabel("<b>System Platform Logs:</b>")
         sidebar_layout.addWidget(self.lbl_log)
         
         self.txt_log = QTextEdit()
         self.txt_log.setReadOnly(True)
-        self.txt_log.setMaximumHeight(150)
+        self.txt_log.setMaximumHeight(130)
         self.txt_log.setObjectName("sysLogsBox")
-        self.txt_log.setStyleSheet("QTextEdit#sysLogsBox { border: 1px solid #7F8C8D; border-radius: 4px; }")
-        self.txt_log.setText("> Workstation framework fully decoupled. Standard core active.")
+        self.txt_log.setStyleSheet("QTextEdit#sysLogsBox { border: 1px solid #D8DEE9; border-radius: 4px; }")
+        self.txt_log.setText("> Workstation framework fully decoupled. Nordic engine active.")
         sidebar_layout.addWidget(self.txt_log)
         
         self.stack_plots = QStackedWidget()
@@ -74,7 +89,7 @@ class WorkstationPlatform(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(sidebar)
         splitter.addWidget(self.stack_plots)
-        splitter.setSizes([420, 930])
+        splitter.setSizes([400, 950])
         main_layout.addWidget(splitter)
 
     def _handle_navigation(self, index: int):
@@ -82,7 +97,8 @@ class WorkstationPlatform(QMainWindow):
         route_name, module_class = self.routes[index]
         
         show_logs = "Global UI Settings" not in route_name
-        self.lbl_log.setVisible(show_logs); self.txt_log.setVisible(show_logs)
+        self.lbl_log.setVisible(show_logs)
+        self.txt_log.setVisible(show_logs)
             
         if index not in self.module_cache:
             self.log_msg(f"正在按需解包并实例化业务模块: {route_name}...")

@@ -49,8 +49,9 @@ class GlobalInversionWorker(BaseWorker):
                 self.log_msg.emit(">> 边缘发散保护 (L_bound) 已激活。")
                 edge_points = max(1, int(N_tau * 0.05))
                 L_bound = np.zeros((N_tau, N_tau))
+                # 调整权重系数为 10.0，放置过大条件数引发 Hessian 矩阵病态
                 for i in range(edge_points):
-                    w = 1e5 * ((edge_points - i) / edge_points)**2
+                    w = 10.0 * ((edge_points - i) / edge_points)**2
                     L_bound[i, i] = w
                     L_bound[N_tau-1-i, N_tau-1-i] = w
                 L_core += L_bound
@@ -91,7 +92,6 @@ class GlobalInversionWorker(BaseWorker):
                 reg.fit(A_aug, b_scaled)
                 
                 mu = np.clip(reg.coef_, 0, None) * scale_Z
-                gamma = mu[n_base:]
             else:
                 lam_opt = eng.auto_find_lambda(A, b, L, Nd, gcv_lb) if self.p.use_gcv else self.p.lam_manual
                 self.log_msg.emit(f"执行鲁棒物理回归解算，使用 λ = {lam_opt:.6e}...")
@@ -101,13 +101,31 @@ class GlobalInversionWorker(BaseWorker):
                 f_vec = -2 * (A.T @ b)
                 
                 mu = eng.solve_quadprog(2*H, f_vec, n_base, N_tau)
-                gamma = mu[n_base:]
 
-            R_inf = mu[0]
-            L_0 = mu[1] if self.p.use_L0 else 0.0
-            C_inv = mu[2] if self.p.use_C0 else 0.0
-            
-            mu_final = np.concatenate([[R_inf], [L_0] if self.p.use_L0 else [], [C_inv] if self.p.use_C0 else [], gamma])
+            # 动态解耦提取 mu 数组中的基础物理参数与 DRT 谱图向量
+            idx = 0
+            R_inf = mu[idx]
+            idx += 1
+
+            L_0 = 0.0
+            if self.p.use_L0:
+                L_0 = mu[idx]
+                idx += 1
+
+            C_inv = 0.0
+            if self.p.use_C0:
+                C_inv = mu[idx]
+                idx += 1
+
+            gamma = mu[idx:]
+
+            # 构建完整的参数向量以计算重构拟合曲线
+            mu_final = np.concatenate([
+                [R_inf],
+                [L_0] if self.p.use_L0 else [],
+                [C_inv] if self.p.use_C0 else [],
+                gamma
+            ])
             Z_fit = (A_re_full @ mu_final) + 1j * (A_im_full @ mu_final)
 
             gamma_lower = gamma.copy()
@@ -149,7 +167,7 @@ class GlobalInversionWorker(BaseWorker):
                         try:
                             mu_b = eng.solve_quadprog(2*H_base, f_boot, n_base, N_tau)
                             gamma_boot_list.append(mu_b[n_base:])
-                        except:
+                        except Exception:
                             gamma_boot_list.append(gamma.copy())
                             
                     gamma_boot_mat = np.array(gamma_boot_list)
@@ -229,7 +247,11 @@ class PeakDeconvWorker(BaseWorker):
                 bounds_lower.extend([0, ln_tau.min(), 0.01])
                 bounds_upper.extend([amp * 2.0, ln_tau.max(), 5.0])
 
-            popt, _ = curve_fit(gaussian_mix, ln_tau, gamma, p0=p0, bounds=(bounds_lower, bounds_upper), maxfev=5000)
+            try:
+                popt, _ = curve_fit(gaussian_mix, ln_tau, gamma, p0=p0, bounds=(bounds_lower, bounds_upper), maxfev=5000)
+            except RuntimeError:
+                self.log_msg.emit("⚠️ 高斯拟合未完全收敛，采用初始峰值估计输出...")
+                popt = np.array(p0)
 
             gamma_peaks = np.zeros((len(tau), self.num_peaks))
             for i in range(self.num_peaks):

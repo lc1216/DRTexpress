@@ -51,7 +51,7 @@ def calc_gcv(lam_opt, A, b, L, Nd):
         residual_sq = np.linalg.norm(A @ (iH @ b) - b)**2
         trace_val = max(Nd - np.sum(A * iH.T), 1e-6)
         return residual_sq / (trace_val**2)
-    except:
+    except Exception:
         return 1e12
 
 def auto_find_lambda(A, b, L, Nd, gcv_lb):
@@ -74,7 +74,9 @@ def run_internal_batch_drt(data, params):
     tau_ext = params.get('Tau_Ext', 1000.0)
     use_gcv = params.get('Use_GCV', True)
     lam_manual = params.get('Manual_Lambda', 0.001)
-    use_edge = params.get('Use_Edge', True) # 接收边缘保护参数
+    use_edge = params.get('Use_Edge', True)
+    use_L0 = params.get('Use_L0', True)
+    use_C0 = params.get('Use_C0', False)
 
     freq = data[:, 0]
     if freq[0] < freq[-1]:
@@ -87,17 +89,16 @@ def run_internal_batch_drt(data, params):
     M = len(freq)
 
     tau_vec, d_ln_tau, N_tau = generate_tau_grid(freq, density, tau_ext)
-    A_re_full, A_im_full, n_base = build_A_matrix(omega, tau_vec, d_ln_tau, True, False)
+    A_re_full, A_im_full, n_base = build_A_matrix(omega, tau_vec, d_ln_tau, use_L0, use_C0)
 
     diagonals = [np.ones(N_tau), -2*np.ones(N_tau), np.ones(N_tau)]
     L_core = sp.diags(diagonals, [-1, 0, 1], shape=(N_tau, N_tau)).toarray()
     
-    # 根据参数决定是否叠加边缘发散保护矩阵
     if use_edge:
         edge_points = max(1, int(N_tau * 0.05))
         L_bound = np.zeros((N_tau, N_tau))
         for i in range(edge_points):
-            w = 1e5 * ((edge_points - i) / edge_points)**2
+            w = 10.0 * ((edge_points - i) / edge_points)**2
             L_bound[i, i] = w
             L_bound[N_tau-1-i, N_tau-1-i] = w
         L_core += L_bound
