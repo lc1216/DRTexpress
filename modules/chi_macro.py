@@ -469,6 +469,22 @@ class ModChiMacro(QWidget):
             fid.write(f"# EIS-OCV\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-OCV\ntsave=EIS-OCV\ndelay: {cls.num2plain(delay)}\n\n")
             
             if align_start:
+                # =========================================================================
+                # 【GCD 对齐参数说明与配置规则】
+                # CHI 要求 eh 严格大于 el (eh > el)。参数必须根据开路电压 (OCV) 与目标电位的关系动态设定：
+                # 1. 充电对齐 (OCV < Target, pn: p):
+                #    - pn 设为 'p' (充电极性)
+                #    - eh 设为目标对齐电压 (V_lst[0])，到达该电压时自动截止停机
+                #    - el 设为安全下限保护值 (El)，必须严格小于初始 OCV (例如 1.5 V 或 1.0 V)
+                # 2. 放电对齐 (OCV > Target, pn: n):
+                #    - pn 设为 'n' (放电极性)
+                #    - eh 设为安全上限保护值 (Eh)，必须严格大于初始 OCV (例如 2.5 V 或 4.0 V)
+                #    - el 设为目标对齐电压 (V_lst[0])，降至该电压时自动截止停机
+                # =========================================================================
+                align_mode_str = "充电对齐 (OCV < Target)" if is_ch else "放电对齐 (OCV > Target)"
+                fid.write(f"# === GCD Alignment: {align_mode_str} ===\n")
+                fid.write(f"# Rules: if OCV < Target -> pn: p, eh: Target({V_lst[0]:.3f}V), el: Safety Low Limit({El}V)\n")
+                fid.write(f"#        if OCV > Target -> pn: n, eh: Safety High Limit({Eh}V), el: Target({V_lst[0]:.3f}V)\n")
                 fid.write(f"# Align to: {V_lst[0]:.3f} V\ntech: cp\nic: {cls.num2plain(Ic)}\nia: {cls.num2plain(Ia)}\n")
                 fid.write(f"eh: {cls.num2plain(Eh if not is_ch else V_lst[0])}\nel: {cls.num2plain(V_lst[0] if is_ch else El)}\ntc: {cls.num2plain(Tc)}\nta: {cls.num2plain(Ta)}\npn: {'p' if is_ch else 'n'}\n")
                 fid.write(f"si: {cls.num2plain(si)}\ncl: {cls.num2plain(cl)}\nrun\nsave=GCD-Align\ntsave=GCD-Align\ndelay: {cls.num2plain(delay)}\n\n")
