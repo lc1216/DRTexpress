@@ -1,3 +1,4 @@
+# modules/drt_single.py
 import os
 import numpy as np
 import pandas as pd
@@ -109,7 +110,6 @@ class ModDrtSingle(QWidget):
         self._refresh_plot()
 
     def _start_peak_deconv(self):
-        """触发分峰解卷积多线程"""
         if self.data_state.gamma is None:
             self.log_ready.emit("❌ 无法分峰：请先执行 2. Run Global Inversion 获取 DRT 曲线。")
             return
@@ -126,7 +126,6 @@ class ModDrtSingle(QWidget):
         self.peak_worker.start()
 
     def _handle_peak_result(self, res):
-        """刷新显示分峰解卷积谱图"""
         self.data_state.gamma_peaks = res['gamma_peaks']
         self.data_state.gamma_peak_sum = res['gamma_peak_sum']
         self.data_state.peak_params = res['peak_params']
@@ -135,7 +134,6 @@ class ModDrtSingle(QWidget):
         self._refresh_plot()
 
     def _start_kk_check(self):
-        """触发 Kramers-Kronig 依从性判定多线程流水线"""
         if self.data_state.Z_exp is None:
             self.log_ready.emit("❌ 无法校验：请先加载 EIS 基础实验阻抗谱。")
             return
@@ -149,7 +147,6 @@ class ModDrtSingle(QWidget):
         self.kk_worker.start()
 
     def _handle_kk_result(self, res):
-        """刷新并渲染 K-K 校验相对误差残差谱图"""
         self.data_state.KK_res_re = res['KK_res_re']
         self.data_state.KK_res_im = res['KK_res_im']
         
@@ -157,7 +154,7 @@ class ModDrtSingle(QWidget):
         self._refresh_plot()
 
     def _export_config(self):
-        """导出当前界面参数至配置文件以供批处理使用"""
+        """仅提取并导出当前模式下真实生效的拟合算法与物理参数"""
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Export Config", "DRT_Parameters.txt", "Text Files (*.txt)"
         )
@@ -165,28 +162,59 @@ class ModDrtSingle(QWidget):
             return
 
         try:
-            if hasattr(self.ctrl_panel, 'get_params') and callable(self.ctrl_panel.get_params):
-                params = self.ctrl_panel.get_params()
-            else:
-                ui = self.ctrl_panel
-                params = {
-                    'Use_GCV': ui.cb_gcv.isChecked() if hasattr(ui, 'cb_gcv') else True,
-                    'Manual_Lambda': ui.spin_lam.value() if hasattr(ui, 'spin_lam') else 0.001,
-                    'Grid_Density': ui.spin_density.value() if hasattr(ui, 'spin_density') else 20,
-                    'Tau_Ext': ui.spin_tau_ext.value() if hasattr(ui, 'spin_tau_ext') else 1000.0,
-                    'Use_Edge': ui.cb_edge.isChecked() if hasattr(ui, 'cb_edge') else True,
-                    'L1_Ratio': ui.spin_l1.value() if hasattr(ui, 'spin_l1') else 0.0,
-                    'Use_RBF': ui.cb_rbf.isChecked() if hasattr(ui, 'cb_rbf') else True,
-                    'Use_L0': ui.cb_l0.isChecked() if hasattr(ui, 'cb_l0') else True,
-                    'Use_C0': ui.cb_c0.isChecked() if hasattr(ui, 'cb_c0') else False,
-                }
+            ui = self.ctrl_panel
+            mode = ui.dd_mode.currentText()
+            fw = ui.dd_fw.currentText()
 
             with open(file_path, 'w', encoding='utf-8') as f:
-                f.write("# DRTexpress Parameter Config\n")
-                for k, v in params.items():
-                    f.write(f"{k} = {v}\n")
+                f.write("# ========================================================\n")
+                f.write(f"# DRT Active Inversion Configuration\n")
+                f.write(f"# Mode: {mode} | Framework: {fw}\n")
+                f.write("# ========================================================\n\n")
+                
+                # 1. 通用基础物理项
+                f.write("# --- Basic Physical Models ---\n")
+                f.write(f"Global_Mode = {mode}\n")
+                f.write(f"Data_Used = {ui.dd_data.currentText()}\n")
+                f.write(f"Use_L0 = {ui.cb_L0.isChecked()}\n")
+                f.write(f"Use_C0 = {ui.cb_C0.isChecked()}\n\n")
 
-            self.log_ready.emit(f"✅ 当前配置参数已导出到: {os.path.basename(file_path)}")
+                # 2. 算法分支条件导出
+                if mode == 'Standard DRT':
+                    f.write("# --- Algorithm & Kernel Settings ---\n")
+                    f.write(f"Framework = {fw}\n")
+                    if fw == 'Discrete Regularization':
+                        kernel = ui.dd_kernel.currentText()
+                        f.write(f"Reg_Kernel = {kernel}\n")
+                        f.write(f"Deriv_Order = {ui.dd_deriv.currentText()}\n")
+                        if kernel in ['Elastic Net', 'TV Regularization']:
+                            f.write(f"Sparsity_Alpha = {ui.spin_alpha.value()}\n")
+                    elif fw == 'Basis Functions':
+                        f.write(f"Basis_Auto = {ui.cb_basis_auto.isChecked()}\n")
+                        f.write(f"Basis_Type = {ui.dd_basis.currentText()}\n")
+                        f.write(f"RBF_Shape = {ui.dd_rbf_shape.currentText()}\n")
+                        f.write(f"RBF_Val = {ui.spin_rbf_val.value()}\n")
+                    f.write(f"Use_Edge = {ui.cb_edge.isChecked()}\n\n")
+
+                elif mode == 'Bayesian DRT':
+                    f.write("# --- Bayesian Inference Settings ---\n")
+                    bayes_method = ui.dd_bayes_method.currentText()
+                    f.write(f"Bayes_Method = {bayes_method}\n")
+                    if bayes_method == 'ARD Regression (Sklearn)':
+                        f.write(f"ARD_Max_Iter = {ui.spin_ard_iter.value()}\n")
+                        f.write(f"ARD_Tol = {ui.spin_ard_tol.value()}\n")
+                    f.write(f"Use_Edge = {ui.cb_edge.isChecked()}\n\n")
+
+                # 3. 超参数与网格求解项
+                f.write("# --- Hyperparameters & Discretization ---\n")
+                use_gcv = ui.cb_gcv.isChecked()
+                f.write(f"Use_GCV = {use_gcv}\n")
+                if not use_gcv:
+                    f.write(f"Manual_Lambda = {ui.spin_lam.value()}\n")
+                f.write(f"Grid_Density = {ui.spin_density.value()}\n")
+                f.write(f"Tau_Ext = {ui.spin_tau_ext.value()}\n")
+
+            self.log_ready.emit(f"✅ 纯净版配置参数导出完毕: {os.path.basename(file_path)}")
         except Exception as e:
             self.log_ready.emit(f"❌ 导出配置文件失败: {str(e)}")
 

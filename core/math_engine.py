@@ -14,16 +14,50 @@ def generate_tau_grid(freq, density_per_dec, tau_ext):
     d_ln_tau = np.log(tau_vec[1]) - np.log(tau_vec[0])
     return tau_vec, d_ln_tau, N_tau
 
-def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C, use_rbf=True):
+def get_rbf_kernel(r, basis_type='Gaussian', epsilon=1.0):
+    abs_r = np.abs(r)
+    if basis_type == 'Gaussian':
+        return np.exp(-(epsilon * abs_r)**2)
+    elif basis_type == 'C2 Matern':
+        return (1.0 + epsilon * abs_r) * np.exp(-epsilon * abs_r)
+    elif basis_type == 'C4 Matern':
+        return (1.0 + epsilon * abs_r + (epsilon * abs_r)**2 / 3.0) * np.exp(-epsilon * abs_r)
+    elif basis_type == 'Piecewise Linear':
+        return np.maximum(0.0, 1.0 - epsilon * abs_r)
+    elif basis_type == 'B-Splines':
+        u = epsilon * abs_r
+        res = np.zeros_like(u)
+        mask1 = u < 1.0
+        mask2 = (u >= 1.0) & (u < 2.0)
+        res[mask1] = (2.0 / 3.0) - u[mask1]**2 + 0.5 * u[mask1]**3
+        res[mask2] = (1.0 / 6.0) * (2.0 - u[mask2])**3
+        return res
+    else:
+        return np.exp(-(epsilon * abs_r)**2)
+
+def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C, 
+                   use_rbf=False, basis_type='Gaussian', rbf_shape='FWHM Coefficient', rbf_val=2.0):
     Tau_mat, Omega_mat = np.meshgrid(tau_vec, omega)
     WT = Omega_mat * Tau_mat
     
     if use_rbf and len(tau_vec) > 1:
-        # 引入高斯 RBF (Radial Basis Function) 连续离散化核，抑制频域锯齿与高频噪声
         log_tau = np.log(tau_vec)
         d_tau = log_tau[1] - log_tau[0]
-        A_re_drt = (1.0 / (1.0 + WT**2)) * d_tau
-        A_im_drt = (-WT / (1.0 + WT**2)) * d_tau
+        
+        if rbf_shape == 'FWHM Coefficient':
+            fwhm = max(rbf_val * d_tau, 1e-5)
+            epsilon = 2.0 * np.sqrt(np.log(2.0)) / fwhm
+        else:
+            epsilon = max(rbf_val, 1e-4)
+            
+        log_tau_diff = log_tau[:, None] - log_tau[None, :]
+        Phi = get_rbf_kernel(log_tau_diff, basis_type=basis_type, epsilon=epsilon)
+        
+        A_re_raw = (1.0 / (1.0 + WT**2)) * d_tau
+        A_im_raw = (-WT / (1.0 + WT**2)) * d_tau
+        
+        A_re_drt = A_re_raw @ Phi
+        A_im_drt = A_im_raw @ Phi
     else:
         A_re_drt = (1.0 / (1.0 + WT**2)) * d_ln_tau
         A_im_drt = (-WT / (1.0 + WT**2)) * d_ln_tau
@@ -45,13 +79,14 @@ def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C, use_rbf=True):
     A_im = np.hstack([A_im_base, A_im_drt])
     return A_re, A_im, num_base
 
-def calc_gcv(lam_opt, A, b, L, Nd):
+def calc_gcv(lam_opt, A, b, L_sq, n_base, Nd):
+    """
+    鲁棒 GCV 计算：直接接收预构建的对称半正定惩罚方阵 L_sq = L.T @ L
+    """
     lam = 10**lam_opt
-    n_base = A.shape[1] - L.shape[0]
-    
-    Hr = A.T @ A + lam * (L.T @ L)
+    Hr = A.T @ A + lam * L_sq
     Hr[0:n_base, 0:n_base] += 1e-5 * np.eye(n_base)
-    Hr = (Hr + Hr.T) / 2 + 1e-11 * np.max(np.diag(Hr)) * np.eye(Hr.shape[0])
+    Hr = (Hr + Hr.T) / 2.0 + 1e-11 * np.max(np.diag(Hr)) * np.eye(Hr.shape[0])
     
     try:
         iH = np.linalg.solve(Hr, A.T)
@@ -61,12 +96,12 @@ def calc_gcv(lam_opt, A, b, L, Nd):
     except Exception:
         return 1e12
 
-def auto_find_lambda(A, b, L, Nd, gcv_lb):
-    res = minimize_scalar(calc_gcv, bounds=(gcv_lb, 2), args=(A, b, L, Nd), method='bounded')
+def auto_find_lambda(A, b, L_sq, n_base, Nd, gcv_lb):
+    res = minimize_scalar(calc_gcv, bounds=(gcv_lb, 2), args=(A, b, L_sq, n_base, Nd), method='bounded')
     return 10**res.x
 
 def solve_quadprog(H, f, n_base, N_tau):
-    H = (H + H.T) / 2 
+    H = (H + H.T) / 2.0
     lb = np.zeros(n_base + N_tau) 
     try:
         x_opt = solve_qp(P=sp.csc_matrix(H), q=f, G=None, h=None, A=None, b=None, lb=lb, solver="osqp")
@@ -74,7 +109,6 @@ def solve_quadprog(H, f, n_base, N_tau):
             raise ValueError("OSQP solver did not converge")
         return x_opt
     except Exception:
-        # 双重保险：当 OSQP 二次规划因病态矩阵不收敛时，自动退化至 Scipy 非负最小二乘 (NNLS)
         try:
             vals, vecs = np.linalg.eigh(H)
             vals = np.maximum(vals, 1e-12)
@@ -90,11 +124,16 @@ def run_internal_batch_drt(data, params):
     tau_ext = params.get('Tau_Ext', 1000.0)
     use_gcv = params.get('Use_GCV', True)
     lam_manual = params.get('Manual_Lambda', 0.001)
-    l1_ratio = params.get('L1_Ratio', 0.0)  # Elastic Net L1 混合正则化参数
+    l1_ratio = params.get('L1_Ratio', 0.15)
+    deriv_order = params.get('Deriv_Order', '2nd-order')
+    reg_kernel = params.get('Reg_Kernel', 'Elastic Net')
     use_edge = params.get('Use_Edge', True)
     use_L0 = params.get('Use_L0', True)
     use_C0 = params.get('Use_C0', False)
-    use_rbf = params.get('Use_RBF', True)
+    use_rbf = params.get('Use_RBF', False)
+    basis_type = params.get('Basis_Type', 'Gaussian')
+    rbf_shape = params.get('RBF_Shape', 'FWHM Coefficient')
+    rbf_val = params.get('RBF_Val', 2.0)
 
     freq = data[:, 0]
     if freq[0] < freq[-1]:
@@ -107,40 +146,69 @@ def run_internal_batch_drt(data, params):
     M = len(freq)
 
     tau_vec, d_ln_tau, N_tau = generate_tau_grid(freq, density, tau_ext)
-    A_re_full, A_im_full, n_base = build_A_matrix(omega, tau_vec, d_ln_tau, use_L0, use_C0, use_rbf=use_rbf)
+    A_re_full, A_im_full, n_base = build_A_matrix(
+        omega, tau_vec, d_ln_tau, use_L0, use_C0, 
+        use_rbf=use_rbf, basis_type=basis_type, rbf_shape=rbf_shape, rbf_val=rbf_val
+    )
 
-    diagonals = [np.ones(N_tau), -2*np.ones(N_tau), np.ones(N_tau)]
-    L_core = sp.diags(diagonals, [-1, 0, 1], shape=(N_tau, N_tau)).toarray()
+    # 1. 基础 1 阶/ 2 阶导数矩阵构建 (严格 N_tau x N_tau)
+    L_core = np.zeros((N_tau, N_tau))
+    if deriv_order == '1st-order':
+        for i in range(N_tau - 1):
+            L_core[i, i] = -1.0
+            L_core[i, i + 1] = 1.0
+    else:
+        for i in range(1, N_tau - 1):
+            L_core[i, i - 1] = 1.0
+            L_core[i, i] = -2.0
+            L_core[i, i + 1] = 1.0
+        L_core[0, 0] = -1.0; L_core[0, 1] = 1.0
+        L_core[-1, -1] = 1.0; L_core[-1, -2] = -1.0
     
     if use_edge:
         edge_points = max(1, int(N_tau * 0.05))
-        L_bound = np.zeros((N_tau, N_tau))
         for i in range(edge_points):
             w = 10.0 * ((edge_points - i) / edge_points)**2
-            L_bound[i, i] = w
-            L_bound[N_tau-1-i, N_tau-1-i] = w
-        L_core += L_bound
+            L_core[i, i] += w
+            L_core[N_tau - 1 - i, N_tau - 1 - i] += w
         
-    L = sp.block_diag((sp.csr_matrix((n_base, n_base)), L_core)).toarray()
+    L_main = np.zeros((n_base + N_tau, n_base + N_tau))
+    L_main[n_base:, n_base:] = L_core
+    L2_penalty = L_main.T @ L_main
+
+    # 2. TV 正则化一阶方阵惩罚
+    L_tv_core = np.zeros((N_tau, N_tau))
+    for i in range(N_tau - 1):
+        L_tv_core[i, i] = -1.0
+        L_tv_core[i, i + 1] = 1.0
+    L_tv_full = np.zeros((n_base + N_tau, n_base + N_tau))
+    L_tv_full[n_base:, n_base:] = L_tv_core
+    L_tv_penalty = L_tv_full.T @ L_tv_full
+
+    # 3. 组装复合惩罚方阵 L_sq
+    if reg_kernel == 'TV Regularization':
+        L_penalty_final = (1.0 - l1_ratio) * L2_penalty + l1_ratio * L_tv_penalty
+    elif reg_kernel == 'Elastic Net':
+        L_penalty_final = (1.0 - l1_ratio) * L2_penalty
+    else:
+        L_penalty_final = L2_penalty
 
     A = np.vstack([A_re_full, A_im_full])
     b = np.concatenate([np.real(Z_exp), np.imag(Z_exp)])
     Nd = 2 * M
 
-    lam_opt = auto_find_lambda(A, b, L, Nd, -6) if use_gcv else lam_manual
+    lam_opt = auto_find_lambda(A, b, L_penalty_final, n_base, Nd, -6) if use_gcv else lam_manual
     
-    # 1. 组装 Hessian 矩阵 (L2 范数项)
-    H = A.T @ A + lam_opt * (L.T @ L)
+    H = A.T @ A + lam_opt * L_penalty_final
     H[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
-    
-    # 2. 构建线性项 (叠加 Elastic Net L1 范数稀疏惩罚项)
-    f_vec = -2 * (A.T @ b)
-    if l1_ratio > 0:
+    f_vec = -2.0 * (A.T @ b)
+
+    if reg_kernel == 'Elastic Net' and l1_ratio > 0:
         l1_pen = np.zeros(n_base + N_tau)
         l1_pen[n_base:] = l1_ratio * lam_opt
         f_vec += l1_pen
     
-    mu = solve_quadprog(2*H, f_vec, n_base, N_tau)
+    mu = solve_quadprog(2 * H, f_vec, n_base, N_tau)
     gamma = mu[n_base:]
 
     freq_out = 1.0 / (2 * np.pi * tau_vec)

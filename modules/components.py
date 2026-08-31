@@ -9,7 +9,6 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from core.models import DRTParameters
 
-# 绿底白色对号与纯数值输入框（无上下按键）的 QSS 样式表
 PANEL_QSS = """
 QCheckBox {
     color: #1F2937;
@@ -41,7 +40,6 @@ QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit {
 QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QLineEdit:focus {
     border: 1.5px solid #10B981;
 }
-/* 隐藏数值输入框的上下调节微调按键 */
 QSpinBox::up-button, QSpinBox::down-button,
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
     width: 0px;
@@ -68,12 +66,11 @@ class ControlPanel(QWidget):
         super().__init__()
         self.setStyleSheet(PANEL_QSS)
         self._init_ui()
-        self._remove_spin_buttons()  # 取消所有数值框的上下按键
+        self._remove_spin_buttons()
         self._connect_signals()
         self._toggle_dynamic_ui()
 
     def _remove_spin_buttons(self):
-        """批量去除所有 SpinBox 的上下按键并设为居中纯数值输入"""
         for spin in self.findChildren((QSpinBox, QDoubleSpinBox)):
             spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
             spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -145,7 +142,7 @@ class ControlPanel(QWidget):
         self.wg_reg_params = QWidget()
         hb_rp = QHBoxLayout(self.wg_reg_params); hb_rp.setContentsMargins(0, 0, 0, 0); hb_rp.setSpacing(4)
         hb_rp.addWidget(QLabel("α:"))
-        self.spin_alpha = QDoubleSpinBox(); self.spin_alpha.setRange(0.01, 1.0); self.spin_alpha.setValue(0.15); self.spin_alpha.setMaximumWidth(50)
+        self.spin_alpha = QDoubleSpinBox(); self.spin_alpha.setRange(0.0, 1.0); self.spin_alpha.setValue(0.15); self.spin_alpha.setMaximumWidth(50)
         hb_rp.addWidget(self.spin_alpha)
         hb_rp.addWidget(QLabel("Deriv:"))
         self.dd_deriv = QComboBox(); self.dd_deriv.addItems(['1st-order', '2nd-order']); self.dd_deriv.setCurrentText('2nd-order'); self.dd_deriv.setMaximumWidth(85)
@@ -176,7 +173,7 @@ class ControlPanel(QWidget):
         grid.addWidget(self.cb_gcv, row, 0, 1, 2); row += 1
 
         grid.addWidget(QLabel("Manual λ:"), row, 0)
-        self.spin_lam = QDoubleSpinBox(); self.spin_lam.setDecimals(4); self.spin_lam.setRange(1e-6, 10.0); self.spin_lam.setValue(0.001); self.spin_lam.setEnabled(False)
+        self.spin_lam = QDoubleSpinBox(); self.spin_lam.setDecimals(6); self.spin_lam.setRange(1e-7, 10.0); self.spin_lam.setValue(0.001); self.spin_lam.setEnabled(False)
         grid.addWidget(self.spin_lam, row, 1); row += 1
 
         hb_grid = QHBoxLayout(); hb_grid.setSpacing(4)
@@ -196,7 +193,6 @@ class ControlPanel(QWidget):
         self.cb_manual_axis = QCheckBox("Enable Manual Axes")
         grid.addWidget(self.cb_manual_axis, row, 0, 1, 2); row += 1
 
-        # 2x4 紧凑网格显示范围控制
         self.wg_axes = QWidget()
         grid_ax = QGridLayout(self.wg_axes)
         grid_ax.setContentsMargins(0, 0, 0, 0)
@@ -286,7 +282,6 @@ class ControlPanel(QWidget):
         self.dd_bayes_method.currentTextChanged.connect(self._toggle_dynamic_ui)
         self.dd_peak_mode.currentTextChanged.connect(self._toggle_peak_mode)
         
-        # 坐标轴与置信区间参数触发重绘绑定
         self.cb_manual_axis.toggled.connect(self.wg_axes.setEnabled)
         self.cb_manual_axis.toggled.connect(self.axis_update_requested.emit)
         self.spin_x_min.valueChanged.connect(self.axis_update_requested.emit)
@@ -331,7 +326,6 @@ class ControlPanel(QWidget):
         self.wg_basis_select.setVisible(is_basis and is_standard)
         self.wg_rbf_shape.setVisible(is_basis and is_standard)
 
-        # 联动过滤不确定性分析图层菜单
         self.dd_ci.blockSignals(True)
         current_ci = self.dd_ci.currentText()
         self.dd_ci.clear()
@@ -357,6 +351,34 @@ class ControlPanel(QWidget):
             'x_max': self.spin_x_max.value(),
             'y_min': self.spin_y_min.value(),
             'y_max': self.spin_y_max.value()
+        }
+
+    def get_all_params_dict(self) -> dict:
+        """导出所有可调节的细粒度参数字典"""
+        return {
+            'Use_L0': self.cb_L0.isChecked(),
+            'Use_C0': self.cb_C0.isChecked(),
+            'Global_Mode': self.dd_mode.currentText(),
+            'Framework': self.dd_fw.currentText(),
+            'Data_Used': self.dd_data.currentText(),
+            'Bayes_Method': self.dd_bayes_method.currentText(),
+            'ARD_Max_Iter': self.spin_ard_iter.value(),
+            'ARD_Tol': self.spin_ard_tol.value(),
+            'Reg_Kernel': self.dd_kernel.currentText(),
+            'Sparsity_Alpha': self.spin_alpha.value(),
+            'Deriv_Order': self.dd_deriv.currentText(),
+            'Use_Edge': self.cb_edge.isChecked(),
+            'Basis_Auto': self.cb_basis_auto.isChecked(),
+            'Basis_Type': self.dd_basis.currentText(),
+            'RBF_Shape': self.dd_rbf_shape.currentText(),
+            'RBF_Val': self.spin_rbf_val.value(),
+            'Use_GCV': self.cb_gcv.isChecked(),
+            'Manual_Lambda': self.spin_lam.value(),
+            'Grid_Density': self.spin_density.value(),
+            'Tau_Ext': self.spin_tau_ext.value(),
+            'CI_Method': self.dd_ci.currentText(),
+            'Peak_Fit_Mode': self.dd_peak_mode.currentText(),
+            'Num_Peaks': self.spin_peaks.value()
         }
 
     def _emit_params(self):
@@ -502,7 +524,6 @@ class PlotPanel(QWidget):
                 self.ax.set_xlabel("Frequency (Hz)"); self.ax.set_ylabel("Relative Error (%)")
                 self.ax.legend()
 
-        # 通用手动坐标轴覆盖逻辑
         if axis_cfg and axis_cfg.get('enabled') and view_mode != 'Nyquist Plot (EIS Data)':
             self.ax.set_xlim(10**axis_cfg['x_min'], 10**axis_cfg['x_max'])
             self.ax.set_ylim(axis_cfg['y_min'], axis_cfg['y_max'])

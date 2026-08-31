@@ -9,13 +9,14 @@ from PyQt6.QtGui import QFont
 from modules.drt_single import ModDrtSingle
 from modules.drt_batch import ModDrtBatch
 from modules.chi_macro import ModChiMacro
+from modules.insitu_gcd import ModInSituGcd  # 导入原位 GCD 重构新模块
 from modules.settings import ModSettings
 
 class WorkstationPlatform(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Pro Electrochemical Workstation Assistant (Modular Core V4)")
-        self.setMinimumSize(960, 600)  # 弹性适应低分辨率屏幕，交由 QScrollArea 吸收高度溢出
+        self.setMinimumSize(960, 600)
         self.resize(1350, 880)
         self.module_cache = {}
         
@@ -48,10 +49,12 @@ class WorkstationPlatform(QMainWindow):
         self.nav_combo = QComboBox()
         self.nav_combo.setStyleSheet("font-weight: bold; padding: 4px;")
         
+        # 按照需求：将原位 GCD 模块注册在 Settings 模块正上方
         self.routes = [
             ("🔍 Advanced Single DRT Analysis", ModDrtSingle),
             ("⚡ EIS-DRT Batch Pipeline", ModDrtBatch),
             ("📄 CHI Smart Macro Generator", ModChiMacro),
+            ("🔋 In-Situ EIS-GCD Curve Reconstructor", ModInSituGcd),
             ("⚙️ Global UI Settings", ModSettings)
         ]
         
@@ -63,7 +66,6 @@ class WorkstationPlatform(QMainWindow):
         
         self.stack_controls = QStackedWidget()
         
-        # 【核心修复】使用 QScrollArea 包裹控制面板，防止字体放大时超出屏幕高度几何限制
         scroll_controls = QScrollArea()
         scroll_controls.setWidgetResizable(True)
         scroll_controls.setFrameShape(QFrame.Shape.NoFrame)

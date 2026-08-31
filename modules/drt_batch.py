@@ -1,3 +1,4 @@
+# modules/drt_batch.py
 import os
 import sys
 import numpy as np
@@ -238,7 +239,6 @@ class ModDrtBatch(QWidget):
         self._update_render_style_options("EIS Data Overlay")
 
     def _update_render_style_options(self, view_text):
-        """动态更新显示选项"""
         self.dd_render_style.blockSignals(True)
         self.dd_render_style.clear()
         if view_text == "EIS Data Overlay":
@@ -249,7 +249,6 @@ class ModDrtBatch(QWidget):
         self._render_current_view()
 
     def _apply_scientific_grid(self, ax, title, xlabel, ylabel, is_3d=False):
-        """应用学术规范网格"""
         ax.grid(True, which='major', color='gray', linestyle='--', linewidth=0.8, alpha=0.5)
         if not is_3d:
             ax.grid(True, which='minor', color='gray', linestyle=':', linewidth=0.5, alpha=0.2)
@@ -273,35 +272,65 @@ class ModDrtBatch(QWidget):
 
     def _load_params(self):
         file, _ = QFileDialog.getOpenFileName(self, "Select Parameter Config", "", "Text Files (*.txt)")
-        if not file: return
+        if not file: 
+            return
+            
         try:
             params_dict = {}
             with open(file, 'r', encoding='utf-8', errors='ignore') as f:
                 for line in f:
                     line = line.strip()
-                    if not line or line.startswith(('%', '#')): continue
+                    if not line or line.startswith(('%', '#')): 
+                        continue
                     if '=' in line:
                         key, val_str = line.split('=', 1)
                         key = key.strip()
                         val_str = val_str.strip()
-                        if val_str.lower() == 'true': val = True
-                        elif val_str.lower() == 'false': val = False
+                        if val_str.lower() == 'true': 
+                            val = True
+                        elif val_str.lower() == 'false': 
+                            val = False
                         else:
-                            try: val = float(val_str) if '.' in val_str else int(val_str)
-                            except ValueError: val = val_str
+                            try:
+                                val = float(val_str) if ('.' in val_str or 'e' in val_str.lower()) else int(val_str)
+                            except ValueError:
+                                val = val_str
                         params_dict[key] = val
                         
             self.drt_params = params_dict
-            self.lbl_param_status.setText(f"Parameter Status: Overridden [{os.path.basename(file)}]")
+            self.lbl_param_status.setText(f"Parameter Status: Active File [{os.path.basename(file)}]")
             self.lbl_param_status.setStyleSheet("color: #D95319; font-size: 11px; font-weight: bold;")
-            self.log_ready.emit(f"✅ 成功加载外部配置，覆盖默认参数规则 (Manual Override active)")
+            self.log_ready.emit(f"✅ 成功加载外部拟合配置 [{os.path.basename(file)}] (生效参数项: {len(params_dict)})")
         except Exception as e:
             QMessageBox.critical(self, "Parse Error", f"Failed to parse config file: {e}")
 
     def get_active_parameters(self) -> dict:
-        """解析实时计算参数并同步映射至 core/math_engine.py"""
+        """根据当前文件导入状态或单谱 UI 状态，动态组装生效的参数包"""
         if self.drt_params:
-            return self.drt_params
+            p = self.drt_params
+            framework = p.get('Framework', 'Discrete Regularization')
+            use_rbf = (framework == 'Basis Functions') or p.get('Use_RBF', False)
+            
+            return {
+                'Global_Mode': p.get('Global_Mode', 'Standard DRT'),
+                'Framework': framework,
+                'Data_Used': p.get('Data_Used', 'Combined Re-Im Data'),
+                'Use_L0': p.get('Use_L0', True),
+                'Use_C0': p.get('Use_C0', False),
+                'Reg_Kernel': p.get('Reg_Kernel', 'Elastic Net'),
+                'L1_Ratio': p.get('Sparsity_Alpha', p.get('L1_Ratio', 0.15)),
+                'Deriv_Order': p.get('Deriv_Order', '2nd-order'),
+                'Use_Edge': p.get('Use_Edge', True),
+                'Use_RBF': use_rbf,
+                'Basis_Auto': p.get('Basis_Auto', True),
+                'Basis_Type': p.get('Basis_Type', 'Gaussian'),
+                'RBF_Shape': p.get('RBF_Shape', 'FWHM Coefficient'),
+                'RBF_Val': p.get('RBF_Val', 2.0),
+                'Use_GCV': p.get('Use_GCV', True),
+                'Manual_Lambda': p.get('Manual_Lambda', 0.001),
+                'Grid_Density': p.get('Grid_Density', 20),
+                'Tau_Ext': p.get('Tau_Ext', 1000.0)
+            }
 
         main_win = self.window()
         single_mod = None
@@ -313,30 +342,51 @@ class ModDrtBatch(QWidget):
 
         if single_mod and hasattr(single_mod, 'ctrl_panel'):
             ui = single_mod.ctrl_panel
-            if hasattr(ui, 'get_params') and callable(ui.get_params):
-                return ui.get_params()
-            
+            fw = ui.dd_fw.currentText()
             return {
-                'Use_GCV': ui.cb_gcv.isChecked() if hasattr(ui, 'cb_gcv') else True,
-                'Manual_Lambda': ui.spin_lam.value() if hasattr(ui, 'spin_lam') else 0.001,
-                'Grid_Density': ui.spin_density.value() if hasattr(ui, 'spin_density') else 20,
-                'Tau_Ext': ui.spin_tau_ext.value() if hasattr(ui, 'spin_tau_ext') else 1000.0,
-                'Use_Edge': ui.cb_edge.isChecked() if hasattr(ui, 'cb_edge') else True,
-                'L1_Ratio': ui.spin_l1.value() if hasattr(ui, 'spin_l1') else (ui.spin_alpha.value() if hasattr(ui, 'spin_alpha') else 0.0),
-                'Use_RBF': ui.cb_rbf.isChecked() if hasattr(ui, 'cb_rbf') else True,
-                'Use_L0': ui.cb_l0.isChecked() if hasattr(ui, 'cb_l0') else True,
-                'Use_C0': ui.cb_c0.isChecked() if hasattr(ui, 'cb_c0') else False,
-                'Data_Used': ui.dd_data.currentText() if hasattr(ui, 'dd_data') else 'Combined Re-Im Data'
-            }
-        else:
-            return {
-                'Use_GCV': True, 'Manual_Lambda': 0.001, 'Grid_Density': 20, 'Tau_Ext': 1000.0,
-                'Use_Edge': True, 'L1_Ratio': 0.0, 'Use_RBF': True, 'Use_L0': True, 'Use_C0': False,
-                'Data_Used': 'Combined Re-Im Data'
+                'Global_Mode': ui.dd_mode.currentText(),
+                'Framework': fw,
+                'Data_Used': ui.dd_data.currentText(),
+                'Use_L0': ui.cb_L0.isChecked(),
+                'Use_C0': ui.cb_C0.isChecked(),
+                'Reg_Kernel': ui.dd_kernel.currentText(),
+                'L1_Ratio': ui.spin_alpha.value(),
+                'Deriv_Order': ui.dd_deriv.currentText(),
+                'Use_Edge': ui.cb_edge.isChecked(),
+                'Use_RBF': (fw == 'Basis Functions'),
+                'Basis_Auto': ui.cb_basis_auto.isChecked(),
+                'Basis_Type': ui.dd_basis.currentText(),
+                'RBF_Shape': ui.dd_rbf_shape.currentText(),
+                'RBF_Val': ui.spin_rbf_val.value(),
+                'Use_GCV': ui.cb_gcv.isChecked(),
+                'Manual_Lambda': ui.spin_lam.value(),
+                'Grid_Density': ui.spin_density.value(),
+                'Tau_Ext': ui.spin_tau_ext.value()
             }
 
+        return {
+            'Global_Mode': 'Standard DRT',
+            'Framework': 'Discrete Regularization',
+            'Data_Used': 'Combined Re-Im Data',
+            'Use_L0': True,
+            'Use_C0': False,
+            'Reg_Kernel': 'Elastic Net',
+            'L1_Ratio': 0.15,
+            'Deriv_Order': '2nd-order',
+            'Use_Edge': True,
+            'Use_RBF': False,
+            'Basis_Auto': True,
+            'Basis_Type': 'Gaussian',
+            'RBF_Shape': 'FWHM Coefficient',
+            'RBF_Val': 2.0,
+            'Use_GCV': True,
+            'Manual_Lambda': 0.001,
+            'Grid_Density': 20,
+            'Tau_Ext': 1000.0
+        }
+
     def _handle_load_files(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "Select Raw EIS Files", "", "Data Files (*.txt *.csv *.xls);;All Files (*)")
+        files, _ = QFileDialog.getOpenFileNames(self, "Select Raw EIS Files", "", "Data Files (*.txt *.csv *.xls *.dat);;All Files (*)")
         if files:
             self.raw_files = files
             self.lbl_files.setText(f"{len(files)} files selected.")
@@ -349,7 +399,8 @@ class ModDrtBatch(QWidget):
             return
         
         out_dir = self.edit_pre_dir.text()
-        if not os.path.exists(out_dir): os.makedirs(out_dir)
+        if not os.path.exists(out_dir): 
+            os.makedirs(out_dir)
         
         prefix = self.edit_pre_prefix.text().strip()
         ext = self.dd_pre_ext.currentText()
@@ -358,15 +409,29 @@ class ModDrtBatch(QWidget):
         success_count = 0
         for fp in self.raw_files:
             try:
-                try: data = np.loadtxt(fp, comments=('#', '%'))
-                except: data = np.loadtxt(fp, delimiter=',', comments=('#', '%'))
-                    
-                if data.ndim == 2 and data.shape[1] >= 3:
+                data_list = []
+                with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+                    for line in f:
+                        line_str = line.strip()
+                        if not line_str or line_str.startswith(('#', '%')):
+                            continue
+                        parts = line_str.replace(',', ' ').split()
+                        try:
+                            nums = [float(p) for p in parts]
+                            if len(nums) >= 3:
+                                data_list.append(nums[:3])
+                        except ValueError:
+                            continue
+
+                data = np.array(data_list)
+                if data.ndim == 2 and data.shape[0] > 0 and data.shape[1] >= 3:
                     base_name = os.path.splitext(os.path.basename(fp))[0]
                     new_name = f"{prefix}-{base_name}{ext}" if prefix else f"{base_name}{ext}"
-                    np.savetxt(os.path.join(out_dir, new_name), data[:, :3], delimiter=delimiter, fmt='%.8e')
+                    np.savetxt(os.path.join(out_dir, new_name), data, delimiter=delimiter, fmt='%.8e')
                     success_count += 1
-            except: continue
+            except Exception as e:
+                self.log_ready.emit(f"⚠️ 预处理跳过文件 {os.path.basename(fp)}: {str(e)}")
+                continue
                 
         self.log_ready.emit(f"✅ Preprocessing complete: {success_count}/{len(self.raw_files)} files saved.")
 
@@ -383,7 +448,6 @@ class ModDrtBatch(QWidget):
         self._update_render_style_options("DRT Results Overlay")
 
     def _render_current_view(self):
-        """核心渲染引擎"""
         self.fig.clear()
         
         current_mode = self.dd_panel_view.currentText()
@@ -552,7 +616,7 @@ class ModDrtBatch(QWidget):
         prefix = self.edit_drt_prefix.text()
         
         active_params = self.get_active_parameters()
-        self.log_ready.emit(f"🚀 启动大批量自动化求解管线，挂载约束项数: {len(active_params)}...")
+        self.log_ready.emit(f"🚀 启动大批量自动化求解管线，挂载有效参数项: {len(active_params)}...")
         
         self.worker = BatchDRTWorker(target_files, out_dir, prefix, active_params)
         self.worker.progress.connect(lambda c, t, f: self.log_ready.emit(f"[{c}/{t}] 反演归档中: {f}"))

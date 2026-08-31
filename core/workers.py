@@ -1,3 +1,4 @@
+# core/workers.py
 import os
 import sys
 import numpy as np
@@ -9,7 +10,6 @@ from sklearn.linear_model import ARDRegression
 import core.math_engine as eng
 
 def gaussian_mix(x, *params):
-    """高斯多峰混合函数，用于峰值解卷积的非线性拟合"""
     y = np.zeros_like(x)
     for i in range(0, len(params), 3):
         amp, mu, sigma = params[i:i+3]
@@ -17,13 +17,11 @@ def gaussian_mix(x, *params):
     return y
 
 class BaseWorker(QThread):
-    """带系统日志标准输出的标准轻量子线程基类"""
     finished = pyqtSignal()
     error = pyqtSignal(str)
     log_msg = pyqtSignal(str)
 
 class GlobalInversionWorker(BaseWorker):
-    """完成重型单一阻抗解卷积逆问题矩阵运算的鲁棒多线程工作器"""
     result_ready = pyqtSignal(dict)
 
     def __init__(self, data_state, params):
@@ -40,26 +38,63 @@ class GlobalInversionWorker(BaseWorker):
             M = len(f)
             
             tau_vec, d_ln_tau, N_tau = eng.generate_tau_grid(f, self.p.density, self.p.tau_ext)
-            A_re_full, A_im_full, n_base = eng.build_A_matrix(omega, tau_vec, d_ln_tau, self.p.use_L0, self.p.use_C0)
             
-            diagonals = [np.ones(N_tau), -2*np.ones(N_tau), np.ones(N_tau)]
-            L_core = sp.diags(diagonals, [-1, 0, 1], shape=(N_tau, N_tau)).toarray()
+            use_rbf = (getattr(self.p, 'framework', 'Discrete Regularization') == 'Basis Functions')
+            basis_type = getattr(self.p, 'basis_type', 'Gaussian')
+            rbf_shape = getattr(self.p, 'rbf_shape', 'FWHM Coefficient')
+            rbf_val = getattr(self.p, 'rbf_val', 2.0)
+            
+            A_re_full, A_im_full, n_base = eng.build_A_matrix(
+                omega, tau_vec, d_ln_tau, self.p.use_L0, self.p.use_C0,
+                use_rbf=use_rbf, basis_type=basis_type, rbf_shape=rbf_shape, rbf_val=rbf_val
+            )
+            
+            deriv_order = getattr(self.p, 'deriv_order', '2nd-order')
+            L_core = np.zeros((N_tau, N_tau))
+            if deriv_order == '1st-order':
+                for i in range(N_tau - 1):
+                    L_core[i, i] = -1.0
+                    L_core[i, i + 1] = 1.0
+            else:
+                for i in range(1, N_tau - 1):
+                    L_core[i, i - 1] = 1.0
+                    L_core[i, i] = -2.0
+                    L_core[i, i + 1] = 1.0
+                L_core[0, 0] = -1.0; L_core[0, 1] = 1.0
+                L_core[-1, -1] = 1.0; L_core[-1, -2] = -1.0
             
             if self.p.use_edge:
                 self.log_msg.emit(">> 边缘发散保护 (L_bound) 已激活。")
                 edge_points = max(1, int(N_tau * 0.05))
-                L_bound = np.zeros((N_tau, N_tau))
-                # 调整权重系数为 10.0，放置过大条件数引发 Hessian 矩阵病态
                 for i in range(edge_points):
                     w = 10.0 * ((edge_points - i) / edge_points)**2
-                    L_bound[i, i] = w
-                    L_bound[N_tau-1-i, N_tau-1-i] = w
-                L_core += L_bound
+                    L_core[i, i] += w
+                    L_core[N_tau - 1 - i, N_tau - 1 - i] += w
             else:
                 self.log_msg.emit(">> 警告：边缘发散保护已关闭 (纯正经典 DRTtools 模式)。")
                 
-            L = sp.block_diag((sp.csr_matrix((n_base, n_base)), L_core)).toarray()
-            
+            L_main = np.zeros((n_base + N_tau, n_base + N_tau))
+            L_main[n_base:, n_base:] = L_core
+            L2_penalty = L_main.T @ L_main
+
+            L_tv_core = np.zeros((N_tau, N_tau))
+            for i in range(N_tau - 1):
+                L_tv_core[i, i] = -1.0
+                L_tv_core[i, i + 1] = 1.0
+            L_tv_full = np.zeros((n_base + N_tau, n_base + N_tau))
+            L_tv_full[n_base:, n_base:] = L_tv_core
+            L_tv_penalty = L_tv_full.T @ L_tv_full
+
+            alpha = getattr(self.p, 'sparsity_alpha', 0.15)
+            kernel = getattr(self.p, 'reg_kernel', 'Elastic Net')
+
+            if kernel == 'TV Regularization':
+                L_penalty_final = (1.0 - alpha) * L2_penalty + alpha * L_tv_penalty
+            elif kernel == 'Elastic Net':
+                L_penalty_final = (1.0 - alpha) * L2_penalty
+            else:
+                L_penalty_final = L2_penalty
+
             if self.p.data_used == 'Combined Re-Im Data':
                 A = np.vstack([A_re_full, A_im_full])
                 b = np.concatenate([np.real(Z_exp), np.imag(Z_exp)])
@@ -75,9 +110,10 @@ class GlobalInversionWorker(BaseWorker):
             if self.p.mode == 'Bayesian DRT' and self.p.bayes_method == 'ARD Regression (Sklearn)':
                 self.log_msg.emit("启动机器学习 Sklearn ARD 贝叶斯内核分析...")
                 
-                lam_base = eng.auto_find_lambda(A, b, L, Nd, gcv_lb) if self.p.use_gcv else self.p.lam_manual
-                A_aug = np.vstack([A, np.sqrt(lam_base) * L])
-                b_aug = np.concatenate([b, np.zeros(L.shape[0])])
+                lam_base = eng.auto_find_lambda(A, b, L_penalty_final, n_base, Nd, gcv_lb) if self.p.use_gcv else self.p.lam_manual
+                L_chol = np.linalg.cholesky(L_penalty_final + 1e-8 * np.eye(L_penalty_final.shape[0]))
+                A_aug = np.vstack([A, np.sqrt(lam_base) * L_chol.T])
+                b_aug = np.concatenate([b, np.zeros(L_penalty_final.shape[0])])
                 
                 scale_Z = np.max(np.abs(b_aug)) if np.max(np.abs(b_aug)) > 0 else 1.0
                 b_scaled = b_aug / scale_Z
@@ -93,16 +129,20 @@ class GlobalInversionWorker(BaseWorker):
                 
                 mu = np.clip(reg.coef_, 0, None) * scale_Z
             else:
-                lam_opt = eng.auto_find_lambda(A, b, L, Nd, gcv_lb) if self.p.use_gcv else self.p.lam_manual
+                lam_opt = eng.auto_find_lambda(A, b, L_penalty_final, n_base, Nd, gcv_lb) if self.p.use_gcv else self.p.lam_manual
                 self.log_msg.emit(f"执行鲁棒物理回归解算，使用 λ = {lam_opt:.6e}...")
                 
-                H = A.T @ A + lam_opt * (L.T @ L)
+                H = A.T @ A + lam_opt * L_penalty_final
                 H[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
-                f_vec = -2 * (A.T @ b)
-                
-                mu = eng.solve_quadprog(2*H, f_vec, n_base, N_tau)
+                f_vec = -2.0 * (A.T @ b)
 
-            # 动态解耦提取 mu 数组中的基础物理参数与 DRT 谱图向量
+                if kernel == 'Elastic Net' and alpha > 0:
+                    l1_penalty = np.zeros(n_base + N_tau)
+                    l1_penalty[n_base:] = alpha * lam_opt
+                    f_vec += l1_penalty
+
+                mu = eng.solve_quadprog(2 * H, f_vec, n_base, N_tau)
+
             idx = 0
             R_inf = mu[idx]
             idx += 1
@@ -119,7 +159,6 @@ class GlobalInversionWorker(BaseWorker):
 
             gamma = mu[idx:]
 
-            # 构建完整的参数向量以计算重构拟合曲线
             mu_final = np.concatenate([
                 [R_inf],
                 [L_0] if self.p.use_L0 else [],
@@ -142,7 +181,7 @@ class GlobalInversionWorker(BaseWorker):
                     active_idx = np.concatenate([base_active, drt_active])
                     
                     if np.any(active_idx):
-                        H_full = A.T @ A + lam_opt * (L.T @ L)
+                        H_full = A.T @ A + lam_opt * L_penalty_final
                         H_full[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
                         H_active = H_full[np.ix_(active_idx, active_idx)]
                         try:
@@ -158,7 +197,7 @@ class GlobalInversionWorker(BaseWorker):
                 elif self.p.ci_method == 'Bootstrap Residuals':
                     self.log_msg.emit(">> 正在执行蒙特卡洛残差重采样 Bootstrap 自举循环 (15次演批)...")
                     gamma_boot_list = []
-                    H_base = A.T @ A + lam_opt * (L.T @ L)
+                    H_base = A.T @ A + lam_opt * L_penalty_final
                     H_base[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
                     
                     for boot_i in range(15):
@@ -209,7 +248,6 @@ class GlobalInversionWorker(BaseWorker):
 
 
 class PeakDeconvWorker(BaseWorker):
-    """DRT 谱图高斯多峰分峰解卷积多线程工作器"""
     result_ready = pyqtSignal(dict)
 
     def __init__(self, data_state, num_peaks: int, mode: str):
@@ -273,7 +311,6 @@ class PeakDeconvWorker(BaseWorker):
 
 
 class KKWorker(BaseWorker):
-    """Kramers-Kronig (K-K) 依从性校验多线程工作器"""
     result_ready = pyqtSignal(dict)
 
     def __init__(self, data_state):
