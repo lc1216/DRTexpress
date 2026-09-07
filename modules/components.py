@@ -57,6 +57,7 @@ class ControlPanel(QWidget):
     load_requested = pyqtSignal()
     export_config_requested = pyqtSignal()
     export_report_requested = pyqtSignal()
+    export_drt_requested = pyqtSignal()  # 专用于导出 DRT 及分峰绘图数据
     run_inversion_requested = pyqtSignal(DRTParameters)
     run_kk_requested = pyqtSignal()
     run_peak_requested = pyqtSignal()
@@ -80,13 +81,11 @@ class ControlPanel(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
 
-        # 1. 数据输入区域
         self.btn_load = QPushButton("📂 1. Load EIS Data")
         self.btn_load.setMinimumHeight(35)
         self.btn_load.setStyleSheet("font-weight: bold; font-size: 13px;")
         layout.addWidget(self.btn_load)
 
-        # 2. 物理与算法网格参数配置
         grp_params = QGroupBox("Core Configuration")
         grid = QGridLayout(grp_params)
         grid.setContentsMargins(6, 8, 6, 8)
@@ -221,7 +220,6 @@ class ControlPanel(QWidget):
 
         layout.addWidget(grp_params)
 
-        # 3. 核心计算执行区域
         self.btn_run_inv = QPushButton("⚡ 2. Run Global Inversion")
         self.btn_run_inv.setStyleSheet("background-color: #0072BD; color: white; font-weight: bold;")
         self.btn_run_inv.setMinimumHeight(38); self.btn_run_inv.setEnabled(False)
@@ -232,7 +230,6 @@ class ControlPanel(QWidget):
         self.btn_run_kk.setMinimumHeight(30); self.btn_run_kk.setEnabled(False)
         layout.addWidget(self.btn_run_kk)
 
-        # 4. 峰值多特征解卷积
         grp_peak = QGroupBox("------ Peak Deconvolution ------")
         grp_peak.setAlignment(Qt.AlignmentFlag.AlignCenter)
         peak_layout = QGridLayout(grp_peak)
@@ -246,7 +243,7 @@ class ControlPanel(QWidget):
         self.lbl_peak_num = QLabel("Num Peaks:")
         peak_layout.addWidget(self.lbl_peak_num, 0, 2)
         
-        self.spin_peaks = QSpinBox(); self.spin_peaks.setRange(1, 10); self.spin_peaks.setValue(3); self.spin_peaks.setMaximumWidth(45)
+        self.spin_peaks = QSpinBox(); self.spin_peaks.setRange(1, 20); self.spin_peaks.setValue(3); self.spin_peaks.setMaximumWidth(45)
         peak_layout.addWidget(self.spin_peaks, 0, 3)
         
         self.lbl_manual_tau = QLabel("Init Taus:"); self.lbl_manual_tau.setVisible(False)
@@ -262,14 +259,20 @@ class ControlPanel(QWidget):
         
         layout.addWidget(grp_peak)
 
-        # 5. 配置文件与 Excel 报告导出
-        hb_exp = QHBoxLayout(); hb_exp.setSpacing(6)
+        hb_exp1 = QHBoxLayout(); hb_exp1.setSpacing(6)
         self.btn_exp_config = QPushButton("💾 Export Config")
-        self.btn_exp_report = QPushButton("📊 4. Export Report")
+        self.btn_exp_report = QPushButton("📊 Export Report (Excel)")
         self.btn_exp_report.setStyleSheet("background-color: #77AB30; color: white; font-weight: bold;")
         self.btn_exp_report.setEnabled(False)
-        hb_exp.addWidget(self.btn_exp_config); hb_exp.addWidget(self.btn_exp_report)
-        layout.addLayout(hb_exp)
+        hb_exp1.addWidget(self.btn_exp_config)
+        hb_exp1.addWidget(self.btn_exp_report)
+        layout.addLayout(hb_exp1)
+
+        # 核心替换：直接导出用于 Origin 作图的 DRT 及各分峰数据文件
+        self.btn_exp_drt = QPushButton("📈 Export DRT & Peaks Data (.txt / .csv)")
+        self.btn_exp_drt.setStyleSheet("background-color: #2E7D32; color: white; font-weight: bold; padding: 7px; font-size: 13px;")
+        self.btn_exp_drt.setEnabled(False)
+        layout.addWidget(self.btn_exp_drt)
 
         self.txt_log = QTextEdit(); self.txt_log.setReadOnly(True)
         self.txt_log.setText("> Platform initialized. Clean Bayesian Routing Active.")
@@ -296,6 +299,7 @@ class ControlPanel(QWidget):
         self.btn_run_peak.clicked.connect(self.run_peak_requested.emit)
         self.btn_exp_config.clicked.connect(self.export_config_requested.emit)
         self.btn_exp_report.clicked.connect(self.export_report_requested.emit)
+        self.btn_exp_drt.clicked.connect(self.export_drt_requested.emit)
 
     def _toggle_dynamic_ui(self):
         mode = self.dd_mode.currentText()
@@ -344,6 +348,12 @@ class ControlPanel(QWidget):
         self.lbl_peak_num.setVisible(not is_manual); self.spin_peaks.setVisible(not is_manual)
         self.lbl_manual_tau.setVisible(is_manual); self.edit_manual_tau.setVisible(is_manual)
 
+    def sync_peak_params_from_ui(self, taus: list):
+        self.dd_peak_mode.setCurrentText('Manual Init')
+        taus_str = ", ".join([f"{t:.3e}" for t in taus])
+        self.edit_manual_tau.setText(taus_str)
+        self.spin_peaks.setValue(len(taus))
+
     def get_axis_config(self) -> dict:
         return {
             'enabled': self.cb_manual_axis.isChecked(),
@@ -354,7 +364,6 @@ class ControlPanel(QWidget):
         }
 
     def get_all_params_dict(self) -> dict:
-        """导出所有可调节的细粒度参数字典"""
         return {
             'Use_L0': self.cb_L0.isChecked(),
             'Use_C0': self.cb_C0.isChecked(),
@@ -408,44 +417,157 @@ class ControlPanel(QWidget):
         self.btn_run_inv.setEnabled(state)
 
     def enable_post_processing(self, state: bool):
-        self.btn_run_kk.setEnabled(state); self.btn_run_peak.setEnabled(state)
+        self.btn_run_kk.setEnabled(state)
+        self.btn_run_peak.setEnabled(state)
         self.btn_exp_report.setEnabled(state)
+        self.btn_exp_drt.setEnabled(state)  # 反演成功后，立刻激活 DRT 与分峰数据导出功能
 
 
 class PlotPanel(QWidget):
-    """右侧独立的高性能图形多视图画布组件类"""
+    """自适应充满视窗且具备交互式分峰能力的图形画布组件类"""
+    peaks_interacted = pyqtSignal(list)
+
     def __init__(self):
         super().__init__()
+        self.current_data_state = None
+        self.current_view_mode = 'Nyquist Plot (EIS Data)'
+        self.current_axis_cfg = None
+
+        self.interactive_peaks = []
+        self.dragging_peak_idx = None
+
         self._init_ui()
+        self._init_events()
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
         self.dd_view = QComboBox()
         self.dd_view.addItems([
             'Nyquist Plot (EIS Data)', 'Relaxation Time (DRT)', 'Peak Deconvolution', 
             'Bode Plot (Mag)', 'Bode Plot (Phase)', 'K-K Validation Residuals'
         ])
-        self.dd_view.setStyleSheet("font-size: 14px; font-weight: bold; padding: 5px;")
+        self.dd_view.setStyleSheet("font-size: 13px; font-weight: bold; padding: 4px 8px; margin: 4px 6px;")
         layout.addWidget(self.dd_view)
 
         self.fig = Figure()
-        self.fig.subplots_adjust(left=0.15, right=0.95, top=0.95, bottom=0.15)
+        self.fig.subplots_adjust(left=0.08, right=0.96, top=0.96, bottom=0.08)
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvas(self.fig)
         layout.addWidget(self.canvas)
-        self._apply_scientific_grid()
+        self._apply_scientific_grid(is_nyquist=True)
 
-    def _apply_scientific_grid(self):
-        self.ax.set_box_aspect(1)
+    def _init_events(self):
+        self.canvas.mpl_connect('button_press_event', self._on_mouse_press)
+        self.canvas.mpl_connect('motion_notify_event', self._on_mouse_motion)
+        self.canvas.mpl_connect('button_release_event', self._on_mouse_release)
+
+    def _apply_scientific_grid(self, is_nyquist=False):
+        self.fig.subplots_adjust(left=0.08, right=0.96, top=0.96, bottom=0.08)
+        if is_nyquist:
+            self.ax.set_box_aspect(1)
+        else:
+            self.ax.set_box_aspect(None)
+
         self.ax.grid(True, which='major', color='gray', linestyle='--', linewidth=0.8, alpha=0.5)
         self.ax.grid(True, which='minor', color='gray', linestyle=':', linewidth=0.5, alpha=0.2)
         for spine in self.ax.spines.values():
             spine.set_linewidth(1.0)
         self.canvas.draw()
 
+    def _on_mouse_press(self, event):
+        if self.current_view_mode != 'Peak Deconvolution' or event.inaxes != self.ax:
+            return
+        if event.xdata is None or event.ydata is None or event.xdata <= 0:
+            return
+
+        click_ln_tau = np.log(event.xdata)
+        click_y = event.ydata
+
+        hit_idx = None
+        for i, (amp, mu, sigma) in enumerate(self.interactive_peaks):
+            tau_val = np.exp(mu)
+            dist_x = abs(np.log10(event.xdata) - np.log10(tau_val))
+            dist_y = abs(click_y - amp)
+            y_span = (self.ax.get_ylim()[1] - self.ax.get_ylim()[0])
+            if dist_x < 0.08 and dist_y < (y_span * 0.12):
+                hit_idx = i
+                break
+
+        if event.button == 3:
+            if hit_idx is not None:
+                del self.interactive_peaks[hit_idx]
+                self._update_interactive_deconv()
+                self._sync_and_notify()
+            return
+
+        if event.button == 1 and hit_idx is not None and not event.key == 'shift':
+            self.dragging_peak_idx = hit_idx
+            return
+
+        if (event.dblclick or (event.button == 1 and event.key == 'shift')) and hit_idx is None:
+            new_mu = click_ln_tau
+            new_amp = max(click_y, 5.0)
+            new_sigma = 0.5
+            self.interactive_peaks.append([new_amp, new_mu, new_sigma])
+            self._update_interactive_deconv()
+            self._sync_and_notify()
+
+    def _on_mouse_motion(self, event):
+        if self.dragging_peak_idx is None or event.inaxes != self.ax:
+            return
+        if event.xdata is None or event.ydata is None or event.xdata <= 0:
+            return
+
+        new_mu = np.log(event.xdata)
+        new_amp = max(event.ydata, 0.0)
+
+        self.interactive_peaks[self.dragging_peak_idx][0] = new_amp
+        self.interactive_peaks[self.dragging_peak_idx][1] = new_mu
+
+        self._render_peak_deconv_view()
+        self.canvas.draw_idle()
+
+    def _on_mouse_release(self, event):
+        if self.dragging_peak_idx is not None:
+            self.dragging_peak_idx = None
+            self._sync_and_notify()
+
+    def _sync_and_notify(self):
+        self.interactive_peaks.sort(key=lambda p: p[1])
+        active_taus = [float(np.exp(p[1])) for p in self.interactive_peaks]
+        self.peaks_interacted.emit(active_taus)
+
+    def _update_interactive_deconv(self):
+        self.interactive_peaks.sort(key=lambda p: p[1])
+        if self.current_data_state is not None and self.current_data_state.tau_vec is not None:
+            tau = self.current_data_state.tau_vec
+            ln_tau = np.log(tau)
+            num_peaks = len(self.interactive_peaks)
+            if num_peaks > 0:
+                gamma_peaks = np.zeros((len(tau), num_peaks))
+                for i, (amp, mu, sigma) in enumerate(self.interactive_peaks):
+                    gamma_peaks[:, i] = amp * np.exp(-((ln_tau - mu)**2) / (2.0 * max(sigma, 1e-4)**2))
+                self.current_data_state.gamma_peaks = gamma_peaks
+                self.current_data_state.gamma_peak_sum = np.sum(gamma_peaks, axis=1)
+                self.current_data_state.peak_params = np.array(self.interactive_peaks)
+            else:
+                self.current_data_state.gamma_peaks = None
+                self.current_data_state.gamma_peak_sum = None
+
+        self._render_peak_deconv_view()
+        self.canvas.draw()
+
     def update_plot(self, data_state, view_mode: str, axis_cfg: dict = None):
+        self.current_data_state = data_state
+        self.current_view_mode = view_mode
+        self.current_axis_cfg = axis_cfg
+
         self.ax.clear()
-        self._apply_scientific_grid()
+        is_nyquist = (view_mode == 'Nyquist Plot (EIS Data)')
+        self._apply_scientific_grid(is_nyquist=is_nyquist)
         
         if not data_state.is_loaded():
             return
@@ -453,7 +575,7 @@ class PlotPanel(QWidget):
         f = data_state.freq; Z_exp = data_state.Z_exp; Z_fit = data_state.Z_fit
         has_fit = Z_fit is not None
 
-        if view_mode == 'Nyquist Plot (EIS Data)':
+        if is_nyquist:
             self.ax.plot(np.real(Z_exp), -np.imag(Z_exp), 'bo', label='Exp Data', markersize=5)
             x_data = np.real(Z_exp); y_data = -np.imag(Z_exp)
             if has_fit:
@@ -472,7 +594,8 @@ class PlotPanel(QWidget):
                 self.ax.set_xlim(x_mid - max_range/2, x_mid + max_range/2)
                 self.ax.set_ylim(y_mid - max_range/2, y_mid + max_range/2)
                 
-            self.ax.set_xlabel("Z' ($\\Omega$)"); self.ax.set_ylabel("-Z'' ($\\Omega$)")
+            self.ax.set_xlabel("Z' ($\\Omega$)", fontweight='bold')
+            self.ax.set_ylabel("-Z'' ($\\Omega$)", fontweight='bold')
             self.ax.legend()
             
         elif view_mode == 'Relaxation Time (DRT)':
@@ -482,28 +605,21 @@ class PlotPanel(QWidget):
                     self.ax.fill_between(data_state.tau_vec, data_state.gamma_lower, data_state.gamma_upper, 
                                          color='#D9D9FA', alpha=0.6, label='Confidence Interval')
                 self.ax.semilogx(data_state.tau_vec, gamma, 'k-', linewidth=2.0, label='DRT Profile')
-                self.ax.set_xlabel("$\\tau$ (s)"); self.ax.set_ylabel("$\\gamma(\\ln \\tau)$ ($\\Omega$)")
+                self.ax.set_xlabel("$\\tau$ (s)", fontweight='bold')
+                self.ax.set_ylabel("$\\gamma(\\ln \\tau)$ ($\\Omega$)", fontweight='bold')
                 self.ax.set_ylim(bottom=0)
                 self.ax.legend()
 
         elif view_mode == 'Peak Deconvolution':
-            gamma = data_state.gamma; gamma_peaks = data_state.gamma_peaks
-            if gamma is not None and gamma_peaks is not None:
-                self.ax.semilogx(data_state.tau_vec, gamma, 'ko', markersize=4, label='Original DRT')
-                num_peaks = gamma_peaks.shape[1]
-                for i in range(num_peaks):
-                    self.ax.fill_between(data_state.tau_vec, gamma_peaks[:, i], 0, alpha=0.4, label=f'Peak {i+1}')
-                gamma_peak_sum = data_state.gamma_peak_sum
-                if gamma_peak_sum is not None:
-                    self.ax.semilogx(data_state.tau_vec, gamma_peak_sum, 'r--', linewidth=2.0, label='Sum of Peaks')
-                self.ax.set_xlabel("$\\tau$ (s)"); self.ax.set_ylabel("$\\gamma(\\ln \\tau)$ ($\\Omega$)")
-                self.ax.set_ylim(bottom=0)
-                self.ax.legend()
+            if data_state.peak_params is not None and len(data_state.peak_params) > 0:
+                self.interactive_peaks = [list(p) for p in data_state.peak_params]
+            self._render_peak_deconv_view()
 
         elif view_mode == 'Bode Plot (Mag)':
             self.ax.semilogx(f, np.abs(Z_exp), 'bo', markersize=5, label='|Z| Exp')
             if has_fit: self.ax.semilogx(f, np.abs(Z_fit), 'k-', linewidth=2.0, label='|Z| Fit')
-            self.ax.set_xlabel("Frequency (Hz)"); self.ax.set_ylabel("Magnitude ($\\Omega$)")
+            self.ax.set_xlabel("Frequency (Hz)", fontweight='bold')
+            self.ax.set_ylabel("Magnitude ($\\Omega$)", fontweight='bold')
             self.ax.legend()
 
         elif view_mode == 'Bode Plot (Phase)':
@@ -512,7 +628,8 @@ class PlotPanel(QWidget):
             if has_fit:
                 phase_fit = np.degrees(np.angle(Z_fit))
                 self.ax.semilogx(f, phase_fit, 'k-', linewidth=2.0, label='Phase Fit')
-            self.ax.set_xlabel("Frequency (Hz)"); self.ax.set_ylabel("Phase Angle ($^{\\circ}$)")
+            self.ax.set_xlabel("Frequency (Hz)", fontweight='bold')
+            self.ax.set_ylabel("Phase Angle ($^{\\circ}$)", fontweight='bold')
             self.ax.legend()
 
         elif view_mode == 'K-K Validation Residuals':
@@ -521,11 +638,52 @@ class PlotPanel(QWidget):
                 self.ax.semilogx(f, KK_re / np.abs(Z_exp) * 100, 'bo-', markersize=4, linewidth=1.2, label='Re (%)')
                 self.ax.semilogx(f, data_state.KK_res_im / np.abs(Z_exp) * 100, 'ro-', markersize=4, linewidth=1.2, label='Im (%)')
                 self.ax.axhline(0, color='k', linestyle='-', linewidth=1.0)
-                self.ax.set_xlabel("Frequency (Hz)"); self.ax.set_ylabel("Relative Error (%)")
+                self.ax.set_xlabel("Frequency (Hz)", fontweight='bold')
+                self.ax.set_ylabel("Relative Error (%)", fontweight='bold')
                 self.ax.legend()
 
-        if axis_cfg and axis_cfg.get('enabled') and view_mode != 'Nyquist Plot (EIS Data)':
+        if axis_cfg and axis_cfg.get('enabled') and not is_nyquist:
             self.ax.set_xlim(10**axis_cfg['x_min'], 10**axis_cfg['x_max'])
             self.ax.set_ylim(axis_cfg['y_min'], axis_cfg['y_max'])
 
+        self.canvas.draw()
+
+    def _render_peak_deconv_view(self):
+        """全幅大视窗渲染分峰视图"""
+        self.ax.clear()
+        self._apply_scientific_grid(is_nyquist=False)
+
+        if self.current_data_state is None or self.current_data_state.tau_vec is None:
+            return
+
+        tau = self.current_data_state.tau_vec
+        gamma = self.current_data_state.gamma
+        ln_tau = np.log(tau)
+
+        if gamma is not None:
+            self.ax.semilogx(tau, gamma, 'ko', markersize=3.5, label='Original DRT', alpha=0.85)
+
+        num_peaks = len(self.interactive_peaks)
+        if num_peaks > 0:
+            gamma_sum = np.zeros_like(tau)
+            for i, (amp, mu, sigma) in enumerate(self.interactive_peaks):
+                peak_curve = amp * np.exp(-((ln_tau - mu)**2) / (2.0 * max(sigma, 1e-4)**2))
+                gamma_sum += peak_curve
+                self.ax.fill_between(tau, peak_curve, 0, alpha=0.35, label=f'Peak {i+1}')
+                
+                tau_peak = np.exp(mu)
+                self.ax.plot(tau_peak, amp, marker='d', markersize=8, color='#D95319', 
+                             markeredgecolor='black', markeredgewidth=1.2, zorder=10)
+
+            self.ax.semilogx(tau, gamma_sum, 'r--', linewidth=2.0, label='Sum of Peaks')
+
+        self.ax.set_xlabel("$\\tau$ (s)", fontweight='bold')
+        self.ax.set_ylabel("$\\gamma(\\ln \\tau)$ ($\\Omega$)", fontweight='bold')
+        self.ax.set_ylim(bottom=0)
+        self.ax.legend(loc='upper right')
+
+        if self.current_axis_cfg and self.current_axis_cfg.get('enabled'):
+            self.ax.set_xlim(10**self.current_axis_cfg['x_min'], 10**self.current_axis_cfg['x_max'])
+            self.ax.set_ylim(self.current_axis_cfg['y_min'], self.current_axis_cfg['y_max'])
+        
         self.canvas.draw()

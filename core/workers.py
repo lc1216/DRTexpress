@@ -10,10 +10,13 @@ from sklearn.linear_model import ARDRegression
 import core.math_engine as eng
 
 def gaussian_mix(x, *params):
+    """高斯多峰混合函数，用于 DRT (ln tau) 空间的非线性解卷积拟合"""
     y = np.zeros_like(x)
     for i in range(0, len(params), 3):
-        amp, mu, sigma = params[i:i+3]
-        y += amp * np.exp(-((x - mu)**2) / (2 * sigma**2))
+        amp = params[i]
+        mu = params[i+1]
+        sigma = params[i+2]
+        y += amp * np.exp(-((x - mu)**2) / (2.0 * max(sigma, 1e-4)**2))
     return y
 
 class BaseWorker(QThread):
@@ -126,7 +129,6 @@ class GlobalInversionWorker(BaseWorker):
                     threshold_lambda=self.p.ard_thresh
                 )
                 reg.fit(A_aug, b_scaled)
-                
                 mu = np.clip(reg.coef_, 0, None) * scale_Z
             else:
                 lam_opt = eng.auto_find_lambda(A, b, L_penalty_final, n_base, Nd, gcv_lb) if self.p.use_gcv else self.p.lam_manual
@@ -248,13 +250,15 @@ class GlobalInversionWorker(BaseWorker):
 
 
 class PeakDeconvWorker(BaseWorker):
+    """高鲁棒性 DRT 谱图多峰分峰解卷积多线程工作器"""
     result_ready = pyqtSignal(dict)
 
-    def __init__(self, data_state, num_peaks: int, mode: str):
+    def __init__(self, data_state, num_peaks: int, mode: str, manual_taus_str: str = ""):
         super().__init__()
         self.data = data_state
-        self.num_peaks = num_peaks
+        self.num_peaks = max(1, int(num_peaks))
         self.mode = mode
+        self.manual_taus_str = manual_taus_str
 
     def run(self):
         try:
@@ -265,44 +269,103 @@ class PeakDeconvWorker(BaseWorker):
 
             self.log_msg.emit(f"开始执行 DRT 谱图分峰解卷积 ({self.num_peaks} 峰, 模式: {self.mode})...")
             ln_tau = np.log(tau)
+            max_gamma = float(np.max(gamma)) if len(gamma) > 0 else 1.0
             
-            peaks, _ = find_peaks(gamma, height=np.max(gamma)*0.05, distance=max(1, len(gamma)//(self.num_peaks*2)))
-            
-            if len(peaks) < self.num_peaks:
-                peak_indices = np.linspace(0, len(tau)-1, self.num_peaks+2, dtype=int)[1:-1]
-            else:
-                sorted_peaks = sorted(peaks, key=lambda p: gamma[p], reverse=True)[:self.num_peaks]
-                peak_indices = sorted(sorted_peaks)
-
             p0 = []
             bounds_lower = []
             bounds_upper = []
-            for idx in peak_indices:
-                amp = gamma[idx]
-                mu = ln_tau[idx]
-                sigma = 0.5
-                p0.extend([amp, mu, sigma])
-                bounds_lower.extend([0, ln_tau.min(), 0.01])
-                bounds_upper.extend([amp * 2.0, ln_tau.max(), 5.0])
 
+            # 1. 确定初始峰位中心
+            init_mus = []
+            if self.mode == 'Manual Init' and self.manual_taus_str.strip():
+                try:
+                    raw_taus = [float(x.strip()) for x in self.manual_taus_str.replace(';', ',').split(',') if x.strip()]
+                    raw_taus = [t for t in raw_taus if t > 0]
+                    if len(raw_taus) > 0:
+                        init_mus = [np.log(t) for t in raw_taus[:self.num_peaks]]
+                        self.num_peaks = len(init_mus)
+                except Exception as e:
+                    self.log_msg.emit(f"⚠️ 手动初始峰位解析异常，自动回退到智能寻峰: {e}")
+                    init_mus = []
+
+            if not init_mus:
+                min_dist = max(1, len(gamma) // (self.num_peaks * 3))
+                peaks, _ = find_peaks(gamma, height=max_gamma * 0.02, distance=min_dist, prominence=max_gamma * 0.01)
+                
+                if len(peaks) >= self.num_peaks:
+                    sorted_peaks = sorted(peaks, key=lambda p: gamma[p], reverse=True)[:self.num_peaks]
+                    init_mus = sorted([ln_tau[p] for p in sorted_peaks])
+                else:
+                    active_mask = gamma > (max_gamma * 0.03)
+                    if np.any(active_mask):
+                        ln_min = ln_tau[active_mask].min()
+                        ln_max = ln_tau[active_mask].max()
+                    else:
+                        ln_min = ln_tau.min() + 0.5
+                        ln_max = ln_tau.max() - 0.5
+
+                    existing_mus = [ln_tau[p] for p in peaks]
+                    needed = self.num_peaks - len(existing_mus)
+                    supplementary_mus = np.linspace(ln_min, ln_max, needed + 2)[1:-1].tolist()
+                    init_mus = sorted(existing_mus + supplementary_mus)
+
+            # 2. 构建初始值与边界
+            ln_span = ln_tau.max() - ln_tau.min()
+            d_ln = (ln_tau[1] - ln_tau[0]) if len(ln_tau) > 1 else 0.1
+
+            for mu in init_mus:
+                closest_idx = np.argmin(np.abs(ln_tau - mu))
+                amp_est = float(gamma[closest_idx])
+                
+                amp_init = max(amp_est, max_gamma * 0.1)
+                sigma_init = max(0.5, d_ln * 3.0)
+                p0.extend([amp_init, float(mu), sigma_init])
+                
+                bounds_lower.extend([
+                    0.0,
+                    ln_tau.min() - 0.5,
+                    0.05
+                ])
+                bounds_upper.extend([
+                    max(max_gamma * 2.5, amp_init * 2.0, 10.0),
+                    ln_tau.max() + 0.5,
+                    max(ln_span * 0.5, 3.0)
+                ])
+
+            p0 = np.array(p0)
+            bounds = (np.array(bounds_lower), np.array(bounds_upper))
+
+            # 3. 非线性最小二乘拟合
             try:
-                popt, _ = curve_fit(gaussian_mix, ln_tau, gamma, p0=p0, bounds=(bounds_lower, bounds_upper), maxfev=5000)
-            except RuntimeError:
-                self.log_msg.emit("⚠️ 高斯拟合未完全收敛，采用初始峰值估计输出...")
-                popt = np.array(p0)
+                popt, _ = curve_fit(
+                    gaussian_mix, ln_tau, gamma, 
+                    p0=p0, bounds=bounds, 
+                    method='trf', maxfev=6000, 
+                    ftol=1e-5, xtol=1e-5
+                )
+            except Exception as fit_err:
+                self.log_msg.emit(f"⚠️ 多峰非线性回归未完美收敛 ({fit_err})，采用初始估计输出。")
+                popt = p0
 
-            gamma_peaks = np.zeros((len(tau), self.num_peaks))
-            for i in range(self.num_peaks):
-                amp, mu, sigma = popt[i*3:(i+1)*3]
-                gamma_peaks[:, i] = amp * np.exp(-((ln_tau - mu)**2) / (2 * sigma**2))
+            # 4. 组装结果
+            peak_params = popt.reshape(-1, 3)
+            peak_params = peak_params[np.argsort(peak_params[:, 1])]
+
+            gamma_peaks = np.zeros((len(tau), len(peak_params)))
+            for i in range(len(peak_params)):
+                amp, mu, sigma = peak_params[i]
+                gamma_peaks[:, i] = amp * np.exp(-((ln_tau - mu)**2) / (2.0 * max(sigma, 1e-4)**2))
 
             gamma_peak_sum = np.sum(gamma_peaks, axis=1)
 
-            self.log_msg.emit(f"✅ 成功完成 {self.num_peaks} 峰拟合分解。")
+            # 核心修正：使用 self.log_msg.emit，修复 AttributeError
+            self.log_msg.emit(f"✅ 成功完成 {len(peak_params)} 峰拟合解卷积。各峰特征时间常数 τ (s): " + 
+                              ", ".join([f"{np.exp(p[1]):.2e}" for p in peak_params]))
+
             self.result_ready.emit({
                 'gamma_peaks': gamma_peaks,
                 'gamma_peak_sum': gamma_peak_sum,
-                'peak_params': popt.reshape(-1, 3)
+                'peak_params': peak_params
             })
         except Exception as e:
             self.error.emit(f"分峰解卷积失败: {str(e)}")

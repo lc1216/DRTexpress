@@ -2,7 +2,7 @@
 import os
 import numpy as np
 import pandas as pd
-from PyQt6.QtWidgets import QWidget, QFileDialog, QHBoxLayout
+from PyQt6.QtWidgets import QWidget, QFileDialog, QHBoxLayout, QMessageBox
 from PyQt6.QtCore import pyqtSignal
 from core.models import DRTDataState
 from core.workers import GlobalInversionWorker, PeakDeconvWorker, KKWorker
@@ -19,6 +19,7 @@ class ModDrtSingle(QWidget):
         self.peak_worker = None
         self.kk_worker = None
         self.plot_panel = PlotPanel()
+        self.current_filename = "EIS_Data"
         self._init_ui()
 
     def _init_ui(self):
@@ -32,11 +33,19 @@ class ModDrtSingle(QWidget):
         self.ctrl_panel.run_inversion_requested.connect(self._start_inversion)
         self.ctrl_panel.export_config_requested.connect(self._export_config)
         self.ctrl_panel.export_report_requested.connect(self._export_report)
+        self.ctrl_panel.export_drt_requested.connect(self._export_drt_data)  # 绑定导出 DRT 及分峰槽函数
         self.ctrl_panel.axis_update_requested.connect(self._refresh_plot)
         self.plot_panel.dd_view.currentTextChanged.connect(self._refresh_plot)
         
         self.ctrl_panel.run_peak_requested.connect(self._start_peak_deconv)
         self.ctrl_panel.run_kk_requested.connect(self._start_kk_check)
+
+        self.plot_panel.peaks_interacted.connect(self._handle_peaks_interacted)
+
+    def _handle_peaks_interacted(self, taus: list):
+        self.ctrl_panel.sync_peak_params_from_ui(taus)
+        self.log_ready.emit(f"🖐️ 手动编辑峰位更新: 共 {len(taus)} 个峰，中心时间常数: " + 
+                            ", ".join([f"{t:.2e}s" for t in taus]))
 
     def _handle_data_load(self):
         file_path, _ = QFileDialog.getOpenFileName(
@@ -78,6 +87,7 @@ class ModDrtSingle(QWidget):
             self.data_state.clear_results()
             self.data_state.freq = f_vec
             self.data_state.Z_exp = Z
+            self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
             
             self.log_ready.emit(f"✅ 成功加载单组阻抗谱: {os.path.basename(file_path)} ({len(f_vec)} 个数据点)")
             self.ctrl_panel.enable_processing(True)
@@ -116,9 +126,10 @@ class ModDrtSingle(QWidget):
             
         num_peaks = self.ctrl_panel.spin_peaks.value()
         mode = self.ctrl_panel.dd_peak_mode.currentText()
+        manual_str = self.ctrl_panel.edit_manual_tau.text().strip() if hasattr(self.ctrl_panel, 'edit_manual_tau') else ""
         
         self.ctrl_panel.enable_post_processing(False)
-        self.peak_worker = PeakDeconvWorker(self.data_state, num_peaks, mode)
+        self.peak_worker = PeakDeconvWorker(self.data_state, num_peaks, mode, manual_str)
         self.peak_worker.log_msg.connect(self.log_ready.emit)
         self.peak_worker.error.connect(self.log_ready.emit)
         self.peak_worker.result_ready.connect(self._handle_peak_result)
@@ -130,6 +141,7 @@ class ModDrtSingle(QWidget):
         self.data_state.gamma_peak_sum = res['gamma_peak_sum']
         self.data_state.peak_params = res['peak_params']
         
+        self.plot_panel.interactive_peaks = [list(p) for p in res['peak_params']]
         self.plot_panel.dd_view.setCurrentText('Peak Deconvolution')
         self._refresh_plot()
 
@@ -153,8 +165,53 @@ class ModDrtSingle(QWidget):
         self.plot_panel.dd_view.setCurrentText('K-K Validation Residuals')
         self._refresh_plot()
 
+    def _export_drt_data(self):
+        """专门导出用于 Origin 作图的 DRT 分布与各分峰解卷积多列数据"""
+        if self.data_state.gamma is None or self.data_state.tau_vec is None:
+            QMessageBox.warning(self, "Warning", "请先执行 2. Run Global Inversion 获取 DRT 结果！")
+            return
+
+        default_name = f"{self.current_filename}_DRT_Peaks.txt"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Export DRT & Peaks Data", default_name, "Text Files (*.txt);;CSV Files (*.csv)"
+        )
+        if not file_path:
+            return
+
+        try:
+            sep = ',' if file_path.endswith('.csv') else '\t'
+            tau = self.data_state.tau_vec
+            
+            # 构建 Origin 作图标准列结构
+            drt_export_dict = {
+                'Tau_s': tau,
+                'Log_Tau': np.log10(tau),
+                'Freq_Hz': 1.0 / (2.0 * np.pi * tau),
+                'Gamma_DRT_Exp': self.data_state.gamma
+            }
+
+            # 若有不确定度区间则顺带输出
+            if self.data_state.gamma_lower is not None:
+                drt_export_dict['Gamma_Lower'] = self.data_state.gamma_lower
+                drt_export_dict['Gamma_Upper'] = self.data_state.gamma_upper
+
+            # 若进行了分峰，将各峰独立列追加在后面
+            if self.data_state.gamma_peaks is not None and len(self.data_state.gamma_peaks) > 0:
+                drt_export_dict['Gamma_Peak_Sum'] = self.data_state.gamma_peak_sum
+                num_peaks = self.data_state.gamma_peaks.shape[1]
+                for i in range(num_peaks):
+                    drt_export_dict[f'Peak_{i+1}'] = self.data_state.gamma_peaks[:, i]
+
+            df_export = pd.DataFrame(drt_export_dict)
+            df_export.to_csv(file_path, sep=sep, index=False, float_format='%.8e')
+
+            self.log_ready.emit(f"✅ DRT 及分峰作图数据已导出至: {os.path.basename(file_path)}")
+            QMessageBox.information(self, "Success", f"DRT 及分峰多列数据已成功导出！\n可直接拖入 Origin 绘图:\n{file_path}")
+        except Exception as e:
+            self.log_ready.emit(f"❌ 导出 DRT 数据失败: {str(e)}")
+            QMessageBox.critical(self, "Export Error", f"导出失败: {str(e)}")
+
     def _export_config(self):
-        """仅提取并导出当前模式下真实生效的拟合算法与物理参数"""
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Export Config", "DRT_Parameters.txt", "Text Files (*.txt)"
         )
@@ -172,14 +229,12 @@ class ModDrtSingle(QWidget):
                 f.write(f"# Mode: {mode} | Framework: {fw}\n")
                 f.write("# ========================================================\n\n")
                 
-                # 1. 通用基础物理项
                 f.write("# --- Basic Physical Models ---\n")
                 f.write(f"Global_Mode = {mode}\n")
                 f.write(f"Data_Used = {ui.dd_data.currentText()}\n")
                 f.write(f"Use_L0 = {ui.cb_L0.isChecked()}\n")
                 f.write(f"Use_C0 = {ui.cb_C0.isChecked()}\n\n")
 
-                # 2. 算法分支条件导出
                 if mode == 'Standard DRT':
                     f.write("# --- Algorithm & Kernel Settings ---\n")
                     f.write(f"Framework = {fw}\n")
@@ -205,7 +260,6 @@ class ModDrtSingle(QWidget):
                         f.write(f"ARD_Tol = {ui.spin_ard_tol.value()}\n")
                     f.write(f"Use_Edge = {ui.cb_edge.isChecked()}\n\n")
 
-                # 3. 超参数与网格求解项
                 f.write("# --- Hyperparameters & Discretization ---\n")
                 use_gcv = ui.cb_gcv.isChecked()
                 f.write(f"Use_GCV = {use_gcv}\n")
@@ -220,29 +274,70 @@ class ModDrtSingle(QWidget):
 
     def _export_report(self):
         file_path, _ = QFileDialog.getSaveFileName(
-            self, "Export Report", "DRT_Output.xlsx", "Excel Files (*.xlsx)"
+            self, "Export Report", f"{self.current_filename}_Analysis_Report.xlsx", "Excel Files (*.xlsx)"
         )
         if not file_path: 
             return
             
         try:
-            df_eis = pd.DataFrame({
-                'Freq_Hz': self.data_state.freq, 
-                'Z_Re': np.real(self.data_state.Z_exp), 
-                'Z_Im': np.imag(self.data_state.Z_exp)
-            })
             with pd.ExcelWriter(file_path) as writer:
+                df_eis = pd.DataFrame({
+                    'Freq_Hz': self.data_state.freq, 
+                    'Z_Re_Exp': np.real(self.data_state.Z_exp), 
+                    'Z_Im_Exp': np.imag(self.data_state.Z_exp),
+                    'Neg_Z_Im_Exp': -np.imag(self.data_state.Z_exp),
+                    'Z_Re_Fit': np.real(self.data_state.Z_fit) if self.data_state.Z_fit is not None else np.nan,
+                    'Z_Im_Fit': np.imag(self.data_state.Z_fit) if self.data_state.Z_fit is not None else np.nan,
+                    'Neg_Z_Im_Fit': -np.imag(self.data_state.Z_fit) if self.data_state.Z_fit is not None else np.nan
+                })
                 df_eis.to_excel(writer, sheet_name='EIS_Fit', index=False)
+
                 if self.data_state.gamma is not None:
-                    df_drt = pd.DataFrame({
+                    drt_dict = {
                         'Tau_s': self.data_state.tau_vec,
+                        'Freq_Hz': 1.0 / (2 * np.pi * self.data_state.tau_vec),
                         'Gamma_Ohm': self.data_state.gamma
-                    })
+                    }
+                    if self.data_state.gamma_lower is not None:
+                        drt_dict['Gamma_Lower_Ohm'] = self.data_state.gamma_lower
+                        drt_dict['Gamma_Upper_Ohm'] = self.data_state.gamma_upper
+                    df_drt = pd.DataFrame(drt_dict)
                     df_drt.to_excel(writer, sheet_name='DRT_Distribution', index=False)
-                    
+
+                if self.data_state.gamma_peaks is not None and len(self.data_state.gamma_peaks) > 0:
+                    peak_dict = {
+                        'Tau_s': self.data_state.tau_vec,
+                        'Gamma_DRT_Exp': self.data_state.gamma,
+                        'Gamma_Peak_Sum': self.data_state.gamma_peak_sum
+                    }
+                    num_peaks = self.data_state.gamma_peaks.shape[1]
+                    for i in range(num_peaks):
+                        peak_dict[f'Peak_{i+1}_Ohm'] = self.data_state.gamma_peaks[:, i]
+
+                    df_peak = pd.DataFrame(peak_dict)
+                    df_peak.to_excel(writer, sheet_name='Peak_Deconvolution', index=False)
+
+                    if self.data_state.peak_params is not None:
+                        params_records = []
+                        for i, p in enumerate(self.data_state.peak_params):
+                            amp, mu, sigma = p
+                            tau_center = np.exp(mu)
+                            freq_center = 1.0 / (2 * np.pi * tau_center)
+                            params_records.append({
+                                'Peak_Index': f'Peak {i+1}',
+                                'Amplitude_Ohm': amp,
+                                'Tau_Center_s': tau_center,
+                                'Freq_Center_Hz': freq_center,
+                                'Width_Sigma_ln_tau': sigma
+                            })
+                        df_params = pd.DataFrame(params_records)
+                        df_params.to_excel(writer, sheet_name='Peak_Parameters', index=False)
+
             self.log_ready.emit(f"✅ 完整分析报告生成成功: {os.path.basename(file_path)}")
+            QMessageBox.information(self, "Success", f"包含完整分峰曲线的数据报告已导出至:\n{file_path}")
         except Exception as e:
             self.log_ready.emit(f"❌ 报告导出失败: {e}")
+            QMessageBox.critical(self, "Export Error", f"导出报告失败: {e}")
 
     def _refresh_plot(self):
         self.plot_panel.update_plot(
