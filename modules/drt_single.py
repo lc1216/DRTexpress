@@ -150,8 +150,32 @@ class ModDrtSingle(QWidget):
             self.log_ready.emit("❌ 无法校验：请先加载 EIS 基础实验阻抗谱。")
             return
             
+        if self.data_state.gamma is None:
+            self.log_ready.emit("❌ 无法校验：请先执行 2. Run Global Inversion 获取当前数据源下的 DRT 解卷积结果。")
+            return
+            
         self.ctrl_panel.enable_post_processing(False)
-        self.kk_worker = KKWorker(self.data_state)
+        
+        # 核心改动：获取当前 UI 上的参数（包含 data_used），传入 KKWorker
+        from core.models import DRTParameters
+        ui = self.ctrl_panel
+        current_params = DRTParameters(
+            use_L0=ui.cb_L0.isChecked(), use_C0=ui.cb_C0.isChecked(),
+            mode=ui.dd_mode.currentText(), framework=ui.dd_fw.currentText(),
+            data_used=ui.dd_data.currentText(), bayes_method=ui.dd_bayes_method.currentText(),
+            ard_max_iter=ui.spin_ard_iter.value(), ard_tol=ui.spin_ard_tol.value(),
+            reg_kernel=ui.dd_kernel.currentText(),
+            sparsity_alpha=ui.spin_alpha.value(), deriv_order=ui.dd_deriv.currentText(),
+            use_edge=ui.cb_edge.isChecked(),
+            basis_auto=ui.cb_basis_auto.isChecked(), basis_type=ui.dd_basis.currentText(),
+            rbf_shape=ui.dd_rbf_shape.currentText(), rbf_val=ui.spin_rbf_val.value(),
+            use_gcv=ui.cb_gcv.isChecked(), lam_manual=ui.spin_lam.value(),
+            density=ui.spin_density.value(), tau_ext=ui.spin_tau_ext.value(),
+            ci_method=ui.dd_ci.currentText(), peak_mode=ui.dd_peak_mode.currentText(),
+            num_peaks=ui.spin_peaks.value()
+        )
+        
+        self.kk_worker = KKWorker(self.data_state, params=current_params)
         self.kk_worker.log_msg.connect(self.log_ready.emit)
         self.kk_worker.error.connect(self.log_ready.emit)
         self.kk_worker.result_ready.connect(self._handle_kk_result)

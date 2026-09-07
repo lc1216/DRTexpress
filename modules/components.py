@@ -634,12 +634,24 @@ class PlotPanel(QWidget):
 
         elif view_mode == 'K-K Validation Residuals':
             KK_re = data_state.KK_res_re
-            if KK_re is not None:
-                self.ax.semilogx(f, KK_re / np.abs(Z_exp) * 100, 'bo-', markersize=4, linewidth=1.2, label='Re (%)')
-                self.ax.semilogx(f, data_state.KK_res_im / np.abs(Z_exp) * 100, 'ro-', markersize=4, linewidth=1.2, label='Im (%)')
-                self.ax.axhline(0, color='k', linestyle='-', linewidth=1.0)
+            KK_im = data_state.KK_res_im
+            if KK_re is not None and KK_im is not None:
+                # 科学平衡分母：使用局部阻抗模值与全局平均模值的平滑组合，防止超高频小内阻除数崩塌
+                z_mag = np.abs(Z_exp)
+                denom = np.maximum(z_mag, np.mean(z_mag) * 0.05)
+                
+                rel_re = (KK_re / denom) * 100.0
+                rel_im = (KK_im / denom) * 100.0
+
+                self.ax.semilogx(f, rel_re, 'bo-', markersize=4, linewidth=1.2, label='Re Error (%)')
+                self.ax.semilogx(f, rel_im, 'ro-', markersize=4, linewidth=1.2, label='Im Error (%)')
+                self.ax.axhline(0, color='k', linestyle='--', linewidth=1.0, alpha=0.7)
+                self.ax.axhline(1.0, color='gray', linestyle=':', linewidth=0.8)
+                self.ax.axhline(-1.0, color='gray', linestyle=':', linewidth=0.8)
+                
                 self.ax.set_xlabel("Frequency (Hz)", fontweight='bold')
-                self.ax.set_ylabel("Relative Error (%)", fontweight='bold')
+                self.ax.set_ylabel("Relative K-K Residual (%)", fontweight='bold')
+                self.ax.set_ylim(-3.0, 3.0)  # 严格锁定在 +/- 3% 的学术置信观测区间
                 self.ax.legend()
 
         if axis_cfg and axis_cfg.get('enabled') and not is_nyquist:
