@@ -1,7 +1,9 @@
 # modules/drt_batch.py
 import os
 import sys
+import re
 import numpy as np
+import pandas as pd
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, 
                              QLabel, QFileDialog, QMessageBox, QGroupBox, 
                              QComboBox, QLineEdit, QDoubleSpinBox, QGridLayout)
@@ -10,13 +12,69 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 
+def parse_sort_key(filename: str):
+    """
+    通用自然时序排序键解析：
+    支持形如 EIS-p-1.csv, EIS-p-1_DRT.csv, EIS_n_30.txt 等
+    返回元组: (类别权重, 充放电方向[0=p/充, 1=n/放, 2=其他], 序号, 原始名称)
+    """
+    fname = os.path.basename(filename).strip()
+    match = re.search(r'eis[\-_]?([pn])?[\-_]?(\d+)', fname, re.IGNORECASE)
+    if match:
+        direction = match.group(1)
+        num = int(match.group(2))
+        dir_order = 0 if (direction and direction.lower() == 'p') else (1 if (direction and direction.lower() == 'n') else 2)
+        return (0, dir_order, num, fname)
+    
+    num_match = re.search(r'(\d+)', fname)
+    if num_match:
+        return (1, 2, int(num_match.group(1)), fname)
+        
+    return (2, 2, 999999, fname)
+
+def get_valid_input_eis_files(dir_path: str) -> list:
+    """提取预处理目录中的输入 EIS 谱图文件"""
+    if not os.path.exists(dir_path):
+        return []
+    valid = []
+    for f in os.listdir(dir_path):
+        f_lower = f.lower()
+        if not f_lower.endswith(('.csv', '.txt')):
+            continue
+        if f_lower.endswith(('_parameters.txt', '_drt.csv', '_summary_report.xlsx')):
+            continue
+        if f_lower.startswith('gcd'):
+            continue
+        if f_lower.startswith('eis'):
+            valid.append(os.path.join(dir_path, f))
+    valid.sort(key=parse_sort_key)
+    return valid
+
+def get_valid_output_drt_files(dir_path: str) -> list:
+    """提取 DRT 结果目录中的输出数据文件"""
+    if not os.path.exists(dir_path):
+        return []
+    valid = []
+    for f in os.listdir(dir_path):
+        f_lower = f.lower()
+        if not f_lower.endswith('.csv'):
+            continue
+        if f_lower.startswith(('batch_drt_summary', 'insitu')):
+            continue
+        # 兼容以 eis 开头或以 _drt.csv 结尾的结果文件
+        if f_lower.startswith('eis') or f_lower.endswith('_drt.csv'):
+            valid.append(os.path.join(dir_path, f))
+    valid.sort(key=parse_sort_key)
+    return valid
+
+
 class BatchDRTWorker(QThread):
     """
-    异步执行大批量电化学阻抗谱文件计算的批处理后台流水线
-    直接调用内置高性能自适应求解引擎，参数完全由前端或配置文件透传
+    异步执行大批量电化学阻抗谱文件计算的批处理后台流水线。
+    按照充放电时序 (p/n 序号) 依次反演、追踪分峰并持久化报告。
     """
     progress = pyqtSignal(int, int, str)
-    finished = pyqtSignal(int)
+    finished = pyqtSignal(int, str)
     error = pyqtSignal(str)
 
     def __init__(self, files, out_dir, prefix, params):
@@ -33,32 +91,78 @@ class BatchDRTWorker(QThread):
                 
             success_count = 0
             total = len(self.files)
+            summary_records = []
             
+            import core.math_engine as eng
+
             for i, filepath in enumerate(self.files):
                 filename = os.path.basename(filepath)
                 self.progress.emit(i + 1, total, filename)
                 
                 try:
-                    delim = ',' if filepath.endswith('.csv') else None
-                    data = np.loadtxt(filepath, delimiter=delim)
-                    
-                    import core.math_engine as eng
-                    drt_result = eng.run_internal_batch_drt(data, self.params)
+                    data_list = []
+                    with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                        for line in f:
+                            line_str = line.strip()
+                            if not line_str or line_str.startswith(('#', '%')):
+                                continue
+                            parts = line_str.replace(',', ' ').split()
+                            try:
+                                nums = [float(p) for p in parts]
+                                if len(nums) >= 3:
+                                    data_list.append(nums[:3])
+                            except ValueError:
+                                continue
+                                
+                    data = np.array(data_list)
+                    if data.ndim != 2 or data.shape[0] < 5 or data.shape[1] < 3:
+                        continue
 
-                    if drt_result is not None:
+                    res = eng.run_internal_batch_drt(data, self.params)
+
+                    if res is not None:
                         name_no_ext = os.path.splitext(filename)[0]
                         save_name = f"{self.prefix}-{name_no_ext}.csv" if self.prefix else f"{name_no_ext}_DRT.csv"
                         save_path = os.path.join(self.out_dir, save_name)
                         
-                        header = "Freq_Hz,Tau_s,Gamma_Ohm"
-                        np.savetxt(save_path, drt_result, delimiter=',', header=header, comments='', fmt='%.8e')
+                        df_drt = pd.DataFrame({
+                            'Freq_Hz': res['freq_out'],
+                            'Tau_s': res['tau_vec'],
+                            'Log_Tau': np.log10(res['tau_vec']),
+                            'Gamma_Ohm': res['gamma']
+                        })
+                        df_drt.to_csv(save_path, index=False, float_format='%.8e')
+                        
+                        sort_key = parse_sort_key(filename)
+                        stage_label = "Charge (p)" if sort_key[1] == 0 else ("Discharge (n)" if sort_key[1] == 1 else "Unknown")
+                        seq_idx = sort_key[2] if sort_key[0] == 0 else (i + 1)
+
+                        row_info = {
+                            'Sequence': i + 1,
+                            'Stage': stage_label,
+                            'Stage_Index': seq_idx,
+                            'Filename': filename,
+                            'R_inf_Ohm': res['R_inf'],
+                            'L0_uH': res['L_0'] * 1e6 if res['L_0'] else 0.0,
+                            'C0_F': res['C_0'] if res['C_0'] else 0.0,
+                            'Lambda': res['lam_opt']
+                        }
+                        
+                        if 'peak_results' in res and res['peak_results']:
+                            row_info.update(res['peak_results'])
+
+                        summary_records.append(row_info)
                         success_count += 1
                         
                 except Exception as file_error:
                     self.error.emit(f"文件 {filename} 处理失败: {str(file_error)}")
                     continue
+
+            summary_path = os.path.join(self.out_dir, "Batch_DRT_Summary_Report.xlsx")
+            if summary_records:
+                pd.DataFrame(summary_records).to_excel(summary_path, index=False)
                 
-            self.finished.emit(success_count)
+            self.finished.emit(success_count, summary_path)
             
         except Exception as e:
             self.error.emit(f"流水线终止错误: {str(e)}")
@@ -136,7 +240,7 @@ class ModDrtBatch(QWidget):
         left_layout.addWidget(grp_pre)
         
         # --- 3. Batch DRT Inversion ---
-        grp_drt = QGroupBox("3. Batch DRT Inversion")
+        grp_drt = QGroupBox("3. Batch DRT Inversion & Peak Tracking")
         lay_drt = QVBoxLayout(grp_drt)
         
         hb_drt_dir = QHBoxLayout()
@@ -150,14 +254,15 @@ class ModDrtBatch(QWidget):
         
         hb_drt_opt = QHBoxLayout()
         self.edit_drt_prefix = QLineEdit()
-        self.btn_load_params = QPushButton("📥 Load Config (.txt)")
+        self.btn_load_params = QPushButton("📥 Load Parameters File (*.txt)")
+        self.btn_load_params.setStyleSheet("font-weight: bold;")
         self.btn_load_params.clicked.connect(self._load_params)
         hb_drt_opt.addWidget(QLabel("Prefix:"))
         hb_drt_opt.addWidget(self.edit_drt_prefix)
         hb_drt_opt.addWidget(self.btn_load_params)
         lay_drt.addLayout(hb_drt_opt)
         
-        self.lbl_param_status = QLabel("Parameter Status: Syncing with Single DRT Settings (Real-time)")
+        self.lbl_param_status = QLabel("Parameter Status: Auto-syncing with Single DRT Panel")
         self.lbl_param_status.setStyleSheet("color: #0072BD; font-size: 11px; font-weight: bold;")
         lay_drt.addWidget(self.lbl_param_status)
         
@@ -170,7 +275,7 @@ class ModDrtBatch(QWidget):
         hb_drt_view = QHBoxLayout()
         self.dd_drt_x = QComboBox()
         self.dd_drt_y = QComboBox()
-        drt_cols = ["Freq_Hz", "Tau_s", "Gamma_Ohm"]
+        drt_cols = ["Freq_Hz", "Tau_s", "Log_Tau", "Gamma_Ohm"]
         self.dd_drt_x.addItems(drt_cols); self.dd_drt_x.setCurrentText("Tau_s")
         self.dd_drt_y.addItems(drt_cols); self.dd_drt_y.setCurrentText("Gamma_Ohm")
         btn_view_drt = QPushButton("📈 Preview DRT")
@@ -185,7 +290,7 @@ class ModDrtBatch(QWidget):
         left_layout.addWidget(grp_drt)
         left_layout.addStretch()
         
-        # 右侧独立集成单视窗组件
+        # 右侧画布组件
         right_layout = QVBoxLayout(self.plot_panel)
         right_layout.setContentsMargins(10, 10, 10, 10)
         right_layout.setSpacing(8)
@@ -271,7 +376,7 @@ class ModDrtBatch(QWidget):
         if folder: line_edit.setText(folder)
 
     def _load_params(self):
-        file, _ = QFileDialog.getOpenFileName(self, "Select Parameter Config", "", "Text Files (*.txt)")
+        file, _ = QFileDialog.getOpenFileName(self, "Select Parameter Config", "", "Text Files (*.txt);;All Files (*)")
         if not file: 
             return
             
@@ -279,17 +384,19 @@ class ModDrtBatch(QWidget):
             params_dict = {}
             with open(file, 'r', encoding='utf-8', errors='ignore') as f:
                 for line in f:
-                    line = line.strip()
-                    if not line or line.startswith(('%', '#')): 
+                    line_str = line.strip()
+                    if not line_str or line_str.startswith(('%', '#', '[')): 
                         continue
-                    if '=' in line:
-                        key, val_str = line.split('=', 1)
+                    if '=' in line_str:
+                        key, val_str = line_str.split('=', 1)
                         key = key.strip()
                         val_str = val_str.strip()
                         if val_str.lower() == 'true': 
                             val = True
                         elif val_str.lower() == 'false': 
                             val = False
+                        elif key == 'Peak_Tau_Positions' and val_str:
+                            val = [float(t.strip()) for t in val_str.split(',') if t.strip()]
                         else:
                             try:
                                 val = float(val_str) if ('.' in val_str or 'e' in val_str.lower()) else int(val_str)
@@ -298,14 +405,20 @@ class ModDrtBatch(QWidget):
                         params_dict[key] = val
                         
             self.drt_params = params_dict
-            self.lbl_param_status.setText(f"Parameter Status: Active File [{os.path.basename(file)}]")
-            self.lbl_param_status.setStyleSheet("color: #D95319; font-size: 11px; font-weight: bold;")
-            self.log_ready.emit(f"✅ 成功加载外部拟合配置 [{os.path.basename(file)}] (生效参数项: {len(params_dict)})")
+            
+            if params_dict.get('Peak_Deconv_Enabled') and 'Peak_Tau_Positions' in params_dict:
+                num_p = len(params_dict['Peak_Tau_Positions'])
+                self.lbl_param_status.setText(f"Active Template: {num_p} Peaks Locked from [{os.path.basename(file)}]")
+                self.lbl_param_status.setStyleSheet("color: #2E7D32; font-size: 11px; font-weight: bold;")
+            else:
+                self.lbl_param_status.setText(f"Active File: [{os.path.basename(file)}] (No Peak Template)")
+                self.lbl_param_status.setStyleSheet("color: #D95319; font-size: 11px; font-weight: bold;")
+
+            self.log_ready.emit(f"✅ 成功加载外部拟合与峰位配置 [{os.path.basename(file)}] (生效参数项: {len(params_dict)})")
         except Exception as e:
             QMessageBox.critical(self, "Parse Error", f"Failed to parse config file: {e}")
 
     def get_active_parameters(self) -> dict:
-        """根据当前文件导入状态或单谱 UI 状态，动态组装生效的参数包"""
         if self.drt_params:
             p = self.drt_params
             framework = p.get('Framework', 'Discrete Regularization')
@@ -315,10 +428,10 @@ class ModDrtBatch(QWidget):
                 'Global_Mode': p.get('Global_Mode', 'Standard DRT'),
                 'Framework': framework,
                 'Data_Used': p.get('Data_Used', 'Combined Re-Im Data'),
-                'Use_L0': p.get('Use_L0', True),
+                'Use_L0': p.get('Use_L0', False),
                 'Use_C0': p.get('Use_C0', False),
                 'Reg_Kernel': p.get('Reg_Kernel', 'Elastic Net'),
-                'L1_Ratio': p.get('Sparsity_Alpha', p.get('L1_Ratio', 0.15)),
+                'Sparsity_Alpha': p.get('Sparsity_Alpha', p.get('L1_Ratio', 0.15)),
                 'Deriv_Order': p.get('Deriv_Order', '2nd-order'),
                 'Use_Edge': p.get('Use_Edge', True),
                 'Use_RBF': use_rbf,
@@ -329,7 +442,11 @@ class ModDrtBatch(QWidget):
                 'Use_GCV': p.get('Use_GCV', True),
                 'Manual_Lambda': p.get('Manual_Lambda', 0.001),
                 'Grid_Density': p.get('Grid_Density', 20),
-                'Tau_Ext': p.get('Tau_Ext', 1000.0)
+                'Tau_Ext': p.get('Tau_Ext', 1000.0),
+                'f_min': p.get('f_min', 0.0),
+                'f_max': p.get('f_max', 1e9),
+                'Peak_Deconv_Enabled': p.get('Peak_Deconv_Enabled', False),
+                'Peak_Tau_Positions': p.get('Peak_Tau_Positions', [])
             }
 
         main_win = self.window()
@@ -343,6 +460,13 @@ class ModDrtBatch(QWidget):
         if single_mod and hasattr(single_mod, 'ctrl_panel'):
             ui = single_mod.ctrl_panel
             fw = ui.dd_fw.currentText()
+            
+            peak_deconv_enabled = False
+            init_taus = []
+            if hasattr(single_mod, 'data_state') and single_mod.data_state.peak_params is not None:
+                peak_deconv_enabled = True
+                init_taus = [float(np.exp(p[1])) for p in single_mod.data_state.peak_params]
+
             return {
                 'Global_Mode': ui.dd_mode.currentText(),
                 'Framework': fw,
@@ -350,7 +474,7 @@ class ModDrtBatch(QWidget):
                 'Use_L0': ui.cb_L0.isChecked(),
                 'Use_C0': ui.cb_C0.isChecked(),
                 'Reg_Kernel': ui.dd_kernel.currentText(),
-                'L1_Ratio': ui.spin_alpha.value(),
+                'Sparsity_Alpha': ui.spin_alpha.value(),
                 'Deriv_Order': ui.dd_deriv.currentText(),
                 'Use_Edge': ui.cb_edge.isChecked(),
                 'Use_RBF': (fw == 'Basis Functions'),
@@ -361,17 +485,21 @@ class ModDrtBatch(QWidget):
                 'Use_GCV': ui.cb_gcv.isChecked(),
                 'Manual_Lambda': ui.spin_lam.value(),
                 'Grid_Density': ui.spin_density.value(),
-                'Tau_Ext': ui.spin_tau_ext.value()
+                'Tau_Ext': ui.spin_tau_ext.value(),
+                'f_min': ui.spin_f_min.value(),
+                'f_max': ui.spin_f_max.value(),
+                'Peak_Deconv_Enabled': peak_deconv_enabled,
+                'Peak_Tau_Positions': init_taus
             }
 
         return {
             'Global_Mode': 'Standard DRT',
             'Framework': 'Discrete Regularization',
             'Data_Used': 'Combined Re-Im Data',
-            'Use_L0': True,
+            'Use_L0': False,
             'Use_C0': False,
             'Reg_Kernel': 'Elastic Net',
-            'L1_Ratio': 0.15,
+            'Sparsity_Alpha': 0.15,
             'Deriv_Order': '2nd-order',
             'Use_Edge': True,
             'Use_RBF': False,
@@ -382,16 +510,22 @@ class ModDrtBatch(QWidget):
             'Use_GCV': True,
             'Manual_Lambda': 0.001,
             'Grid_Density': 20,
-            'Tau_Ext': 1000.0
+            'Tau_Ext': 1000.0,
+            'f_min': 0.0,
+            'f_max': 1e9,
+            'Peak_Deconv_Enabled': False,
+            'Peak_Tau_Positions': []
         }
 
     def _handle_load_files(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Select Raw EIS Files", "", "Data Files (*.txt *.csv *.xls *.dat);;All Files (*)")
         if files:
-            self.raw_files = files
-            self.lbl_files.setText(f"{len(files)} files selected.")
-            self.lbl_files.setStyleSheet("color: black; font-weight: bold;")
-            self.log_ready.emit(f"Loaded {len(files)} raw data files.")
+            valid_files = [f for f in files if os.path.basename(f).lower().startswith('eis')]
+            valid_files.sort(key=parse_sort_key)
+            self.raw_files = valid_files
+            self.lbl_files.setText(f"{len(valid_files)} EIS files matched and sorted.")
+            self.lbl_files.setStyleSheet("color: #2E7D32; font-weight: bold;")
+            self.log_ready.emit(f"✅ 成功载入并按充放电时序排序 {len(valid_files)} 组真实 EIS 阻抗谱。")
 
     def _handle_preprocessing(self):
         if not self.raw_files:
@@ -454,16 +588,12 @@ class ModDrtBatch(QWidget):
         style = self.dd_render_style.currentText()
         cmap_key = self.dd_cmap.currentData()
         
-        if not style: return 
+        if not style: 
+            return 
 
         if current_mode == "EIS Data Overlay":
             pre_dir = self.edit_pre_dir.text()
-            if not os.path.exists(pre_dir):
-                self.ax = self.fig.add_subplot(111)
-                self._apply_scientific_grid(self.ax, "EIS Data Preview", "Z' ($\\Omega$)", "-Z'' ($\\Omega$)")
-                self.canvas.draw()
-                return
-            files = sorted([f for f in os.listdir(pre_dir) if f.endswith(('.txt', '.csv'))])
+            files = get_valid_input_eis_files(pre_dir)
             if not files:
                 self.ax = self.fig.add_subplot(111)
                 self._apply_scientific_grid(self.ax, "EIS Data Preview", "Z' ($\\Omega$)", "-Z'' ($\\Omega$)")
@@ -480,9 +610,9 @@ class ModDrtBatch(QWidget):
                 self.fig.subplots_adjust(left=0.05, right=0.95, top=0.95, bottom=0.05)
                 self.ax = self.fig.add_subplot(111, projection='3d')
                 
-                for idx, fname in enumerate(files):
+                for idx, fpath in enumerate(files):
                     try:
-                        data = np.loadtxt(os.path.join(pre_dir, fname), delimiter=',' if fname.endswith('.csv') else None)
+                        data = np.loadtxt(fpath, delimiter=',' if fpath.endswith('.csv') else None)
                         v = {0:data[:,0], 1:data[:,1], 2:data[:,2], 3:np.hypot(data[:,1], data[:,2]), 4:np.degrees(np.arctan2(data[:,2], data[:,1])), 5:-data[:,2]}
                         line_color = plt.get_cmap(cmap_key)(idx / max(1, total_lines - 1))
                         
@@ -492,81 +622,80 @@ class ModDrtBatch(QWidget):
                         
                         self.ax.plot(x_data, y_data, z_data, linestyle='-', marker='o', 
                                      markersize=2.5, color=line_color, linewidth=1.2, alpha=0.8)
-                    except: continue
+                    except: 
+                        continue
                 
                 self.ax.set_zlabel(y_label, fontweight='bold')
-                self._apply_scientific_grid(self.ax, f"EIS 3D Waterfall Profile ({total_lines} lines)", x_label, "Batch Process Index", is_3d=True)
+                self._apply_scientific_grid(self.ax, f"EIS 3D Waterfall Profile ({total_lines} lines)", x_label, "Sequential Chronological Index", is_3d=True)
             else:
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)
                 self.ax = self.fig.add_subplot(111)
                 
-                for idx, fname in enumerate(files):
+                for idx, fpath in enumerate(files):
                     try:
-                        data = np.loadtxt(os.path.join(pre_dir, fname), delimiter=',' if fname.endswith('.csv') else None)
+                        data = np.loadtxt(fpath, delimiter=',' if fpath.endswith('.csv') else None)
                         v = {0:data[:,0], 1:data[:,1], 2:data[:,2], 3:np.hypot(data[:,1], data[:,2]), 4:np.degrees(np.arctan2(data[:,2], data[:,1])), 5:-data[:,2]}
                         line_color = plt.get_cmap(cmap_key)(idx / max(1, total_lines - 1))
-                        
                         self.ax.plot(v[x_idx], v[y_idx], '-', color=line_color, linewidth=1.5, alpha=0.8)
-                    except: continue
+                    except: 
+                        continue
                     
-                if x_idx == 0: self.ax.set_xscale('log')
-                if y_idx == 0: self.ax.set_yscale('log')
+                if x_idx == 0: 
+                    self.ax.set_xscale('log')
+                if y_idx == 0: 
+                    self.ax.set_yscale('log')
                 self._apply_scientific_grid(self.ax, f"EIS Plane Curve Overlay ({total_lines} lines)", x_label, y_label, is_3d=False)
                 
             self.canvas.draw()
             
         else: 
             drt_dir = self.edit_drt_dir.text()
-            if not os.path.exists(drt_dir):
-                self.ax = self.fig.add_subplot(111)
-                self._apply_scientific_grid(self.ax, "DRT Result Preview", "$\\tau$ (s)", "$\\gamma$ ($\\Omega$)")
-                self.canvas.draw()
-                return
-            files = sorted([f for f in os.listdir(drt_dir) if f.endswith('.csv')])
+            files = get_valid_output_drt_files(drt_dir)
             if not files:
                 self.ax = self.fig.add_subplot(111)
                 self._apply_scientific_grid(self.ax, "DRT Result Preview", "$\\tau$ (s)", "$\\gamma$ ($\\Omega$)")
                 self.canvas.draw()
                 return
 
-            x_idx = self.dd_drt_x.currentIndex()
-            y_idx = self.dd_drt_y.currentIndex()
-            x_label = self.dd_drt_x.currentText()
-            y_label = self.dd_drt_y.currentText()
+            x_col = self.dd_drt_x.currentText()
+            y_col = self.dd_drt_y.currentText()
 
             all_data = []
-            valid_files_count = 0
-            for fname in files:
+            for fpath in files:
                 try:
-                    mat = np.genfromtxt(os.path.join(drt_dir, fname), delimiter=',', skip_header=1)
-                    if mat.ndim == 1: mat = mat.reshape(1, -1)
-                    all_data.append(mat)
-                    valid_files_count += 1
-                except: continue
+                    df = pd.read_csv(fpath)
+                    if x_col in df.columns and y_col in df.columns:
+                        all_data.append((df[x_col].values, df[y_col].values))
+                except Exception:
+                    continue
 
+            valid_files_count = len(all_data)
             if valid_files_count == 0:
                 self.ax = self.fig.add_subplot(111)
-                self._apply_scientific_grid(self.ax, "DRT Result Preview", "$\\tau$ (s)", "$\\gamma$ ($\\Omega$)")
+                self._apply_scientific_grid(self.ax, "DRT Result Preview", x_col, y_col)
                 self.canvas.draw()
                 return
 
-            x_vec = all_data[0][:, x_idx]
+            x_vec = all_data[0][0]
             self.ax = self.fig.add_subplot(111)
 
             if "Plane Curve" in style:
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)
-                for idx, mat in enumerate(all_data):
+                for idx, (xv, yv) in enumerate(all_data):
                     line_color = plt.get_cmap(cmap_key)(idx / max(1, valid_files_count - 1))
-                    self.ax.plot(mat[:, x_idx], mat[:, y_idx], '-', color=line_color, linewidth=1.5, alpha=0.8)
-                if x_idx < 2: self.ax.set_xscale('log')
-                self._apply_scientific_grid(self.ax, f"DRT Plane Curves ({valid_files_count} lines)", x_label, y_label)
+                    self.ax.plot(xv, yv, '-', color=line_color, linewidth=1.5, alpha=0.8)
+                
+                if x_col in ["Tau_s", "Freq_Hz"]:
+                    self.ax.set_xscale('log')
+                self.ax.set_ylim(bottom=0)
+                self._apply_scientific_grid(self.ax, f"DRT Plane Curves ({valid_files_count} lines)", x_col, y_col)
                 
             elif "2D Map" in style:
                 self.fig.subplots_adjust(left=0.15, right=0.82, top=0.92, bottom=0.15)
                 
                 z_matrix = np.zeros((valid_files_count, len(x_vec)))
-                for idx, mat in enumerate(all_data):
-                    z_matrix[idx, :] = mat[:, y_idx]
+                for idx, (_, yv) in enumerate(all_data):
+                    z_matrix[idx, :] = yv
                     
                 y_mesh_indices = np.arange(valid_files_count)
                 X_mesh, Y_mesh = np.meshgrid(x_vec, y_mesh_indices)
@@ -575,40 +704,39 @@ class ModDrtBatch(QWidget):
                 
                 cbar_ax = self.fig.add_axes([0.85, 0.15, 0.03, 0.77])
                 cbar = self.fig.colorbar(contour_plot, cbar_ax)
-                cbar.set_label(y_label, fontweight='bold')
+                cbar.set_label(y_col, fontweight='bold')
                 
-                if x_idx < 2: self.ax.set_xscale('log')
-                self._apply_scientific_grid(self.ax, f"DRT 2D Contour Map", x_label, "Batch Process Sequence Index")
+                if x_col in ["Tau_s", "Freq_Hz"]:
+                    self.ax.set_xscale('log')
+                self._apply_scientific_grid(self.ax, "DRT 2D Contour Map", x_col, "Chronological Step Index (p -> n)")
                 
             elif "Ridge Plot" in style:
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)
                 
-                max_peak = np.max([np.max(m[:, y_idx]) for m in all_data]) if len(all_data) > 0 else 1.0
+                max_peak = np.max([np.max(yv) for _, yv in all_data]) if len(all_data) > 0 else 1.0
                 vertical_spacing = max_peak * 0.12  
                 
                 for idx in range(valid_files_count - 1, -1, -1):
-                    mat = all_data[idx]
+                    xv, yv = all_data[idx]
                     y_base = idx * vertical_spacing
-                    y_wave = mat[:, y_idx] + y_base
+                    y_wave = yv + y_base
                     line_color = plt.get_cmap(cmap_key)(idx / max(1, valid_files_count - 1))
                     
-                    self.ax.fill_between(mat[:, x_idx], y_base, y_wave, facecolor=line_color, edgecolor='whitesmoke', linewidth=0.3, alpha=0.85, zorder=idx)
-                    self.ax.plot(mat[:, x_idx], y_wave, color='black', linewidth=0.8, alpha=0.9, zorder=idx + 0.5)
+                    self.ax.fill_between(xv, y_base, y_wave, facecolor=line_color, edgecolor='whitesmoke', linewidth=0.3, alpha=0.85, zorder=idx)
+                    self.ax.plot(xv, y_wave, color='black', linewidth=0.8, alpha=0.9, zorder=idx + 0.5)
                     
-                if x_idx < 2: self.ax.set_xscale('log')
-                self._apply_scientific_grid(self.ax, f"DRT Ridge Plot Profile", x_label, f"{y_label} + Cascad Offset")
+                if x_col in ["Tau_s", "Freq_Hz"]:
+                    self.ax.set_xscale('log')
+                self._apply_scientific_grid(self.ax, "DRT Ridge Plot Profile", x_col, f"{y_col} + Cascade Offset")
                 
             self.canvas.draw()
 
     def _handle_batch_drt(self):
         pre_dir = self.edit_pre_dir.text()
-        if not os.path.exists(pre_dir):
-            QMessageBox.warning(self, "Warning", "Preprocessing directory does not exist.")
-            return
-            
-        target_files = [os.path.join(pre_dir, f) for f in os.listdir(pre_dir) if f.endswith(('.csv', '.txt'))]
+        target_files = get_valid_input_eis_files(pre_dir)
+        
         if not target_files:
-            QMessageBox.warning(self, "Warning", f"No data found in {pre_dir}")
+            QMessageBox.warning(self, "Warning", f"No valid EIS files (starting with 'EIS') found in {pre_dir}")
             return
             
         self.btn_run_drt.setEnabled(False)
@@ -616,15 +744,19 @@ class ModDrtBatch(QWidget):
         prefix = self.edit_drt_prefix.text()
         
         active_params = self.get_active_parameters()
-        self.log_ready.emit(f"🚀 启动大批量自动化求解管线，挂载有效参数项: {len(active_params)}...")
+        self.log_ready.emit(f"🚀 启动大批量自动化求解管线，识别到有效 EIS 谱图: {len(target_files)} 组...")
         
         self.worker = BatchDRTWorker(target_files, out_dir, prefix, active_params)
-        self.worker.progress.connect(lambda c, t, f: self.log_ready.emit(f"[{c}/{t}] 反演归档中: {f}"))
+        self.worker.progress.connect(lambda c, t, f: self.log_ready.emit(f"[{c}/{t}] 反演与分峰追踪: {f}"))
         self.worker.error.connect(lambda e: self.log_ready.emit(f"Error: {e}"))
         self.worker.finished.connect(self._on_batch_drt_finished)
         self.worker.start()
 
-    def _on_batch_drt_finished(self, success_count):
+    def _on_batch_drt_finished(self, success_count, summary_path):
         self.btn_run_drt.setEnabled(True)
-        self.log_ready.emit(f"✅ 批量阻抗解卷积处理完毕。成功输出谱图数: {success_count}")
-        QMessageBox.information(self, "Complete", f"Batch processed successfully: {success_count} files.")
+        self.log_ready.emit(f"✅ 批量阻抗解卷积与分峰追踪完毕。成功输出谱图数: {success_count}")
+        self.log_ready.emit(f"📊 批量汇总报告保存至: {summary_path}")
+        QMessageBox.information(
+            self, "Complete", 
+            f"批量拟合与分峰追踪已成功完成！\n\n• 成功处理谱图数: {success_count}\n• 汇总大表保存路径:\n{summary_path}"
+        )

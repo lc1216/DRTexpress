@@ -56,14 +56,12 @@ QDoubleSpinBox::up-arrow, QDoubleSpinBox::down-arrow {
 class ControlPanel(QWidget):
     """单次高级分析的可视化控制面板类"""
     load_requested = pyqtSignal()
-    trim_requested = pyqtSignal(float, float)  # 频段截断请求 (f_min, f_max)
-    export_config_requested = pyqtSignal()
-    export_report_requested = pyqtSignal()
-    export_drt_requested = pyqtSignal()
+    trim_requested = pyqtSignal(float, float)
     run_inversion_requested = pyqtSignal(DRTParameters)
     run_kk_requested = pyqtSignal()
     run_peak_requested = pyqtSignal()
     axis_update_requested = pyqtSignal()
+    export_custom_requested = pyqtSignal()  # 触发自定义多文件选择导出
 
     def __init__(self):
         super().__init__()
@@ -88,7 +86,7 @@ class ControlPanel(QWidget):
         self.btn_load.setStyleSheet("font-weight: bold; font-size: 13px;")
         layout.addWidget(self.btn_load)
 
-        # 1.1 频段自适应裁剪组 (Frequency Trimming)
+        # 频段裁剪组
         grp_trim = QGroupBox("Frequency Range Trimming")
         lay_trim = QVBoxLayout(grp_trim)
         lay_trim.setContentsMargins(6, 6, 6, 6)
@@ -112,7 +110,7 @@ class ControlPanel(QWidget):
         lay_trim.addWidget(self.btn_apply_trim)
         layout.addWidget(grp_trim)
 
-        # 2. 物理与算法配置
+        # 物理与算法配置
         grp_params = QGroupBox("Core Configuration")
         grid = QGridLayout(grp_params)
         grid.setContentsMargins(6, 8, 6, 8)
@@ -286,19 +284,11 @@ class ControlPanel(QWidget):
         
         layout.addWidget(grp_peak)
 
-        hb_exp1 = QHBoxLayout(); hb_exp1.setSpacing(6)
-        self.btn_exp_config = QPushButton("💾 Export Config")
-        self.btn_exp_report = QPushButton("📊 Export Report (Excel)")
-        self.btn_exp_report.setStyleSheet("background-color: #77AB30; color: white; font-weight: bold;")
-        self.btn_exp_report.setEnabled(False)
-        hb_exp1.addWidget(self.btn_exp_config)
-        hb_exp1.addWidget(self.btn_exp_report)
-        layout.addLayout(hb_exp1)
-
-        self.btn_exp_drt = QPushButton("📈 Export DRT & Peaks Data (.txt / .csv)")
-        self.btn_exp_drt.setStyleSheet("background-color: #2E7D32; color: white; font-weight: bold; padding: 7px; font-size: 13px;")
-        self.btn_exp_drt.setEnabled(False)
-        layout.addWidget(self.btn_exp_drt)
+        # 核心导出按钮：弹出多文件勾选导出框
+        self.btn_export_custom = QPushButton("📦 Select & Export Result Files...")
+        self.btn_export_custom.setStyleSheet("background-color: #2E7D32; color: white; font-weight: bold; padding: 8px; font-size: 13px;")
+        self.btn_export_custom.setEnabled(False)
+        layout.addWidget(self.btn_export_custom)
 
         self.txt_log = QTextEdit(); self.txt_log.setReadOnly(True)
         self.txt_log.setText("> Platform initialized. Clean Bayesian Routing Active.")
@@ -323,9 +313,7 @@ class ControlPanel(QWidget):
         self.btn_run_inv.clicked.connect(self._emit_params)
         self.btn_run_kk.clicked.connect(self.run_kk_requested.emit)
         self.btn_run_peak.clicked.connect(self.run_peak_requested.emit)
-        self.btn_exp_config.clicked.connect(self.export_config_requested.emit)
-        self.btn_exp_report.clicked.connect(self.export_report_requested.emit)
-        self.btn_exp_drt.clicked.connect(self.export_drt_requested.emit)
+        self.btn_export_custom.clicked.connect(self.export_custom_requested.emit)
 
     def _toggle_dynamic_ui(self):
         mode = self.dd_mode.currentText()
@@ -449,8 +437,7 @@ class ControlPanel(QWidget):
     def enable_post_processing(self, state: bool):
         self.btn_run_kk.setEnabled(state)
         self.btn_run_peak.setEnabled(state)
-        self.btn_exp_report.setEnabled(state)
-        self.btn_exp_drt.setEnabled(state)
+        self.btn_export_custom.setEnabled(state)
 
 
 class PlotPanel(QWidget):
@@ -463,10 +450,9 @@ class PlotPanel(QWidget):
         self.current_view_mode = 'Nyquist Plot (EIS Data)'
         self.current_axis_cfg = None
 
-        # 元素为 [amp, mu (ln_tau), sigma, eta]
         self.interactive_peaks = []
         self.dragging_peak_idx = None
-        self.hover_peak_idx = None  # 当前鼠标选中的峰索引（用于滚轮调宽）
+        self.hover_peak_idx = None
 
         self._init_ui()
         self._init_events()
@@ -479,6 +465,7 @@ class PlotPanel(QWidget):
         self.dd_view = QComboBox()
         self.dd_view.addItems([
             'Nyquist Plot (EIS Data)', 'Relaxation Time (DRT)', 'Peak Deconvolution', 
+            'Equivalent Circuit (ECM Parameters)',
             'Bode Plot (Mag)', 'Bode Plot (Phase)', 'K-K Validation Residuals'
         ])
         self.dd_view.setStyleSheet("font-size: 13px; font-weight: bold; padding: 4px 8px; margin: 4px 6px;")
@@ -495,7 +482,7 @@ class PlotPanel(QWidget):
         self.canvas.mpl_connect('button_press_event', self._on_mouse_press)
         self.canvas.mpl_connect('motion_notify_event', self._on_mouse_motion)
         self.canvas.mpl_connect('button_release_event', self._on_mouse_release)
-        self.canvas.mpl_connect('scroll_event', self._on_scroll_wheel)  # 鼠标滚轮监听：调节 FWHM
+        self.canvas.mpl_connect('scroll_event', self._on_scroll_wheel)
 
     def _apply_scientific_grid(self, is_nyquist=False):
         self.fig.subplots_adjust(left=0.08, right=0.96, top=0.96, bottom=0.08)
@@ -557,7 +544,6 @@ class PlotPanel(QWidget):
         if event.inaxes != self.ax or event.xdata is None or event.xdata <= 0:
             return
 
-        # 检查鼠标悬停在哪个峰上，作为滚轮调宽的目标
         if self.dragging_peak_idx is None:
             click_y = event.ydata if event.ydata is not None else 0
             for i, p in enumerate(self.interactive_peaks):
@@ -579,7 +565,6 @@ class PlotPanel(QWidget):
             self.canvas.draw_idle()
 
     def _on_scroll_wheel(self, event):
-        """鼠标滚轮事件：动态缩放当前悬停/选中峰的半峰宽 (FWHM / sigma)"""
         if self.current_view_mode != 'Peak Deconvolution' or event.inaxes != self.ax:
             return
         if self.hover_peak_idx is None or self.hover_peak_idx >= len(self.interactive_peaks):
@@ -666,6 +651,9 @@ class PlotPanel(QWidget):
         elif view_mode == 'Relaxation Time (DRT)':
             gamma = data_state.gamma
             if gamma is not None:
+                if data_state.gamma_lower is not None and not np.array_equal(data_state.gamma_lower, data_state.gamma):
+                    self.ax.fill_between(data_state.tau_vec, data_state.gamma_lower, data_state.gamma_upper, 
+                                         color='#D9D9FA', alpha=0.6, label='Confidence Interval')
                 self.ax.semilogx(data_state.tau_vec, gamma, 'k-', linewidth=2.0, label='DRT Profile')
                 self.ax.set_xlabel("$\\tau$ (s)", fontweight='bold')
                 self.ax.set_ylabel("$\\gamma(\\ln \\tau)$ ($\\Omega$)", fontweight='bold')

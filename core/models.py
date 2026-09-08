@@ -38,32 +38,41 @@ class DRTParameters:
     ci_method: str = 'None'
 
 @dataclass
+# core/models.py 对应的 DRTDataState 类
+
 class DRTDataState:
-    """存储电化学实验的原始数据、拟合曲线及 DRT 倒置计算结果"""
-    freq: Optional[np.ndarray] = None
-    Z_exp: Optional[np.ndarray] = None
-    tau_vec: Optional[np.ndarray] = None
-    
-    gamma: Optional[np.ndarray] = None
-    gamma_lower: Optional[np.ndarray] = None
-    gamma_upper: Optional[np.ndarray] = None
-    Z_fit: Optional[np.ndarray] = None
-    R_inf: float = 0.0
-    L_0: float = 0.0
-    C_inv: float = 0.0
-    
-    KK_res_re: Optional[np.ndarray] = None
-    KK_res_im: Optional[np.ndarray] = None
-    
-    peak_params: Optional[np.ndarray] = None
-    gamma_peaks: Optional[np.ndarray] = None
-    gamma_peak_sum: Optional[np.ndarray] = None
-    
-    def is_loaded(self) -> bool:
-        return self.freq is not None and self.Z_exp is not None
-        
-    def clear_results(self):
+    def __init__(self):
+        self.freq = None
+        self.Z_exp = None
+        self.tau_vec = None
         self.gamma = None
+        self.gamma_lower = None
+        self.gamma_upper = None
         self.Z_fit = None
+        self.R_inf = None
+        self.L_0 = 0.0
+        self.C_0 = None
+        self.KK_res_re = None
+        self.KK_res_im = None
         self.gamma_peaks = None
         self.gamma_peak_sum = None
+        self.peak_params = None
+
+    def is_loaded(self) -> bool:
+        """检查基础 EIS 阻抗谱数据是否已成功加载"""
+        return self.freq is not None and self.Z_exp is not None and len(self.freq) > 0
+
+    def clear_results(self):
+        self.tau_vec = None
+        self.gamma = None
+        self.gamma_lower = None
+        self.gamma_upper = None
+        self.Z_fit = None
+        self.R_inf = None
+        self.L_0 = 0.0
+        self.C_0 = None
+        self.KK_res_re = None
+        self.KK_res_im = None
+        self.gamma_peaks = None
+        self.gamma_peak_sum = None
+        self.peak_params = None

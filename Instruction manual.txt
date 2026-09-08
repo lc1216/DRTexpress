@@ -1,0 +1,146 @@
+================================================================================
+           Pro Electrochemical Workstation Assistant (DRTexpress)
+                               使用说明文档
+================================================================================
+
+一、 平台概述
+--------------------------------------------------------------------------------
+DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分布 (DRT) 反演分析
+与原位充放电动力学追踪平台。系统通过内置数学解算引擎 math_engine.py 实现高精度的
+凸二次规划反演，并完整打通了以下科研工作流：
+1. 单谱参数定标、频段裁剪与交互式伪 Voigt 分峰解卷积；
+2. 批量流水线自动化反演与分峰阻抗动态追踪；
+3. 原位 GCD-EIS 充放电闭环动力学演变连续重构。
+
+
+二、 核心物理框架与元件配置准则 (极其重要)
+--------------------------------------------------------------------------------
+在执行反演前，必须根据所选用的数学框架 (Framework) 与基函数类型 (Basis Type) 
+匹配对应的寄生元件开关 (L0 电感与 C0 电容)：
+
+1. 离散正则化 (Discrete Regularization):
+   - 【必须关闭】Fit Inductance (L0) 与 Fit Capacitance (C0)；
+   - 离散网格差分算子本身具备边界残差吸收缓冲能力，关闭 L0/C0 可防止离散矩阵
+     因高频超调引发病态解或过度平滑。
+
+2. 基函数框架 (Basis Functions) 搭配高斯基 (Gaussian):
+   - 【必须开启】Fit Inductance (L0) 与 Fit Capacitance (C0)；
+   - 连续高斯基函数无法直接外推拟合电缆寄生电感引入的正虚部尾随段，以及扩散/几何
+     电容引入的低频超平缓虚部。开启 L0 与 C0 离散基底后，映射矩阵会构建专属预条件
+     标尺列，在彻底剥离寄生效应的前提下，提炼出无尾随畸变的纯净高斯 DRT 谱。
+
+
+三、 模块功能与操作流程
+--------------------------------------------------------------------------------
+
+【模块 1: 单谱高级分析 (Advanced Single DRT Analysis)】
+用于对典型状态下的单一 EIS 谱图进行精确反演、物理参数验证及分峰模板定标。
+
+步骤说明:
+1. 加载数据: 点击 "📂 1. Load EIS Data" 载入待分析阻抗谱 (.txt/.csv，需含 Freq, Z', Z'')。
+2. 频段裁剪 (可选): 设定 f Min 与 f Max，点击 "✂️ Apply Frequency Trimming" 剔除感抗
+   异常点或低频弥散噪声。
+3. 算法配置:
+   - 依据上述物理准则选择框架并匹配 L0/C0；
+   - 选择数据源 (Combined Re-Im Data / Re Data / Im Data)；
+   - 正则化算法建议选择 Elastic Net，勾选 "Enable GCV for Optimal λ" 自适应寻优。
+4. 执行全局反演: 点击 "⚡ 2. Run Global Inversion"，右侧呈现弛豫时间分布曲线。
+5. K-K 检验: 点击 "🛡️ 2.1 Run K-K Consistency Check" 检验数据因果性与稳态性。
+6. 交互式分峰解卷积:
+   - Shift + 鼠标左键 或 双击空白: 添加新峰；
+   - 鼠标左键拖拽菱形标记: 微调峰位中心时间常数与峰高；
+   - 鼠标悬停于峰位上方滚动滚轮: 微调半峰全宽 (FWHM / sigma)；
+   - 鼠标右键单击菱形标记: 删除指定峰。
+   - 点击 "🏔️ 3. Run Peak Deconvolution" 完成伪 Voigt 非线性拟合与峰面积阻抗积分。
+7. ECM 看板: 在右侧下拉菜单选择 "Equivalent Circuit (ECM Parameters)" 查看电路拓扑
+   (Rs + (R1 // C1) + ...) 及各元件初值。
+8. 导出独立文件: 点击 "📦 Select & Export Result Files..."，弹窗勾选生成:
+   - *_DRT_Peaks.txt: 多列矩阵 (Tau_s, Log_Tau, Freq_Hz, Gamma_DRT, Peak_1 ~ Peak_N)；
+   - *_ECM_Model.txt: 等效电路元件明细表；
+   - *_KK_Residuals.txt: K-K 验证残差百分比；
+   - *_EIS_Fit.txt: 实验与拟合阻抗重构点；
+   - *_Parameters.txt: 完整反演配置与锁定的分峰模板 (供批量模块继承)。
+
+
+【模块 2: 批量流水线 (EIS-DRT Batch Pipeline)】
+用于整批测试谱图的自动化清洗、反演、分峰追踪与多维时序制图。
+
+步骤说明:
+1. 数据预处理:
+   - 在 "1. Raw EIS Data Input" 点击 "📂 Select Raw Data Files..." 载入原始测试文件；
+   - 在 "2. Preprocessing Extraction" 选定输出目录，点击 "⚙️ Execute Preprocessing"
+     完成数据清洗与标准化。
+2. 挂接单谱配置模板:
+   - 点击 "📥 Load Parameters File (*.txt)" 载入单谱导出的 *_Parameters.txt；
+   - 状态栏显示 "Active Template: N Peaks Locked"，批量解算引擎将自动继承物理模型、
+     L0/C0、频段截断以及分峰初值。
+3. 执行批处理:
+   - 点击 "🚀 Execute Batch DRT Pipeline"；
+   - 系统自动过滤文件 (仅处理以 EIS/eis 开头的文件，剔除 GCD 与配置文件)，并按
+     p (充电 1 -> N) -> n (放电 1 -> N) 的物理测试阶段严格自然时序递增处理；
+   - 输出结果: 各谱图独立的四列 Origin 数据 (*_DRT.csv) 及全局动力学演变大表
+     Batch_DRT_Summary_Report.xlsx (汇总 R_inf, L0, 各峰阻抗 R_1 ~ R_N 等)。
+4. 多维可视化:
+   - 右侧视窗支持 EIS Data Overlay 与 DRT Results Overlay；
+   - 渲染样式提供 Plane Curve (平面曲线)、2D Map (二维等高线图) 与 Ridge Plot (山脉图)；
+   - 支持自由切换 Coolwarm, Viridis 等学术色标并自适应调整高宽比。
+
+
+【模块 3: 原位充放电-阻抗重构 (In-Situ EIS-GCD Curve Reconstructor)】
+将恒流充放电 (GCD) 的电位/容量轨迹与批量 EIS-DRT 动力学反演参数沿时间坐标融合对齐。
+
+步骤说明:
+1. 扫描 GCD 数据: 点击 "📂 Select GCD Folder (Auto Scan)" 自动解析并按充放电阶段
+   排序原位分段文件 (如 GCD-p-1.csv, GCD-n-30.csv)。
+2. 参数设置: 填入活性物质质量 (Active Mass) 与测试电流 (Manual Current，0 为自解析)。
+3. 挂接 Batch DRT: 点击 "📥 Link Batch DRT Output Folder..." 选取包含批处理汇总
+   报告的目录。
+4. 生成原位演变: 点击 "⚡ Generate In-Situ GCD & Impedance Evolution" 自动将阻抗测试点
+   匹配到充放电电压与荷电状态 (SOC) 上。
+5. 连续闭环演变展示模式:
+   - Full In-Situ GCD Profile: 完整重构的原位充放电时序曲线；
+   - Impedance Evolution vs. Voltage (Continuous 2V -> 4V -> 2V):
+     横坐标沿充放电真实反应坐标展开 (充电 2V -> 4V 标为红色，放电 4V -> 2V 标为蓝色)，
+     彻底消除折叠缠绕，清晰展现 R_ohm, R_pol, R_ct, R_SEI 的连续演变；
+   - Impedance Evolution vs. Capacity (Continuous 0 -> Max -> 0):
+     横轴按真实充放电容量镜像展开 (0 -> Q_max -> 0)，直观反映阻抗与脱嵌离子深度的关系；
+   - Kinetic Resistance Ratios (Continuous Charge -> Discharge):
+     展现电荷转移阻抗占总极化阻抗比例 (R_ct / R_pol %) 在全过程中的动态主导地位。
+6. 导出报告: 点击 "💾 Export Batch Evolution Report (.xlsx)" 导出全套联合数据。
+
+
+四、 输入数据格式规范
+--------------------------------------------------------------------------------
+平台支持 Tab 制表符、逗号或空格分隔的文本文件 (.txt, .csv, .dat)，自动跳过 # 或 % 注释行。
+
+1. 单谱/批量 EIS 数据列:
+   - 第 1 列: Frequency (Hz)
+   - 第 2 列: Z_real (Ohm)
+   - 第 3 列: Z_imag (Ohm)
+   - 推荐命名: EIS-p-1.csv, EIS-p-2.csv (充电); EIS-n-1.csv, EIS-n-2.csv (放电)
+
+2. 原位 GCD 数据列:
+   - 第 1 列: Time (s)
+   - 第 2 列: Potential (V)
+   - 文件头可包含: Current (A) = 0.00003
+   - 推荐命名: GCD-p-1.csv, GCD-n-1.csv
+
+
+五、 常见问题与排错指南 (FAQ)
+--------------------------------------------------------------------------------
+Q1: 为什么离散正则化勾选了电感/电容后反演结果不理想甚至报错？
+A1: 离散差分矩阵属于有限差分逼近，若同时引入 L0 与 C0，矩阵条件数会急剧变差，GCV 算
+    法易将平滑因子 lambda 推至极大值导致失真。因此【离散正则化务必关闭电感与电容】。
+
+Q2: 为什么基函数选高斯基 (Gaussian) 时必须开启电感与电容？
+A2: 高斯函数呈紧支钟形衰减，无法吸收高频正感抗及超低频电容上翘。若不开启 L0/C0，算
+    法会强行用畸变的极窄高斯峰去拟合感抗尾巴。【开启 L0 与 C0 能把寄生阻抗完美剥离】。
+
+Q3: 为什么批处理生成的各峰阻抗全是 0？
+A3: 必须在单谱模块完成 "🏔️ 3. Run Peak Deconvolution" 并导出包含 [Peak_Deconvolution]
+    节的参数文件。若未包含分峰信息，批处理仅执行基础 DRT 反演，不触发分峰追踪。
+
+Q4: 原位模块绘图时为什么数据点会挤在底部？
+A4: 确保关联的 Batch DRT 输出目录中存在 Batch_DRT_Summary_Report.xlsx 或标准的四列 
+    CSV 文件 (Freq_Hz, Tau_s, Log_Tau, Gamma_Ohm)，系统将自动按表头安全索引数值。
+================================================================================
