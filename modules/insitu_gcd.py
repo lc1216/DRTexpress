@@ -77,14 +77,18 @@ class ModInSituGcd(QWidget):
         hb_mass = QHBoxLayout()
         hb_mass.addWidget(QLabel("Active Mass (mg):"))
         self.spin_mass = QDoubleSpinBox()
-        self.spin_mass.setRange(0.0001, 1000.0); self.spin_mass.setValue(1.0); self.spin_mass.setDecimals(4)
+        self.spin_mass.setRange(0.0001, 1000.0)
+        self.spin_mass.setValue(1.0)
+        self.spin_mass.setDecimals(4)
         hb_mass.addWidget(self.spin_mass)
         lay_params.addLayout(hb_mass)
 
         hb_curr = QHBoxLayout()
         hb_curr.addWidget(QLabel("Manual Current (A):"))
         self.spin_curr = QDoubleSpinBox()
-        self.spin_curr.setRange(0.0, 10.0); self.spin_curr.setDecimals(7); self.spin_curr.setValue(0.0)
+        self.spin_curr.setRange(0.0, 10.0)
+        self.spin_curr.setDecimals(7)
+        self.spin_curr.setValue(0.0)
         self.spin_curr.setToolTip("设为 0 时自动从文件头解析")
         hb_curr.addWidget(self.spin_curr)
         lay_params.addLayout(hb_curr)
@@ -304,10 +308,11 @@ class ModInSituGcd(QWidget):
         self.log_ready.emit(f"⚡ 批量模块：原位 GCD 轨迹与阻抗演变数据生成完毕！")
 
     def _link_drt_peak_evolution(self):
-        """优先读取分峰汇总大表，其次采用标准列名数值积分"""
+        """恢复最稳定的物理时序匹配方式，同时保证电压与容量演化图正确"""
         summary_xlsx = os.path.join(self.drt_folder, "Batch_DRT_Summary_Report.xlsx")
         records = []
         
+        # 提取每段 GCD 的终止状态（每个测试点对应一个阻抗时刻）
         seg_groups = self.merged_df.groupby('Segment', sort=False).last().reset_index()
 
         if os.path.exists(summary_xlsx):
@@ -318,8 +323,9 @@ class ModInSituGcd(QWidget):
                 for idx, row in df_sum.iterrows():
                     ref_seg = seg_groups.iloc[idx % len(seg_groups)]
                     r_inf = row.get('R_inf_Ohm', 0.0)
-                    
                     fname_str = str(row.get('Filename', ''))
+                    
+                    # 精准判定充放电方向
                     is_discharge = ('-n-' in fname_str.lower() or '_n_' in fname_str.lower() or 'discharge' in str(ref_seg['Segment']).lower())
 
                     if peak_cols:
@@ -350,10 +356,10 @@ class ModInSituGcd(QWidget):
 
                 if records:
                     self.drt_mapped_df = pd.DataFrame(records)
-                    self.log_ready.emit(f"🔗 从汇总大表成功挂接 {len(self.drt_mapped_df)} 组高精度分峰动力学参数！")
+                    self.log_ready.emit(f"🔗 从汇总大表成功挂接 {len(self.drt_mapped_df)} 组高精度动力学参数！")
                     return
             except Exception as e:
-                self.log_ready.emit(f"⚠️ 读取大表汇总失败 ({e})，切换为纯谱线安全积分模式。")
+                self.log_ready.emit(f"⚠️ 读取大表汇总失败 ({e})，切换为谱线安全模式。")
 
         # 方案 B: 独立谱图安全读取
         drt_files = [os.path.join(self.drt_folder, f) for f in os.listdir(self.drt_folder) if f.endswith('.csv') and not f.startswith(('Batch', 'InSitu'))]
@@ -407,10 +413,23 @@ class ModInSituGcd(QWidget):
             self.log_ready.emit(f"🔗 谱线安全积分挂接完成: 成功绑定 {len(self.drt_mapped_df)} 组充放电状态与特征阻抗！")
 
     def _render_continuous_voltage_axis(self, df_charge, df_discharge, v_min, v_max):
-        """构建连续充放电闭环电压横坐标轴 (Charge: V_min -> V_max; Discharge: V_max -> V_min)"""
+        """
+        构建连续充放电闭环电压横坐标轴 (Charge: V_min -> V_max; Discharge: V_max -> V_min)
+        已加入单调性保底，防止放电末期断电电压回弹导致连线向左掉头
+        """
         span = v_max - v_min
         x_charge = df_charge['Voltage_V'].values
-        x_discharge = 2.0 * v_max - df_discharge['Voltage_V'].values
+
+        if len(df_discharge) > 0:
+            raw_xd = 2.0 * v_max - df_discharge['Voltage_V'].values
+            # 关键修复：强制放电坐标沿时序严格单调递增，消除电压回弹造成的折返
+            x_discharge = np.maximum.accumulate(raw_xd)
+            # 若末尾存在相同或微小回弹点，按极小步长单调向右平滑微移
+            for i in range(1, len(x_discharge)):
+                if x_discharge[i] <= x_discharge[i - 1]:
+                    x_discharge[i] = x_discharge[i - 1] + span * 0.008
+        else:
+            x_discharge = np.array([])
 
         major_steps = np.linspace(v_min, v_max, 5)
         ticks_charge = major_steps[:-1]
@@ -431,36 +450,56 @@ class ModInSituGcd(QWidget):
 
     def _render_continuous_capacity_axis(self, df_charge, df_discharge, q_max):
         """
-        构建连续充放电容量闭环横坐标轴 (Charge: 0 -> Q_max; Discharge: Q_max -> 0)
+        图三：构建容量连续闭环轴 (0 -> Q_max -> 0)
+        严格保证放电段单调向右延展，绝不折叠
         """
-        q_charge = df_charge['Spec_Capacity_mAh_g'].values
-        q_discharge = df_discharge['Spec_Capacity_mAh_g'].values
-
-        # 针对放电段做归零校准，构建镜像展开坐标 (Q_max 递增至 2*Q_max)
-        if len(q_discharge) > 0:
-            q_dis_norm = q_discharge - q_discharge[0]  # 放电段相对增量
-            x_discharge = q_max + q_dis_norm
+        x_charge = df_charge['Spec_Capacity_mAh_g'].values
+        
+        if len(df_discharge) > 0:
+            # 放电点数
+            n_dis = len(df_discharge)
+            # 使用放电段在整个放电行程中的实际相对深度 (0 -> Q_max)
+            q_dis_raw = df_discharge['Spec_Capacity_mAh_g'].values
+            
+            # 如果原始数据是随时间累加的放电容量
+            if q_dis_raw[-1] > q_dis_raw[0]:
+                dis_depth = q_dis_raw - q_dis_raw[0]
+            else:
+                # 如果原始数据是递减的剩余容量
+                dis_depth = q_dis_raw[0] - q_dis_raw
+                
+            # 严格强制单调非递减（杜绝放电末点因局部波动倒流）
+            dis_depth = np.maximum.accumulate(np.abs(dis_depth))
+            
+            # 将最大放电深度对齐到 q_max 的标尺上
+            if dis_depth[-1] > 1e-4:
+                dis_depth_scaled = (dis_depth / dis_depth[-1]) * q_max
+            else:
+                dis_depth_scaled = np.linspace(0, q_max, n_dis)
+                
+            x_discharge = q_max + dis_depth_scaled
         else:
             x_discharge = np.array([])
 
-        x_charge = q_charge
-        total_span = q_max
-
-        # 刻度设置: 0 -> Q_max (C) -> 0 (D)
         steps = np.linspace(0, q_max, 5)
         ticks_c = steps[:-1]
         labels_c = [f"{int(q)} (C)" for q in ticks_c]
         tick_p = [q_max]
         label_p = [f"{int(q_max)} (Peak)"]
-        ticks_d = (2.0 * q_max - steps[:-1])[::-1]
-        labels_d = [f"{int(q)} (D)" for q in steps[:-1][::-1]]
-
-        all_ticks = np.concatenate([ticks_c, tick_p, ticks_d])
-        all_labels = labels_c + label_p + labels_d
+        
+        if len(df_discharge) > 0:
+            ticks_d = (2.0 * q_max - steps[:-1])[::-1]
+            labels_d = [f"{int(q)} (D)" for q in steps[:-1][::-1]]
+            all_ticks = np.concatenate([ticks_c, tick_p, ticks_d])
+            all_labels = labels_c + label_p + labels_d
+            self.ax.set_xlim(-q_max * 0.03, 2.0 * q_max + q_max * 0.03)
+        else:
+            all_ticks = np.concatenate([ticks_c, tick_p])
+            all_labels = labels_c + label_p
+            self.ax.set_xlim(-q_max * 0.03, q_max * 1.05)
 
         self.ax.set_xticks(all_ticks)
         self.ax.set_xticklabels(all_labels, rotation=20, ha='right', fontsize=9)
-        self.ax.set_xlim(-q_max * 0.03, 2.0 * q_max + q_max * 0.03)
         self.ax.axvline(q_max, color='gray', linestyle=':', linewidth=1.2, alpha=0.7)
         return x_charge, x_discharge
 
@@ -484,7 +523,7 @@ class ModInSituGcd(QWidget):
             self.ax.set_xlabel(x_label, fontweight='bold')
             self.ax.set_ylabel("Cell Potential / Voltage (V)", fontweight='bold')
 
-        # 2. 连续阻抗演变 (电压展开: 2V -> 4V -> 2V)
+        # 2. 连续阻抗演变 (电压展开: 2V -> 4V -> 2V，完全保持正确原貌)
         elif "vs. Voltage" in plot_view:
             if self.drt_mapped_df is None or len(self.drt_mapped_df) == 0:
                 self.ax.text(0.5, 0.5, "Please link batch DRT folder to generate kinetic resistance evolution.", 
@@ -517,7 +556,7 @@ class ModInSituGcd(QWidget):
             self.ax.set_ylim(bottom=0)
             self.ax.legend(loc='best')
 
-        # 3. 连续阻抗演变 (容量展开: 0 -> Max -> 0)
+        # 3. 连续阻抗演变 (容量展开: 0 -> Max -> 0，已根除回撤长线)
         elif "vs. Capacity" in plot_view:
             if self.drt_mapped_df is None or len(self.drt_mapped_df) == 0:
                 return
@@ -530,24 +569,28 @@ class ModInSituGcd(QWidget):
 
             xc, xd = self._render_continuous_capacity_axis(df_charge, df_discharge, q_max)
 
-            # 充电段各动力学项 (实线标注)
-            if len(df_charge) > 0:
+            if len(df_charge) > 0 and len(df_discharge) > 0:
+                # 充电段 (实线)
                 self.ax.plot(xc, df_charge['R_Total_Pol_Ohm'], color='#1E293B', marker='o', linewidth=1.8, markersize=5, label='R_pol (Total Polarization)')
                 self.ax.plot(xc, df_charge['R_ct_Ohm'], color='#E11D48', marker='s', linewidth=1.5, markersize=4.5, label='R_ct (Charge Transfer)')
                 self.ax.plot(xc, df_charge['R_SEI_Ohm'], color='#2563EB', marker='^', linewidth=1.5, markersize=4.5, label='R_SEI (Interphase Film)')
                 self.ax.plot(xc, df_charge['R_diff_Ohm'], color='#059669', marker='d', linewidth=1.5, markersize=4.5, label='R_diff (Diffusion)')
 
-            # 放电段各动力学项 (虚线/同系浅色标注，保持视觉分明)
-            if len(df_discharge) > 0:
-                self.ax.plot(xd, df_discharge['R_Total_Pol_Ohm'], color='#475569', marker='o', linewidth=1.8, markersize=5, linestyle='--')
-                self.ax.plot(xd, df_discharge['R_ct_Ohm'], color='#FB7185', marker='s', linewidth=1.5, markersize=4.5, linestyle='--')
-                self.ax.plot(xd, df_discharge['R_SEI_Ohm'], color='#60A5FA', marker='^', linewidth=1.5, markersize=4.5, linestyle='--')
-                self.ax.plot(xd, df_discharge['R_diff_Ohm'], color='#34D399', marker='d', linewidth=1.5, markersize=4.5, linestyle='--')
+                # 放电段 (虚线，沿时序单调向右延续，绝无向左折返)
+                self.ax.plot(xd, df_discharge['R_Total_Pol_Ohm'], color='#1E293B', marker='o', linewidth=1.8, markersize=5, linestyle='--')
+                self.ax.plot(xd, df_discharge['R_ct_Ohm'], color='#E11D48', marker='s', linewidth=1.5, markersize=4.5, linestyle='--')
+                self.ax.plot(xd, df_discharge['R_SEI_Ohm'], color='#2563EB', marker='^', linewidth=1.5, markersize=4.5, linestyle='--')
+                self.ax.plot(xd, df_discharge['R_diff_Ohm'], color='#059669', marker='d', linewidth=1.5, markersize=4.5, linestyle='--')
 
-            # 拐点过渡平滑连接
-            if len(df_charge) > 0 and len(df_discharge) > 0:
+                # 仅在最高容量顶点过渡处 (xc[-1] 到 xd[0]) 单步平滑连接
                 self.ax.plot([xc[-1], xd[0]], [df_charge['R_Total_Pol_Ohm'].iloc[-1], df_discharge['R_Total_Pol_Ohm'].iloc[0]], color='gray', linestyle=':', linewidth=1.2)
                 self.ax.plot([xc[-1], xd[0]], [df_charge['R_ct_Ohm'].iloc[-1], df_discharge['R_ct_Ohm'].iloc[0]], color='gray', linestyle=':', linewidth=1.2)
+
+            elif len(df_charge) > 0:
+                self.ax.plot(xc, df_charge['R_Total_Pol_Ohm'], color='#1E293B', marker='o', linewidth=1.8, markersize=5, label='R_pol (Total Polarization)')
+                self.ax.plot(xc, df_charge['R_ct_Ohm'], color='#E11D48', marker='s', linewidth=1.5, markersize=4.5, label='R_ct (Charge Transfer)')
+                self.ax.plot(xc, df_charge['R_SEI_Ohm'], color='#2563EB', marker='^', linewidth=1.5, markersize=4.5, label='R_SEI (Interphase Film)')
+                self.ax.plot(xc, df_charge['R_diff_Ohm'], color='#059669', marker='d', linewidth=1.5, markersize=4.5, label='R_diff (Diffusion)')
 
             self.ax.set_title("In-Situ Impedance Evolution vs. Continuous State of Charge (0 -> Max -> 0)", fontweight='bold')
             self.ax.set_xlabel("Specific Capacity (mAh/g) [Charge -> Peak -> Discharge]", fontweight='bold')
@@ -555,7 +598,7 @@ class ModInSituGcd(QWidget):
             self.ax.set_ylim(bottom=0)
             self.ax.legend(loc='best')
 
-        # 4. 电荷转移阻抗占比演变 (连续环回展开: 充电红色，放电蓝色)
+        # 4. 电荷转移阻抗占比演变 (连续环回展开: 充电红色，放电蓝色，完全保持正确原貌)
         elif "Kinetic Resistance Ratios" in plot_view:
             if self.drt_mapped_df is None or len(self.drt_mapped_df) == 0:
                 return
