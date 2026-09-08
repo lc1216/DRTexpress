@@ -8,6 +8,7 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from core.models import DRTParameters
+from core.workers import pseudo_voigt_func
 
 PANEL_QSS = """
 QCheckBox {
@@ -55,9 +56,10 @@ QDoubleSpinBox::up-arrow, QDoubleSpinBox::down-arrow {
 class ControlPanel(QWidget):
     """单次高级分析的可视化控制面板类"""
     load_requested = pyqtSignal()
+    trim_requested = pyqtSignal(float, float)  # 频段截断请求 (f_min, f_max)
     export_config_requested = pyqtSignal()
     export_report_requested = pyqtSignal()
-    export_drt_requested = pyqtSignal()  # 专用于导出 DRT 及分峰绘图数据
+    export_drt_requested = pyqtSignal()
     run_inversion_requested = pyqtSignal(DRTParameters)
     run_kk_requested = pyqtSignal()
     run_peak_requested = pyqtSignal()
@@ -86,6 +88,31 @@ class ControlPanel(QWidget):
         self.btn_load.setStyleSheet("font-weight: bold; font-size: 13px;")
         layout.addWidget(self.btn_load)
 
+        # 1.1 频段自适应裁剪组 (Frequency Trimming)
+        grp_trim = QGroupBox("Frequency Range Trimming")
+        lay_trim = QVBoxLayout(grp_trim)
+        lay_trim.setContentsMargins(6, 6, 6, 6)
+        lay_trim.setSpacing(4)
+        
+        hb_trim = QHBoxLayout()
+        hb_trim.addWidget(QLabel("f Min (Hz):"))
+        self.spin_f_min = QDoubleSpinBox()
+        self.spin_f_min.setRange(1e-5, 1e7); self.spin_f_min.setValue(0.01); self.spin_f_min.setDecimals(4)
+        hb_trim.addWidget(self.spin_f_min)
+        
+        hb_trim.addWidget(QLabel("f Max (Hz):"))
+        self.spin_f_max = QDoubleSpinBox()
+        self.spin_f_max.setRange(1e-5, 1e7); self.spin_f_max.setValue(100000.0); self.spin_f_max.setDecimals(1)
+        hb_trim.addWidget(self.spin_f_max)
+        lay_trim.addLayout(hb_trim)
+
+        self.btn_apply_trim = QPushButton("✂️ Apply Frequency Trimming")
+        self.btn_apply_trim.setStyleSheet("background-color: #ECEFF4; color: #2E3440; font-weight: bold;")
+        self.btn_apply_trim.clicked.connect(lambda: self.trim_requested.emit(self.spin_f_min.value(), self.spin_f_max.value()))
+        lay_trim.addWidget(self.btn_apply_trim)
+        layout.addWidget(grp_trim)
+
+        # 2. 物理与算法配置
         grp_params = QGroupBox("Core Configuration")
         grid = QGridLayout(grp_params)
         grid.setContentsMargins(6, 8, 6, 8)
@@ -96,8 +123,8 @@ class ControlPanel(QWidget):
         hb_lc = QHBoxLayout()
         hb_lc.setContentsMargins(0, 0, 0, 0)
         hb_lc.setSpacing(10)
-        self.cb_L0 = QCheckBox("Fit Inductance (L0)"); self.cb_L0.setChecked(True)
-        self.cb_C0 = QCheckBox("Fit Capacitance (C0)")
+        self.cb_L0 = QCheckBox("Fit Inductance (L0)"); self.cb_L0.setChecked(False)
+        self.cb_C0 = QCheckBox("Fit Capacitance (C0)"); self.cb_C0.setChecked(False)
         hb_lc.addWidget(self.cb_L0); hb_lc.addWidget(self.cb_C0)
         grid.addLayout(hb_lc, row, 0, 1, 2); row += 1
 
@@ -268,7 +295,6 @@ class ControlPanel(QWidget):
         hb_exp1.addWidget(self.btn_exp_report)
         layout.addLayout(hb_exp1)
 
-        # 核心替换：直接导出用于 Origin 作图的 DRT 及各分峰数据文件
         self.btn_exp_drt = QPushButton("📈 Export DRT & Peaks Data (.txt / .csv)")
         self.btn_exp_drt.setStyleSheet("background-color: #2E7D32; color: white; font-weight: bold; padding: 7px; font-size: 13px;")
         self.btn_exp_drt.setEnabled(False)
@@ -354,6 +380,10 @@ class ControlPanel(QWidget):
         self.edit_manual_tau.setText(taus_str)
         self.spin_peaks.setValue(len(taus))
 
+    def update_freq_range(self, f_min: float, f_max: float):
+        self.spin_f_min.setValue(f_min)
+        self.spin_f_max.setValue(f_max)
+
     def get_axis_config(self) -> dict:
         return {
             'enabled': self.cb_manual_axis.isChecked(),
@@ -420,11 +450,11 @@ class ControlPanel(QWidget):
         self.btn_run_kk.setEnabled(state)
         self.btn_run_peak.setEnabled(state)
         self.btn_exp_report.setEnabled(state)
-        self.btn_exp_drt.setEnabled(state)  # 反演成功后，立刻激活 DRT 与分峰数据导出功能
+        self.btn_exp_drt.setEnabled(state)
 
 
 class PlotPanel(QWidget):
-    """自适应充满视窗且具备交互式分峰能力的图形画布组件类"""
+    """自适应充满视窗且具备交互式滚轮调宽 (FWHM) 分峰能力的图形画布组件类"""
     peaks_interacted = pyqtSignal(list)
 
     def __init__(self):
@@ -433,8 +463,10 @@ class PlotPanel(QWidget):
         self.current_view_mode = 'Nyquist Plot (EIS Data)'
         self.current_axis_cfg = None
 
+        # 元素为 [amp, mu (ln_tau), sigma, eta]
         self.interactive_peaks = []
         self.dragging_peak_idx = None
+        self.hover_peak_idx = None  # 当前鼠标选中的峰索引（用于滚轮调宽）
 
         self._init_ui()
         self._init_events()
@@ -463,6 +495,7 @@ class PlotPanel(QWidget):
         self.canvas.mpl_connect('button_press_event', self._on_mouse_press)
         self.canvas.mpl_connect('motion_notify_event', self._on_mouse_motion)
         self.canvas.mpl_connect('button_release_event', self._on_mouse_release)
+        self.canvas.mpl_connect('scroll_event', self._on_scroll_wheel)  # 鼠标滚轮监听：调节 FWHM
 
     def _apply_scientific_grid(self, is_nyquist=False):
         self.fig.subplots_adjust(left=0.08, right=0.96, top=0.96, bottom=0.08)
@@ -487,7 +520,8 @@ class PlotPanel(QWidget):
         click_y = event.ydata
 
         hit_idx = None
-        for i, (amp, mu, sigma) in enumerate(self.interactive_peaks):
+        for i, p in enumerate(self.interactive_peaks):
+            amp, mu = p[0], p[1]
             tau_val = np.exp(mu)
             dist_x = abs(np.log10(event.xdata) - np.log10(tau_val))
             dist_y = abs(click_y - amp)
@@ -499,35 +533,64 @@ class PlotPanel(QWidget):
         if event.button == 3:
             if hit_idx is not None:
                 del self.interactive_peaks[hit_idx]
+                self.hover_peak_idx = None
                 self._update_interactive_deconv()
                 self._sync_and_notify()
             return
 
         if event.button == 1 and hit_idx is not None and not event.key == 'shift':
             self.dragging_peak_idx = hit_idx
+            self.hover_peak_idx = hit_idx
             return
 
         if (event.dblclick or (event.button == 1 and event.key == 'shift')) and hit_idx is None:
             new_mu = click_ln_tau
             new_amp = max(click_y, 5.0)
             new_sigma = 0.5
-            self.interactive_peaks.append([new_amp, new_mu, new_sigma])
+            new_eta = 0.25
+            self.interactive_peaks.append([new_amp, new_mu, new_sigma, new_eta])
+            self.hover_peak_idx = len(self.interactive_peaks) - 1
             self._update_interactive_deconv()
             self._sync_and_notify()
 
     def _on_mouse_motion(self, event):
-        if self.dragging_peak_idx is None or event.inaxes != self.ax:
-            return
-        if event.xdata is None or event.ydata is None or event.xdata <= 0:
+        if event.inaxes != self.ax or event.xdata is None or event.xdata <= 0:
             return
 
-        new_mu = np.log(event.xdata)
-        new_amp = max(event.ydata, 0.0)
+        # 检查鼠标悬停在哪个峰上，作为滚轮调宽的目标
+        if self.dragging_peak_idx is None:
+            click_y = event.ydata if event.ydata is not None else 0
+            for i, p in enumerate(self.interactive_peaks):
+                amp, mu = p[0], p[1]
+                tau_val = np.exp(mu)
+                dist_x = abs(np.log10(event.xdata) - np.log10(tau_val))
+                dist_y = abs(click_y - amp)
+                y_span = (self.ax.get_ylim()[1] - self.ax.get_ylim()[0])
+                if dist_x < 0.08 and dist_y < (y_span * 0.15):
+                    self.hover_peak_idx = i
+                    break
 
-        self.interactive_peaks[self.dragging_peak_idx][0] = new_amp
-        self.interactive_peaks[self.dragging_peak_idx][1] = new_mu
+        if self.dragging_peak_idx is not None and event.ydata is not None:
+            new_mu = np.log(event.xdata)
+            new_amp = max(event.ydata, 0.0)
+            self.interactive_peaks[self.dragging_peak_idx][0] = new_amp
+            self.interactive_peaks[self.dragging_peak_idx][1] = new_mu
+            self._render_peak_deconv_view()
+            self.canvas.draw_idle()
 
-        self._render_peak_deconv_view()
+    def _on_scroll_wheel(self, event):
+        """鼠标滚轮事件：动态缩放当前悬停/选中峰的半峰宽 (FWHM / sigma)"""
+        if self.current_view_mode != 'Peak Deconvolution' or event.inaxes != self.ax:
+            return
+        if self.hover_peak_idx is None or self.hover_peak_idx >= len(self.interactive_peaks):
+            return
+
+        current_sigma = self.interactive_peaks[self.hover_peak_idx][2]
+        step = 0.05 if event.step > 0 else -0.05
+        new_sigma = np.clip(current_sigma + step, 0.1, 3.5)
+        self.interactive_peaks[self.hover_peak_idx][2] = new_sigma
+
+        self._update_interactive_deconv()
         self.canvas.draw_idle()
 
     def _on_mouse_release(self, event):
@@ -548,8 +611,10 @@ class PlotPanel(QWidget):
             num_peaks = len(self.interactive_peaks)
             if num_peaks > 0:
                 gamma_peaks = np.zeros((len(tau), num_peaks))
-                for i, (amp, mu, sigma) in enumerate(self.interactive_peaks):
-                    gamma_peaks[:, i] = amp * np.exp(-((ln_tau - mu)**2) / (2.0 * max(sigma, 1e-4)**2))
+                for i, p in enumerate(self.interactive_peaks):
+                    amp, mu, sigma = p[0], p[1], p[2]
+                    eta = p[3] if len(p) > 3 else 0.25
+                    gamma_peaks[:, i] = pseudo_voigt_func(ln_tau, amp, mu, sigma, eta)
                 self.current_data_state.gamma_peaks = gamma_peaks
                 self.current_data_state.gamma_peak_sum = np.sum(gamma_peaks, axis=1)
                 self.current_data_state.peak_params = np.array(self.interactive_peaks)
@@ -601,9 +666,6 @@ class PlotPanel(QWidget):
         elif view_mode == 'Relaxation Time (DRT)':
             gamma = data_state.gamma
             if gamma is not None:
-                if data_state.gamma_lower is not None and not np.array_equal(data_state.gamma_lower, data_state.gamma):
-                    self.ax.fill_between(data_state.tau_vec, data_state.gamma_lower, data_state.gamma_upper, 
-                                         color='#D9D9FA', alpha=0.6, label='Confidence Interval')
                 self.ax.semilogx(data_state.tau_vec, gamma, 'k-', linewidth=2.0, label='DRT Profile')
                 self.ax.set_xlabel("$\\tau$ (s)", fontweight='bold')
                 self.ax.set_ylabel("$\\gamma(\\ln \\tau)$ ($\\Omega$)", fontweight='bold')
@@ -636,10 +698,8 @@ class PlotPanel(QWidget):
             KK_re = data_state.KK_res_re
             KK_im = data_state.KK_res_im
             if KK_re is not None and KK_im is not None:
-                # 科学平衡分母：使用局部阻抗模值与全局平均模值的平滑组合，防止超高频小内阻除数崩塌
                 z_mag = np.abs(Z_exp)
                 denom = np.maximum(z_mag, np.mean(z_mag) * 0.05)
-                
                 rel_re = (KK_re / denom) * 100.0
                 rel_im = (KK_im / denom) * 100.0
 
@@ -651,7 +711,7 @@ class PlotPanel(QWidget):
                 
                 self.ax.set_xlabel("Frequency (Hz)", fontweight='bold')
                 self.ax.set_ylabel("Relative K-K Residual (%)", fontweight='bold')
-                self.ax.set_ylim(-3.0, 3.0)  # 严格锁定在 +/- 3% 的学术置信观测区间
+                self.ax.set_ylim(-3.0, 3.0)
                 self.ax.legend()
 
         if axis_cfg and axis_cfg.get('enabled') and not is_nyquist:
@@ -661,7 +721,6 @@ class PlotPanel(QWidget):
         self.canvas.draw()
 
     def _render_peak_deconv_view(self):
-        """全幅大视窗渲染分峰视图"""
         self.ax.clear()
         self._apply_scientific_grid(is_nyquist=False)
 
@@ -678,13 +737,16 @@ class PlotPanel(QWidget):
         num_peaks = len(self.interactive_peaks)
         if num_peaks > 0:
             gamma_sum = np.zeros_like(tau)
-            for i, (amp, mu, sigma) in enumerate(self.interactive_peaks):
-                peak_curve = amp * np.exp(-((ln_tau - mu)**2) / (2.0 * max(sigma, 1e-4)**2))
+            for i, p in enumerate(self.interactive_peaks):
+                amp, mu, sigma = p[0], p[1], p[2]
+                eta = p[3] if len(p) > 3 else 0.25
+                peak_curve = pseudo_voigt_func(ln_tau, amp, mu, sigma, eta)
                 gamma_sum += peak_curve
                 self.ax.fill_between(tau, peak_curve, 0, alpha=0.35, label=f'Peak {i+1}')
                 
                 tau_peak = np.exp(mu)
-                self.ax.plot(tau_peak, amp, marker='d', markersize=8, color='#D95319', 
+                marker_color = '#EBCB8B' if i == self.hover_peak_idx else '#D95319'
+                self.ax.plot(tau_peak, amp, marker='d', markersize=8, color=marker_color, 
                              markeredgecolor='black', markeredgewidth=1.2, zorder=10)
 
             self.ax.semilogx(tau, gamma_sum, 'r--', linewidth=2.0, label='Sum of Peaks')

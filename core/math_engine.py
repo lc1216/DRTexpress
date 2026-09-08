@@ -37,6 +37,11 @@ def get_rbf_kernel(r, basis_type='Gaussian', epsilon=1.0):
 
 def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C, 
                    use_rbf=False, basis_type='Gaussian', rbf_shape='FWHM Coefficient', rbf_val=2.0):
+    """
+    构建电化学阻抗映射矩阵。
+    核心升级：对物理电感 L0 与电容 C0 列引入无量纲自适应缩放标尺 (scale_factors)，
+    将待估参数动态平移至 ~1.0 数量级，防止 Hessian 矩阵条件数雪崩。
+    """
     Tau_mat, Omega_mat = np.meshgrid(tau_vec, omega)
     WT = Omega_mat * Tau_mat
     
@@ -65,39 +70,45 @@ def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C,
     A_re_base = np.ones((len(omega), 1))
     A_im_base = np.zeros((len(omega), 1))
     num_base = 1
+    scales = [1.0]  # R_inf 标尺为 1
     
     if use_L:
+        # 针对高频极限自动计算电感列预条件标尺 (通常为 1e-6 数量级)
+        scale_L = 1.0 / np.max(omega) if np.max(omega) > 0 else 1e-6
+        scales.append(scale_L)
         A_re_base = np.column_stack([A_re_base, np.zeros(len(omega))])
-        A_im_base = np.column_stack([A_im_base, omega])
+        A_im_base = np.column_stack([A_im_base, omega * scale_L])
         num_base += 1
+        
     if use_C:
+        # 针对低频极限自动计算电容列预条件标尺
+        scale_C = np.min(omega) if np.min(omega) > 0 else 1.0
+        scales.append(scale_C)
         A_re_base = np.column_stack([A_re_base, np.zeros(len(omega))])
-        A_im_base = np.column_stack([A_im_base, -1.0 / omega])
+        A_im_base = np.column_stack([A_im_base, (-1.0 / omega) * scale_C])
         num_base += 1
         
     A_re = np.hstack([A_re_base, A_re_drt])
     A_im = np.hstack([A_im_base, A_im_drt])
-    return A_re, A_im, num_base
+    return A_re, A_im, num_base, np.array(scales)
 
 def calc_gcv(lam_opt, A, b, L_sq, n_base, Nd):
-    """
-    鲁棒 GCV 计算：直接接收预构建的对称半正定惩罚方阵 L_sq = L.T @ L
-    """
     lam = 10**lam_opt
     Hr = A.T @ A + lam * L_sq
-    Hr[0:n_base, 0:n_base] += 1e-5 * np.eye(n_base)
+    if n_base > 0:
+        Hr[0:n_base, 0:n_base] += 1e-6 * np.eye(n_base)
     Hr = (Hr + Hr.T) / 2.0 + 1e-11 * np.max(np.diag(Hr)) * np.eye(Hr.shape[0])
     
     try:
         iH = np.linalg.solve(Hr, A.T)
         residual_sq = np.linalg.norm(A @ (iH @ b) - b)**2
-        trace_val = max(Nd - np.sum(A * iH.T), 1e-6)
+        trace_val = max(Nd - np.sum(A * iH.T), 1e-5)
         return residual_sq / (trace_val**2)
     except Exception:
         return 1e12
 
 def auto_find_lambda(A, b, L_sq, n_base, Nd, gcv_lb):
-    res = minimize_scalar(calc_gcv, bounds=(gcv_lb, 2), args=(A, b, L_sq, n_base, Nd), method='bounded')
+    res = minimize_scalar(calc_gcv, bounds=(gcv_lb, 1.5), args=(A, b, L_sq, n_base, Nd), method='bounded')
     return 10**res.x
 
 def solve_quadprog(H, f, n_base, N_tau):
@@ -106,7 +117,7 @@ def solve_quadprog(H, f, n_base, N_tau):
     try:
         x_opt = solve_qp(P=sp.csc_matrix(H), q=f, G=None, h=None, A=None, b=None, lb=lb, solver="osqp")
         if x_opt is None: 
-            raise ValueError("OSQP solver did not converge")
+            raise ValueError("OSQP solver divergence")
         return x_opt
     except Exception:
         try:
@@ -128,7 +139,7 @@ def run_internal_batch_drt(data, params):
     deriv_order = params.get('Deriv_Order', '2nd-order')
     reg_kernel = params.get('Reg_Kernel', 'Elastic Net')
     use_edge = params.get('Use_Edge', True)
-    use_L0 = params.get('Use_L0', True)
+    use_L0 = params.get('Use_L0', False)
     use_C0 = params.get('Use_C0', False)
     use_rbf = params.get('Use_RBF', False)
     basis_type = params.get('Basis_Type', 'Gaussian')
@@ -146,22 +157,18 @@ def run_internal_batch_drt(data, params):
     M = len(freq)
 
     tau_vec, d_ln_tau, N_tau = generate_tau_grid(freq, density, tau_ext)
-    A_re_full, A_im_full, n_base = build_A_matrix(
+    A_re_full, A_im_full, n_base, scales = build_A_matrix(
         omega, tau_vec, d_ln_tau, use_L0, use_C0, 
         use_rbf=use_rbf, basis_type=basis_type, rbf_shape=rbf_shape, rbf_val=rbf_val
     )
 
-    # 1. 基础 1 阶/ 2 阶导数矩阵构建 (严格 N_tau x N_tau)
     L_core = np.zeros((N_tau, N_tau))
     if deriv_order == '1st-order':
         for i in range(N_tau - 1):
-            L_core[i, i] = -1.0
-            L_core[i, i + 1] = 1.0
+            L_core[i, i] = -1.0; L_core[i, i + 1] = 1.0
     else:
         for i in range(1, N_tau - 1):
-            L_core[i, i - 1] = 1.0
-            L_core[i, i] = -2.0
-            L_core[i, i + 1] = 1.0
+            L_core[i, i - 1] = 1.0; L_core[i, i] = -2.0; L_core[i, i + 1] = 1.0
         L_core[0, 0] = -1.0; L_core[0, 1] = 1.0
         L_core[-1, -1] = 1.0; L_core[-1, -2] = -1.0
     
@@ -176,16 +183,13 @@ def run_internal_batch_drt(data, params):
     L_main[n_base:, n_base:] = L_core
     L2_penalty = L_main.T @ L_main
 
-    # 2. TV 正则化一阶方阵惩罚
     L_tv_core = np.zeros((N_tau, N_tau))
     for i in range(N_tau - 1):
-        L_tv_core[i, i] = -1.0
-        L_tv_core[i, i + 1] = 1.0
+        L_tv_core[i, i] = -1.0; L_tv_core[i, i + 1] = 1.0
     L_tv_full = np.zeros((n_base + N_tau, n_base + N_tau))
     L_tv_full[n_base:, n_base:] = L_tv_core
     L_tv_penalty = L_tv_full.T @ L_tv_full
 
-    # 3. 组装复合惩罚方阵 L_sq
     if reg_kernel == 'TV Regularization':
         L_penalty_final = (1.0 - l1_ratio) * L2_penalty + l1_ratio * L_tv_penalty
     elif reg_kernel == 'Elastic Net':
@@ -200,7 +204,8 @@ def run_internal_batch_drt(data, params):
     lam_opt = auto_find_lambda(A, b, L_penalty_final, n_base, Nd, -6) if use_gcv else lam_manual
     
     H = A.T @ A + lam_opt * L_penalty_final
-    H[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
+    if n_base > 0:
+        H[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
     f_vec = -2.0 * (A.T @ b)
 
     if reg_kernel == 'Elastic Net' and l1_ratio > 0:
