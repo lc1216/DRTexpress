@@ -35,7 +35,7 @@ def get_rbf_kernel(r, basis_type='Gaussian', epsilon=1.0):
     else:
         return np.exp(-(epsilon * abs_r)**2)
 
-def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C, 
+def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C, use_diff=False, tau_diff=10.0,
                    use_rbf=False, basis_type='Gaussian', rbf_shape='FWHM Coefficient', rbf_val=2.0):
     Tau_mat, Omega_mat = np.meshgrid(tau_vec, omega)
     WT = Omega_mat * Tau_mat
@@ -43,19 +43,14 @@ def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C,
     if use_rbf and len(tau_vec) > 1:
         log_tau = np.log(tau_vec)
         d_tau = log_tau[1] - log_tau[0]
-        
-        if rbf_shape == 'FWHM Coefficient':
-            fwhm = max(rbf_val * d_tau, 1e-5)
-            epsilon = 2.0 * np.sqrt(np.log(2.0)) / fwhm
-        else:
-            epsilon = max(rbf_val, 1e-4)
+        fwhm = max(rbf_val * d_tau, 1e-5) if rbf_shape == 'FWHM Coefficient' else max(rbf_val, 1e-4)
+        epsilon = 2.0 * np.sqrt(np.log(2.0)) / fwhm
             
         log_tau_diff = log_tau[:, None] - log_tau[None, :]
         Phi = get_rbf_kernel(log_tau_diff, basis_type=basis_type, epsilon=epsilon)
         
         A_re_raw = (1.0 / (1.0 + WT**2)) * d_tau
         A_im_raw = (-WT / (1.0 + WT**2)) * d_tau
-        
         A_re_drt = A_re_raw @ Phi
         A_im_drt = A_im_raw @ Phi
     else:
@@ -64,26 +59,32 @@ def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C,
     
     A_re_base = np.ones((len(omega), 1))
     A_im_base = np.zeros((len(omega), 1))
-    num_base = 1
     scales = [1.0]
-    
+
     if use_L:
         scale_L = 1.0 / np.max(omega) if np.max(omega) > 0 else 1e-6
         scales.append(scale_L)
         A_re_base = np.column_stack([A_re_base, np.zeros(len(omega))])
         A_im_base = np.column_stack([A_im_base, omega * scale_L])
-        num_base += 1
         
     if use_C:
         scale_C = np.min(omega) if np.min(omega) > 0 else 1.0
         scales.append(scale_C)
         A_re_base = np.column_stack([A_re_base, np.zeros(len(omega))])
         A_im_base = np.column_stack([A_im_base, (-1.0 / omega) * scale_C])
-        num_base += 1
+
+    # 显式有限层扩散 (Finite-Length Warburg) 模型基底: Z_diff = R_diff * tanh(sqrt(j*w*tau_D)) / sqrt(j*w*tau_D)
+    if use_diff:
+        s = np.sqrt(1j * omega * tau_diff)
+        s_safe = np.where(np.abs(s) < 1e-8, 1e-8, s)
+        z_flw = np.tanh(s_safe) / s_safe
+        A_re_base = np.column_stack([A_re_base, np.real(z_flw)])
+        A_im_base = np.column_stack([A_im_base, np.imag(z_flw)])
+        scales.append(1.0)
         
     A_re = np.hstack([A_re_base, A_re_drt])
     A_im = np.hstack([A_im_base, A_im_drt])
-    return A_re, A_im, num_base, np.array(scales)
+    return A_re, A_im, A_re_base.shape[1], np.array(scales)
 
 def calc_gcv(lam_opt, A, b, L_sq, n_base, Nd):
     lam = 10**lam_opt
@@ -135,8 +136,7 @@ def _batch_multi_pseudo_voigt(x, *params):
 
 def run_internal_batch_drt(data, params):
     """
-    与 Single 核心完全对齐的批量 DRT 求解器：
-    修复了 L_drt_penalty 命名及维度拼接问题，支持物理列缩放与自动分峰追踪。
+    自适应求解引擎：集成显式有限层 Warburg 扩散物理模型与伪 Voigt 协方差误差估计
     """
     density = params.get('Grid_Density', 20)
     tau_ext = params.get('Tau_Ext', 1000.0)
@@ -148,13 +148,14 @@ def run_internal_batch_drt(data, params):
     use_edge = params.get('Use_Edge', True)
     use_L0 = params.get('Use_L0', False)
     use_C0 = params.get('Use_C0', False)
+    use_diff = params.get('Use_Diff_Model', True)
+    tau_diff = params.get('Tau_Diff', 5.0)
     use_rbf = (params.get('Framework', 'Discrete Regularization') == 'Basis Functions')
     basis_type = params.get('Basis_Type', 'Gaussian')
     rbf_shape = params.get('RBF_Shape', 'FWHM Coefficient')
     rbf_val = params.get('RBF_Val', 2.0)
     data_mode = params.get('Data_Used', 'Combined Re-Im Data')
 
-    # 1. 频段裁剪
     freq = data[:, 0]
     Z_exp_raw = data[:, 1] + 1j * data[:, 2]
     
@@ -174,14 +175,12 @@ def run_internal_batch_drt(data, params):
     omega = 2 * np.pi * freq
     M = len(freq)
 
-    # 2. 阻抗映射矩阵
     tau_vec, d_ln_tau, N_tau = generate_tau_grid(freq, density, tau_ext)
     A_re_full, A_im_full, n_base_full, scales = build_A_matrix(
-        omega, tau_vec, d_ln_tau, use_L0, use_C0, 
+        omega, tau_vec, d_ln_tau, use_L0, use_C0, use_diff=use_diff, tau_diff=tau_diff,
         use_rbf=use_rbf, basis_type=basis_type, rbf_shape=rbf_shape, rbf_val=rbf_val
     )
 
-    # 3. 平滑差分算子
     L_core = np.zeros((N_tau, N_tau))
     if deriv_order == '1st-order':
         for i in range(N_tau - 1):
@@ -205,7 +204,6 @@ def run_internal_batch_drt(data, params):
         L_tv_core[i, i] = -1.0; L_tv_core[i, i + 1] = 1.0
     L_tv_penalty = L_tv_core.T @ L_tv_core
 
-    # 修复核心：统一定义 L_drt_penalty 变量名
     if reg_kernel == 'TV Regularization':
         L_drt_penalty = (1.0 - l1_ratio) * L2_penalty + l1_ratio * L_tv_penalty
     elif reg_kernel == 'Elastic Net':
@@ -213,8 +211,6 @@ def run_internal_batch_drt(data, params):
     else:
         L_drt_penalty = L2_penalty
 
-    # 4. 数据源路由
-    scale_factors = [1.0]
     if data_mode == 'Combined Re-Im Data':
         A = np.vstack([A_re_full, A_im_full])
         b = np.concatenate([np.real(Z_exp), np.imag(Z_exp)])
@@ -222,41 +218,21 @@ def run_internal_batch_drt(data, params):
         scale_factors = scales
         Nd = 2 * M; gcv_lb = -6
     elif data_mode == 'Re Data':
-        A_drt = A_re_full[:, n_base_full:]
-        A_rinf = np.ones((M, 1))
-        A = np.hstack([A_rinf, A_drt])
+        A = np.hstack([A_re_full[:, :n_base_full], A_re_full[:, n_base_full:]])
         b = np.real(Z_exp)
-        n_base = 1
-        scale_factors = [1.0]
+        n_base = n_base_full
+        scale_factors = scales
         Nd = M; gcv_lb = -4
-    else:  # Im Data
-        A_drt = A_im_full[:, n_base_full:]
-        cols_base = []
-        scale_im = []
-        idx_scale = 1
-        if use_L0:
-            cols_base.append(A_im_full[:, idx_scale:idx_scale+1])
-            scale_im.append(scales[idx_scale])
-            idx_scale += 1
-        if use_C0:
-            cols_base.append(A_im_full[:, idx_scale:idx_scale+1])
-            scale_im.append(scales[idx_scale])
-        if cols_base:
-            A = np.hstack([np.hstack(cols_base), A_drt])
-            n_base = len(cols_base)
-            scale_factors = scale_im
-        else:
-            A = A_drt
-            n_base = 0
-            scale_factors = []
+    else:
+        A = np.hstack([A_im_full[:, :n_base_full], A_im_full[:, n_base_full:]])
         b = np.imag(Z_exp)
+        n_base = n_base_full
+        scale_factors = scales
         Nd = M; gcv_lb = -5
 
-    # 组装对应尺寸的正则化惩罚方阵
     L_penalty_final = np.zeros((n_base + N_tau, n_base + N_tau))
     L_penalty_final[n_base:, n_base:] = L_drt_penalty
 
-    # 5. 求解
     lam_opt = auto_find_lambda(A, b, L_penalty_final, n_base, Nd, gcv_lb) if use_gcv else lam_manual
     H = A.T @ A + lam_opt * L_penalty_final
     if n_base > 0:
@@ -271,27 +247,19 @@ def run_internal_batch_drt(data, params):
     mu_sub = solve_quadprog(2 * H, f_vec, n_base, N_tau)
     gamma = mu_sub[n_base:]
 
-    # 6. 还原物理参数
-    if data_mode == 'Combined Re-Im Data':
-        idx = 0
-        R_inf = mu_sub[idx] * scale_factors[idx]; idx += 1
-        L_0 = (mu_sub[idx] * scale_factors[idx]) if use_L0 else 0.0
-        if use_L0: idx += 1
-        C_inv = (mu_sub[idx] * scale_factors[idx]) if use_C0 else 0.0
-    elif data_mode == 'Re Data':
-        R_inf = mu_sub[0]; L_0 = 0.0; C_inv = 0.0
-    else:
-        idx = 0
-        L_0 = (mu_sub[idx] * scale_factors[idx]) if use_L0 else 0.0
-        if use_L0: idx += 1
-        C_inv = (mu_sub[idx] * scale_factors[idx]) if use_C0 else 0.0
-        drt_re_offset = (A_re_full[:, n_base_full:] @ gamma)[0]
-        R_inf = max(float(np.real(Z_exp[0]) - drt_re_offset), 0.0)
+    # 解析物理分项
+    R_inf = mu_sub[0] * scale_factors[0]
+    idx_cur = 1
+    L_0 = (mu_sub[idx_cur] * scale_factors[idx_cur]) if use_L0 else 0.0
+    if use_L0: idx_cur += 1
+    C_inv = (mu_sub[idx_cur] * scale_factors[idx_cur]) if use_C0 else 0.0
+    if use_C0: idx_cur += 1
+    R_diff_phys = (mu_sub[idx_cur] * scale_factors[idx_cur]) if use_diff else 0.0
 
     C_0 = (1.0 / C_inv) if C_inv > 1e-12 else 0.0
     freq_out = 1.0 / (2 * np.pi * tau_vec)
 
-    # 7. 自动按单谱参数文件的峰位执行批量分峰追踪
+    # 协方差置信区间与误差估计的分峰追踪
     peak_results = {}
     init_taus = params.get('Peak_Tau_Positions', [])
     if params.get('Peak_Deconv_Enabled', False) and len(init_taus) > 0:
@@ -310,21 +278,39 @@ def run_internal_batch_drt(data, params):
             bounds_u.extend([max(max_gamma * 2.5, 10.0), mu_init + 1.2, 3.0, 1.0])
 
         try:
-            popt, _ = curve_fit(_batch_multi_pseudo_voigt, ln_tau, gamma, p0=p0, bounds=(bounds_l, bounds_u), maxfev=2500)
+            popt, pcov = curve_fit(_batch_multi_pseudo_voigt, ln_tau, gamma, p0=p0, bounds=(bounds_l, bounds_u), maxfev=3000)
+            perr = np.sqrt(np.diag(pcov)) if pcov is not None else np.zeros_like(popt)
             p_mat = popt.reshape(-1, 4)
-            p_mat = p_mat[np.argsort(p_mat[:, 1])]
-            for pi, row in enumerate(p_mat):
-                amp_i, mu_i, sig_i, eta_i = row
-                gauss_i = np.exp(-((ln_tau - mu_i)**2) / (2.0 * max(sig_i, 1e-4)**2))
-                lorentz_i = 1.0 / (1.0 + ((ln_tau - mu_i) / max(sig_i, 1e-4))**2)
+            perr_mat = perr.reshape(-1, 4)
+            
+            sort_order = np.argsort(p_mat[:, 1])
+            p_mat = p_mat[sort_order]
+            perr_mat = perr_mat[sort_order]
+
+            for pi in range(len(p_mat)):
+                amp_i, mu_i, sig_i, eta_i = p_mat[pi]
+                amp_err, mu_err, sig_err, _ = perr_mat[pi]
+
+                sig_eff = max(sig_i, 1e-4)
+                gauss_i = np.exp(-((ln_tau - mu_i)**2) / (2.0 * sig_eff**2))
+                lorentz_i = 1.0 / (1.0 + ((ln_tau - mu_i) / sig_eff)**2)
                 curve_i = amp_i * ((1.0 - eta_i) * gauss_i + eta_i * lorentz_i)
                 r_peak_i = float(np.sum(curve_i) * d_ln_tau)
+
+                # 误差传播计算面积阻抗 95% 置信半宽
+                rel_err_sq = (amp_err / max(amp_i, 1e-5))**2 + (sig_err / sig_eff)**2
+                r_err_i = float(r_peak_i * np.sqrt(rel_err_sq) * 1.96)
+
                 peak_results[f'R_Peak_{pi+1}'] = r_peak_i
+                peak_results[f'R_Peak_{pi+1}_Err'] = r_err_i
                 peak_results[f'Tau_Peak_{pi+1}'] = float(np.exp(mu_i))
+                peak_results[f'Tau_Peak_{pi+1}_Err'] = float(np.exp(mu_i) * mu_err * 1.96)
         except Exception:
             for pi, t_val in enumerate(init_taus):
                 peak_results[f'R_Peak_{pi+1}'] = 0.0
+                peak_results[f'R_Peak_{pi+1}_Err'] = 0.0
                 peak_results[f'Tau_Peak_{pi+1}'] = t_val
+                peak_results[f'Tau_Peak_{pi+1}_Err'] = 0.0
 
     return {
         'freq_out': freq_out,
@@ -333,6 +319,7 @@ def run_internal_batch_drt(data, params):
         'R_inf': R_inf,
         'L_0': L_0,
         'C_0': C_0,
+        'R_diff_phys': R_diff_phys,
         'lam_opt': lam_opt,
         'peak_results': peak_results
     }

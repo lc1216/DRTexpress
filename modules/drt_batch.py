@@ -14,8 +14,8 @@ import matplotlib.pyplot as plt
 
 def parse_sort_key(filename: str):
     """
-    通用自然时序排序键解析：
-    支持形如 EIS-p-1.csv, EIS-p-1_DRT.csv, EIS_n_30.txt 等
+    自然时序排序键解析：
+    支持 EIS-p-1.csv, EIS-p-1_DRT.csv, EIS_n_30.txt 等
     返回元组: (类别权重, 充放电方向[0=p/充, 1=n/放, 2=其他], 序号, 原始名称)
     """
     fname = os.path.basename(filename).strip()
@@ -33,7 +33,7 @@ def parse_sort_key(filename: str):
     return (2, 2, 999999, fname)
 
 def get_valid_input_eis_files(dir_path: str) -> list:
-    """提取预处理目录中的输入 EIS 谱图文件"""
+    """提取预处理目录中的有效 EIS 输入谱图文件"""
     if not os.path.exists(dir_path):
         return []
     valid = []
@@ -61,7 +61,6 @@ def get_valid_output_drt_files(dir_path: str) -> list:
             continue
         if f_lower.startswith(('batch_drt_summary', 'insitu')):
             continue
-        # 兼容以 eis 开头或以 _drt.csv 结尾的结果文件
         if f_lower.startswith('eis') or f_lower.endswith('_drt.csv'):
             valid.append(os.path.join(dir_path, f))
     valid.sort(key=parse_sort_key)
@@ -70,8 +69,7 @@ def get_valid_output_drt_files(dir_path: str) -> list:
 
 class BatchDRTWorker(QThread):
     """
-    异步执行大批量电化学阻抗谱文件计算的批处理后台流水线。
-    按照充放电时序 (p/n 序号) 依次反演、追踪分峰并持久化报告。
+    异步批处理工作流：集成物理扩散核提取与多峰误差上下界持久化。
     """
     progress = pyqtSignal(int, int, str)
     finished = pyqtSignal(int, str)
@@ -145,6 +143,7 @@ class BatchDRTWorker(QThread):
                             'R_inf_Ohm': res['R_inf'],
                             'L0_uH': res['L_0'] * 1e6 if res['L_0'] else 0.0,
                             'C0_F': res['C_0'] if res['C_0'] else 0.0,
+                            'R_diff_phys_Ohm': res.get('R_diff_phys', 0.0),
                             'Lambda': res['lam_opt']
                         }
                         
@@ -169,7 +168,7 @@ class BatchDRTWorker(QThread):
 
 
 class ModDrtBatch(QWidget):
-    """大批量电化学阻抗谱(EIS)管线式自动化处理与单视窗自适应高宽比多谱图叠加可视化模块"""
+    """大批量电化学阻抗谱(EIS)管线式自动化处理与单视窗多谱图叠加可视化模块"""
     log_ready = pyqtSignal(str)
 
     def __init__(self):
@@ -184,7 +183,7 @@ class ModDrtBatch(QWidget):
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(10)
         
-        # --- 1. Raw EIS Data Input ---
+        # 1. 原始数据输入
         grp_input = QGroupBox("1. Raw EIS Data Input")
         lay_input = QVBoxLayout(grp_input)
         self.lbl_files = QLabel("No files selected.")
@@ -195,7 +194,7 @@ class ModDrtBatch(QWidget):
         lay_input.addWidget(self.btn_load)
         left_layout.addWidget(grp_input)
         
-        # --- 2. Preprocessing & Extraction ---
+        # 2. 预处理
         grp_pre = QGroupBox("2. Preprocessing Extraction")
         lay_pre = QVBoxLayout(grp_pre)
         
@@ -239,8 +238,8 @@ class ModDrtBatch(QWidget):
         lay_pre.addLayout(hb_pre_view)
         left_layout.addWidget(grp_pre)
         
-        # --- 3. Batch DRT Inversion ---
-        grp_drt = QGroupBox("3. Batch DRT Inversion & Peak Tracking")
+        # 3. 批量 DRT
+        grp_drt = QGroupBox("3. Batch DRT Inversion & Confidence Fit")
         lay_drt = QVBoxLayout(grp_drt)
         
         hb_drt_dir = QHBoxLayout()
@@ -290,7 +289,7 @@ class ModDrtBatch(QWidget):
         left_layout.addWidget(grp_drt)
         left_layout.addStretch()
         
-        # 右侧画布组件
+        # 右侧图表
         right_layout = QVBoxLayout(self.plot_panel)
         right_layout.setContentsMargins(10, 10, 10, 10)
         right_layout.setSpacing(8)
@@ -408,7 +407,7 @@ class ModDrtBatch(QWidget):
             
             if params_dict.get('Peak_Deconv_Enabled') and 'Peak_Tau_Positions' in params_dict:
                 num_p = len(params_dict['Peak_Tau_Positions'])
-                self.lbl_param_status.setText(f"Active Template: {num_p} Peaks Locked from [{os.path.basename(file)}]")
+                self.lbl_param_status.setText(f"Active Template: {num_p} Peaks Locked with Confidence Engine")
                 self.lbl_param_status.setStyleSheet("color: #2E7D32; font-size: 11px; font-weight: bold;")
             else:
                 self.lbl_param_status.setText(f"Active File: [{os.path.basename(file)}] (No Peak Template)")
@@ -430,6 +429,8 @@ class ModDrtBatch(QWidget):
                 'Data_Used': p.get('Data_Used', 'Combined Re-Im Data'),
                 'Use_L0': p.get('Use_L0', False),
                 'Use_C0': p.get('Use_C0', False),
+                'Use_Diff_Model': p.get('Use_Diff_Model', True),
+                'Tau_Diff': p.get('Tau_Diff', 5.0),
                 'Reg_Kernel': p.get('Reg_Kernel', 'Elastic Net'),
                 'Sparsity_Alpha': p.get('Sparsity_Alpha', p.get('L1_Ratio', 0.15)),
                 'Deriv_Order': p.get('Deriv_Order', '2nd-order'),
@@ -473,6 +474,8 @@ class ModDrtBatch(QWidget):
                 'Data_Used': ui.dd_data.currentText(),
                 'Use_L0': ui.cb_L0.isChecked(),
                 'Use_C0': ui.cb_C0.isChecked(),
+                'Use_Diff_Model': True,
+                'Tau_Diff': 5.0,
                 'Reg_Kernel': ui.dd_kernel.currentText(),
                 'Sparsity_Alpha': ui.spin_alpha.value(),
                 'Deriv_Order': ui.dd_deriv.currentText(),
@@ -498,6 +501,8 @@ class ModDrtBatch(QWidget):
             'Data_Used': 'Combined Re-Im Data',
             'Use_L0': False,
             'Use_C0': False,
+            'Use_Diff_Model': True,
+            'Tau_Diff': 5.0,
             'Reg_Kernel': 'Elastic Net',
             'Sparsity_Alpha': 0.15,
             'Deriv_Order': '2nd-order',
@@ -583,7 +588,6 @@ class ModDrtBatch(QWidget):
 
     def _render_current_view(self):
         self.fig.clear()
-        
         current_mode = self.dd_panel_view.currentText()
         style = self.dd_render_style.currentText()
         cmap_key = self.dd_cmap.currentData()
@@ -747,7 +751,7 @@ class ModDrtBatch(QWidget):
         self.log_ready.emit(f"🚀 启动大批量自动化求解管线，识别到有效 EIS 谱图: {len(target_files)} 组...")
         
         self.worker = BatchDRTWorker(target_files, out_dir, prefix, active_params)
-        self.worker.progress.connect(lambda c, t, f: self.log_ready.emit(f"[{c}/{t}] 反演与分峰追踪: {f}"))
+        self.worker.progress.connect(lambda c, t, f: self.log_ready.emit(f"[{c}/{t}] 求解并评估置信区间: {f}"))
         self.worker.error.connect(lambda e: self.log_ready.emit(f"Error: {e}"))
         self.worker.finished.connect(self._on_batch_drt_finished)
         self.worker.start()
