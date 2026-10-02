@@ -1,5 +1,6 @@
 # main.py
 import sys
+import traceback
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
                              QVBoxLayout, QStackedWidget, QTextEdit, QSplitter, 
                              QLabel, QComboBox, QScrollArea, QFrame)
@@ -11,6 +12,42 @@ from modules.drt_batch import ModDrtBatch
 from modules.chi_macro import ModChiMacro
 from modules.insitu_gcd import ModInSituGcd  # 导入原位 GCD 重构新模块
 from modules.settings import ModSettings
+
+
+class SafeApplication(QApplication):
+    """异常安全外壳：把"槽函数抛异常 → 整个程序 abort"降级为"记一条日志，继续运行"。
+
+    PyQt6 中槽函数里未捕获的 Python 异常会让进程直接以 0xC0000409 终止，用户会
+    丢失所有未导出的结果。实测在 notify() 里 try/except 拦不住（PyQt 在槽包装器
+    内部就进入终止流程），有效的是官方文档所述的 sys.excepthook：只要钩子自己不
+    退出，程序就能接着跑。
+    """
+
+    def __init__(self, argv):
+        super().__init__(argv)
+        self.caught_exceptions = []
+        self.error_reporter = None  # 可注入：通常指向主窗口的 log_msg
+        self._previous_excepthook = sys.excepthook
+        sys.excepthook = self._handle_uncaught
+
+    def _handle_uncaught(self, exc_type, exc_value, exc_tb):
+        self.report_exception(exc_value)
+
+    def report_exception(self, exc: BaseException):
+        self.caught_exceptions.append(exc)
+        traceback.print_exception(type(exc), exc, exc.__traceback__)
+        if self.error_reporter is not None:
+            try:
+                self.error_reporter(
+                    f"❌ 界面操作异常（已拦截，程序继续运行）: {type(exc).__name__}: {exc}"
+                )
+            except Exception:
+                pass
+
+    def restore_excepthook(self):
+        """恢复安装前的异常钩子（供测试/嵌入方显式调用）。"""
+        sys.excepthook = self._previous_excepthook
+
 
 class WorkstationPlatform(QMainWindow):
     def __init__(self):
@@ -131,7 +168,8 @@ class WorkstationPlatform(QMainWindow):
         scrollbar.setValue(scrollbar.maximum())
 
 if __name__ == '__main__':
-    app = QApplication(sys.argv)
+    app = SafeApplication(sys.argv)
     window = WorkstationPlatform()
+    app.error_reporter = window.log_msg  # 被拦截的异常直接进平台日志
     window.show()
     sys.exit(app.exec())

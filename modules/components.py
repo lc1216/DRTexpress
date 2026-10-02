@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (QWidget, QGridLayout, QPushButton, QComboBox,
 from PyQt6.QtCore import pyqtSignal, Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from core.models import DRTParameters
+from core.config import DRTConfig
 from core.workers import pseudo_voigt_func
 
 PANEL_QSS = """
@@ -57,7 +57,7 @@ class ControlPanel(QWidget):
     """单次高级分析的可视化控制面板类"""
     load_requested = pyqtSignal()
     trim_requested = pyqtSignal(float, float)
-    run_inversion_requested = pyqtSignal(DRTParameters)
+    run_inversion_requested = pyqtSignal(object)  # 载荷为 DRTConfig
     run_kk_requested = pyqtSignal()
     run_peak_requested = pyqtSignal()
     axis_update_requested = pyqtSignal()
@@ -126,6 +126,12 @@ class ControlPanel(QWidget):
         hb_lc.addWidget(self.cb_L0); hb_lc.addWidget(self.cb_C0)
         grid.addLayout(hb_lc, row, 0, 1, 2); row += 1
 
+        # 显式有限层扩散（FLW）模型：单谱与批量共用同一开关，避免两边默认值分叉
+        self.cb_diff = QCheckBox("Fit Diffusion (Finite-Length Warburg)")
+        self.cb_diff.setChecked(False)
+        self.cb_diff.setToolTip("勾选后加入显式有限层 Warburg 基底；该开关会写进导出的模板并被批量模块继承")
+        grid.addWidget(self.cb_diff, row, 0, 1, 2); row += 1
+
         grid.addWidget(QLabel("<b>Global Mode:</b>"), row, 0)
         self.dd_mode = QComboBox(); self.dd_mode.addItems(['Standard DRT', 'Bayesian DRT'])
         grid.addWidget(self.dd_mode, row, 1); row += 1
@@ -180,9 +186,10 @@ class ControlPanel(QWidget):
 
         self.wg_basis_select = QWidget()
         hb_bs = QHBoxLayout(self.wg_basis_select); hb_bs.setContentsMargins(0, 0, 0, 0); hb_bs.setSpacing(4)
-        self.cb_basis_auto = QCheckBox("Auto Basis"); self.cb_basis_auto.setChecked(True)
+        # 说明：原 "Auto Basis" 勾选框从未参与任何计算（只被搬运进参数文件），已移除；
+        # 基函数形状由 dd_rbf_shape + spin_rbf_val 完整决定。
         self.dd_basis = QComboBox(); self.dd_basis.addItems(['Gaussian', 'C4 Matern', 'C2 Matern', 'B-Splines', 'Piecewise Linear'])
-        hb_bs.addWidget(self.cb_basis_auto); hb_bs.addWidget(QLabel("Basis:")); hb_bs.addWidget(self.dd_basis)
+        hb_bs.addWidget(QLabel("Basis:")); hb_bs.addWidget(self.dd_basis)
         grid.addWidget(self.wg_basis_select, row, 0, 1, 2); row += 1
 
         self.wg_rbf_shape = QWidget()
@@ -381,50 +388,37 @@ class ControlPanel(QWidget):
             'y_max': self.spin_y_max.value()
         }
 
-    def get_all_params_dict(self) -> dict:
-        return {
-            'Use_L0': self.cb_L0.isChecked(),
-            'Use_C0': self.cb_C0.isChecked(),
-            'Global_Mode': self.dd_mode.currentText(),
-            'Framework': self.dd_fw.currentText(),
-            'Data_Used': self.dd_data.currentText(),
-            'Bayes_Method': self.dd_bayes_method.currentText(),
-            'ARD_Max_Iter': self.spin_ard_iter.value(),
-            'ARD_Tol': self.spin_ard_tol.value(),
-            'Reg_Kernel': self.dd_kernel.currentText(),
-            'Sparsity_Alpha': self.spin_alpha.value(),
-            'Deriv_Order': self.dd_deriv.currentText(),
-            'Use_Edge': self.cb_edge.isChecked(),
-            'Basis_Auto': self.cb_basis_auto.isChecked(),
-            'Basis_Type': self.dd_basis.currentText(),
-            'RBF_Shape': self.dd_rbf_shape.currentText(),
-            'RBF_Val': self.spin_rbf_val.value(),
-            'Use_GCV': self.cb_gcv.isChecked(),
-            'Manual_Lambda': self.spin_lam.value(),
-            'Grid_Density': self.spin_density.value(),
-            'Tau_Ext': self.spin_tau_ext.value(),
-            'CI_Method': self.dd_ci.currentText(),
-            'Peak_Fit_Mode': self.dd_peak_mode.currentText(),
-            'Num_Peaks': self.spin_peaks.value()
-        }
+    def get_config(self) -> DRTConfig:
+        """把当前界面状态读成一份反演配置（单谱与批量共用同一份事实来源）。"""
+        return DRTConfig(
+            use_L0=self.cb_L0.isChecked(),
+            use_C0=self.cb_C0.isChecked(),
+            use_diff=self.cb_diff.isChecked(),
+            mode=self.dd_mode.currentText(),
+            framework=self.dd_fw.currentText(),
+            data_used=self.dd_data.currentText(),
+            bayes_method=self.dd_bayes_method.currentText(),
+            ard_max_iter=self.spin_ard_iter.value(),
+            ard_tol=self.spin_ard_tol.value(),
+            reg_kernel=self.dd_kernel.currentText(),
+            sparsity_alpha=self.spin_alpha.value(),
+            deriv_order=self.dd_deriv.currentText(),
+            use_edge=self.cb_edge.isChecked(),
+            basis_type=self.dd_basis.currentText(),
+            rbf_shape=self.dd_rbf_shape.currentText(),
+            rbf_val=self.spin_rbf_val.value(),
+            use_gcv=self.cb_gcv.isChecked(),
+            lam_manual=self.spin_lam.value(),
+            density=self.spin_density.value(),
+            tau_ext=self.spin_tau_ext.value(),
+            f_min=self.spin_f_min.value(),
+            f_max=self.spin_f_max.value(),
+            ci_method=self.dd_ci.currentText(),
+        )
 
     def _emit_params(self):
-        params = DRTParameters(
-            use_L0=self.cb_L0.isChecked(), use_C0=self.cb_C0.isChecked(),
-            mode=self.dd_mode.currentText(), framework=self.dd_fw.currentText(),
-            data_used=self.dd_data.currentText(), bayes_method=self.dd_bayes_method.currentText(),
-            ard_max_iter=self.spin_ard_iter.value(), ard_tol=self.spin_ard_tol.value(),
-            reg_kernel=self.dd_kernel.currentText(),
-            sparsity_alpha=self.spin_alpha.value(), deriv_order=self.dd_deriv.currentText(),
-            use_edge=self.cb_edge.isChecked(),
-            basis_auto=self.cb_basis_auto.isChecked(), basis_type=self.dd_basis.currentText(),
-            rbf_shape=self.dd_rbf_shape.currentText(), rbf_val=self.spin_rbf_val.value(),
-            use_gcv=self.cb_gcv.isChecked(), lam_manual=self.spin_lam.value(),
-            density=self.spin_density.value(), tau_ext=self.spin_tau_ext.value(),
-            ci_method=self.dd_ci.currentText(), peak_mode=self.dd_peak_mode.currentText(),
-            num_peaks=self.spin_peaks.value()
-        )
-        self.run_inversion_requested.emit(params)
+        self.run_inversion_requested.emit(self.get_config())
+
 
     def log(self, msg: str):
         self.txt_log.append(f"> {msg}")
@@ -683,24 +677,37 @@ class PlotPanel(QWidget):
             self.ax.legend()
 
         elif view_mode == 'K-K Validation Residuals':
-            KK_re = data_state.KK_res_re
-            KK_im = data_state.KK_res_im
-            if KK_re is not None and KK_im is not None:
-                z_mag = np.abs(Z_exp)
-                denom = np.maximum(z_mag, np.mean(z_mag) * 0.05)
-                rel_re = (KK_re / denom) * 100.0
-                rel_im = (KK_im / denom) * 100.0
-
-                self.ax.semilogx(f, rel_re, 'bo-', markersize=4, linewidth=1.2, label='Re Error (%)')
-                self.ax.semilogx(f, rel_im, 'ro-', markersize=4, linewidth=1.2, label='Im Error (%)')
+            kk = getattr(data_state, 'kk_result', None)
+            if kk is not None:
+                tolerance = kk.tolerance
+                self.ax.axhspan(-tolerance, tolerance, color='#E8F5E9', alpha=0.7, zorder=0,
+                                label=f'±{tolerance:g}% tolerance')
+                self.ax.semilogx(kk.freq, kk.relative_re, 'bo-', markersize=4, linewidth=1.2,
+                                 label='Re residual (%)')
+                self.ax.semilogx(kk.freq, kk.relative_im, 'ro-', markersize=4, linewidth=1.2,
+                                 label='Im residual (%)')
                 self.ax.axhline(0, color='k', linestyle='--', linewidth=1.0, alpha=0.7)
-                self.ax.axhline(1.0, color='gray', linestyle=':', linewidth=0.8)
-                self.ax.axhline(-1.0, color='gray', linestyle=':', linewidth=0.8)
-                
+                for line in (tolerance, -tolerance):
+                    self.ax.axhline(line, color='gray', linestyle=':', linewidth=0.8)
+
+                # 纵轴范围按实际残差自适应，超阈时不会被裁掉（原来硬编码 ±3%）
+                span = float(np.max(np.abs(np.concatenate([kk.relative_re, kk.relative_im]))))
+                limit = max(1.5 * tolerance, span * 1.15)
+                self.ax.set_ylim(-limit, limit)
+
+                verdict = "PASS" if kk.is_compliant else "FAIL"
+                color = '#2E7D32' if kk.is_compliant else '#D95319'
+                self.ax.text(0.02, 0.96,
+                             f"Lin-KK {verdict}   RMS = {kk.rms_residual:.3f}%   "
+                             f"max = {kk.max_residual:.3f}%   (tol {tolerance:g}%)",
+                             transform=self.ax.transAxes, va='top', ha='left',
+                             fontsize=10, fontweight='bold', color=color,
+                             bbox=dict(boxstyle='round,pad=0.4', facecolor='white',
+                                       edgecolor=color, alpha=0.9))
+
                 self.ax.set_xlabel("Frequency (Hz)", fontweight='bold')
-                self.ax.set_ylabel("Relative K-K Residual (%)", fontweight='bold')
-                self.ax.set_ylim(-3.0, 3.0)
-                self.ax.legend()
+                self.ax.set_ylabel("Relative Lin-KK Residual (%)", fontweight='bold')
+                self.ax.legend(loc='lower right', fontsize=8)
 
         if axis_cfg and axis_cfg.get('enabled') and not is_nyquist:
             self.ax.set_xlim(10**axis_cfg['x_min'], 10**axis_cfg['x_max'])

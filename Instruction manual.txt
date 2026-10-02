@@ -45,7 +45,13 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
    - 选择数据源 (Combined Re-Im Data / Re Data / Im Data)；
    - 正则化算法建议选择 Elastic Net，勾选 "Enable GCV for Optimal λ" 自适应寻优。
 4. 执行全局反演: 点击 "⚡ 2. Run Global Inversion"，右侧呈现弛豫时间分布曲线。
-5. K-K 检验: 点击 "🛡️ 2.1 Run K-K Consistency Check" 检验数据因果性与稳态性。
+5. K-K 检验: 点击 "🛡️ 2.1 Run K-K Consistency Check" 执行 Lin-KK 依从性检验
+   (Schönleber 2014)：用按 |Z| 加权的非负最小二乘拟合一串 RC + 可选电感
+   （该模型按构造即 K-K 合规），残差反映数据自身的因果性/线性/稳态性，
+   而不是某个 DRT 模型的失配。
+   - 只需实测谱，不必先做反演；检验频段沿用当前 f Min / f Max；
+   - 判据: 相对残差 RMS <= 1%，日志给出 PASS / FAIL，画布画出 ±1% 容差带；
+   - 注意: 虚部整体反号不会被判 FAIL（属接线极性问题，不是 K-K 违反）。
 6. 交互式分峰解卷积:
    - Shift + 鼠标左键 或 双击空白: 添加新峰；
    - 鼠标左键拖拽菱形标记: 微调峰位中心时间常数与峰高；
@@ -57,9 +63,10 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
 8. 导出独立文件: 点击 "📦 Select & Export Result Files..."，弹窗勾选生成:
    - *_DRT_Peaks.txt: 多列矩阵 (Tau_s, Log_Tau, Freq_Hz, Gamma_DRT, Peak_1 ~ Peak_N)；
    - *_ECM_Model.txt: 等效电路元件明细表；
-   - *_KK_Residuals.txt: K-K 验证残差百分比；
+   - *_KK_Residuals.txt: Lin-KK 检验残差 (文件头 # 行含 PASS/FAIL、容差、RMS 与判据模型参数)；
    - *_EIS_Fit.txt: 实验与拟合阻抗重构点；
-   - *_Parameters.txt: 完整反演配置与锁定的分峰模板 (供批量模块继承)。
+   - *_Parameters.txt: 完整反演配置与锁定的分峰模板 (供批量模块继承，
+     必须带 Schema_Version；旧模板/缺字段会被明确拒绝，不会静默取默认值)。
 
 
 【模块 2: 批量流水线 (EIS-DRT Batch Pipeline)】
@@ -92,21 +99,28 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
 步骤说明:
 1. 扫描 GCD 数据: 点击 "📂 Select GCD Folder (Auto Scan)" 自动解析并按充放电阶段
    排序原位分段文件 (如 GCD-p-1.csv, GCD-n-30.csv)。
-2. 参数设置: 填入活性物质质量 (Active Mass) 与测试电流 (Manual Current，0 为自解析)。
+2. 参数设置: 填入活性物质质量 (Active Mass (mg)) 与测试电流 (Manual Current (A)，
+   0 为自动从文件头解析 Current (A) = ...)。读不到电流时比容量留空并在日志提示，
+   绝不用 0 冒充；比容量按充放电方向累加 (充电递增、放电回退)，故横轴天然 0 -> Max -> 0。
 3. 挂接 Batch DRT: 点击 "📥 Link Batch DRT Output Folder..." 选取包含批处理汇总
-   报告的目录。
-4. 生成原位演变: 点击 "⚡ Generate In-Situ GCD & Impedance Evolution" 自动将阻抗测试点
+   报告的目录。挂接按**文件名键** (阶段 + 序号) 进行：EIS-p-3.csv 只会绑定 GCD-p-3.csv；
+   对不上的谱会被跳过并在日志列出，不会退化成按行号取模。
+4. 峰归属核对 (建议): 在 "4. Peak Assignment" 中指定哪个分峰对应 R_SEI / R_ct / R_diff
+   (默认 峰1->SEI、峰2->CT、峰3->diff)，改动立即重算；峰数不足 2 个时 R_ct 取唯一峰，
+   R_pol 始终为各分峰之和 (再加显式扩散项)。
+5. 生成原位演变: 点击 "⚡ Generate In-Situ GCD & Impedance Evolution" 按键把阻抗测试点
    匹配到充放电电压与荷电状态 (SOC) 上。
-5. 连续闭环演变展示模式:
-   - Full In-Situ GCD Profile: 完整重构的原位充放电时序曲线；
+6. 连续闭环演变展示模式:
+   - Full In-Situ GCD Profile: 完整重构的原位充放电曲线 (横轴可切换为时间或比容量)；
    - Impedance Evolution vs. Voltage (Continuous 2V -> 4V -> 2V):
      横坐标沿充放电真实反应坐标展开 (充电 2V -> 4V 标为红色，放电 4V -> 2V 标为蓝色)，
      彻底消除折叠缠绕，清晰展现 R_ohm, R_pol, R_ct, R_SEI 的连续演变；
    - Impedance Evolution vs. Capacity (Continuous 0 -> Max -> 0):
-     横轴按真实充放电容量镜像展开 (0 -> Q_max -> 0)，直观反映阻抗与脱嵌离子深度的关系；
+     横轴按真实充放电比容量展开 (0 -> Q_max -> 0)，直观反映阻抗与脱嵌离子深度的关系；
    - Kinetic Resistance Ratios (Continuous Charge -> Discharge):
      展现电荷转移阻抗占总极化阻抗比例 (R_ct / R_pol %) 在全过程中的动态主导地位。
-6. 导出报告: 点击 "💾 Export Batch Evolution Report (.xlsx)" 导出全套联合数据。
+   - 若汇总表不含分峰结果，动力学曲线显示"不可用"提示并留空 (不画 0 或占位数值)。
+7. 导出报告: 点击 "💾 Export Batch Evolution Report (.xlsx)" 导出全套联合数据。
 
 
 四、 输入数据格式规范

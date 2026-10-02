@@ -2,6 +2,7 @@
 import os
 import sys
 import re
+import traceback
 import numpy as np
 import pandas as pd
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, 
@@ -11,6 +12,10 @@ from PyQt6.QtCore import pyqtSignal, Qt, QThread
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
+
+import core.math_engine as eng
+from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
+from core.inversion import invert
 
 def parse_sort_key(filename: str):
     """
@@ -67,31 +72,83 @@ def get_valid_output_drt_files(dir_path: str) -> list:
     return valid
 
 
+def build_common_grid(all_data: list, x_col: str, max_points: int = 2000):
+    """把多条 (x, y) 曲线重采样到同一条公共横坐标网格上。
+
+    每个谱的 tau 网格由自身频段决定，因此批量结果的点数与位置都不一致：
+    直接逐行写入同一个二维数组会因长度不同而抛 ValueError，长度恰好相同时也
+    会因网格不重合而横向错位。这里统一在 log10 空间（Tau_s / Freq_Hz 轴）
+    或线性空间取并集网格，再逐条插值。
+
+    返回 (x_mesh, grid_axis, z_matrix)；无有效曲线时返回 (None, None, None)。
+    """
+    log_axis = x_col in ("Tau_s", "Freq_Hz")
+    prepared = []
+    for xv, yv in all_data:
+        xv = np.asarray(xv, dtype=float)
+        yv = np.asarray(yv, dtype=float)
+        if xv.size == 0 or yv.size == 0:
+            continue
+        axis = np.log10(xv) if log_axis else xv
+        order = np.argsort(axis)
+        axis, yv = axis[order], yv[order]
+        keep = np.isfinite(axis) & np.isfinite(yv)
+        axis, yv = axis[keep], yv[keep]
+        if log_axis:
+            keep = np.isfinite(axis)  # log10 对非正数会产生 nan/-inf
+            axis, yv = axis[keep], yv[keep]
+        uniq, first_idx = np.unique(axis, return_index=True)
+        if uniq.size < 2:
+            continue
+        prepared.append((uniq, yv[first_idx]))
+
+    if not prepared:
+        return None, None, None
+
+    grid = np.unique(np.concatenate([axis for axis, _ in prepared]))
+    if grid.size > max_points:
+        grid = np.linspace(grid[0], grid[-1], max_points)
+
+    z_matrix = np.empty((len(prepared), grid.size), dtype=float)
+    for row, (axis, yv) in enumerate(prepared):
+        values = np.interp(grid, axis, yv)
+        # 该谱自身 tau 范围之外没有测量数据：必须留空，绝不能用边缘值外推成假平台。
+        outside = (grid < axis[0]) | (grid > axis[-1])
+        values[outside] = np.nan
+        z_matrix[row] = values
+
+    x_mesh = 10.0 ** grid if log_axis else grid
+    return x_mesh, grid, z_matrix
+
+
 class BatchDRTWorker(QThread):
     """
     异步批处理工作流：集成物理扩散核提取与多峰误差上下界持久化。
     """
     progress = pyqtSignal(int, int, str)
-    finished = pyqtSignal(int, str)
+    # 不要用 finished 这个名字：它会遮蔽 QThread.finished（实测使其自动发射失效）。
+    # 载荷: (成功谱图数, 汇总表路径, [(文件名, 跳过原因), ...])
+    work_done = pyqtSignal(int, str, list)
     error = pyqtSignal(str)
 
-    def __init__(self, files, out_dir, prefix, params):
+    def __init__(self, files, out_dir, prefix, config):
         super().__init__()
         self.files = files
         self.out_dir = out_dir
         self.prefix = prefix
-        self.params = params  
+        self.config = config
+        self.results = []   # 每条谱的 DRTResult（内存态，供校验与下游复用）
 
     def run(self):
+        success_count = 0
+        summary_path = ""
+        skipped = []  # [(文件名, 跳过原因)]，供 UI 与汇总大表追溯
         try:
             if not os.path.exists(self.out_dir):
                 os.makedirs(self.out_dir)
-                
-            success_count = 0
+
             total = len(self.files)
             summary_records = []
-            
-            import core.math_engine as eng
 
             for i, filepath in enumerate(self.files):
                 filename = os.path.basename(filepath)
@@ -113,58 +170,76 @@ class BatchDRTWorker(QThread):
                                 continue
                                 
                     data = np.array(data_list)
-                    if data.ndim != 2 or data.shape[0] < 5 or data.shape[1] < 3:
+                    if data.ndim != 2 or data.shape[1] < 3:
+                        skipped.append((filename, f"未解析出 3 列数值数据（有效行数 {len(data_list)}）"))
+                        self.error.emit(f"文件 {filename} 跳过: 未解析出 3 列数值数据")
+                        continue
+                    if data.shape[0] < eng.MIN_FREQ_POINTS:
+                        skipped.append((filename, f"有效数据行不足 {eng.MIN_FREQ_POINTS} 行（仅 {data.shape[0]} 行）"))
+                        self.error.emit(f"文件 {filename} 跳过: 有效数据行不足 {eng.MIN_FREQ_POINTS} 行")
                         continue
 
-                    res = eng.run_internal_batch_drt(data, self.params)
+                    # 与单谱模块完全相同的唯一引擎
+                    result = invert(data[:, 0], data[:, 1] + 1j * data[:, 2], self.config)
 
-                    if res is not None:
-                        name_no_ext = os.path.splitext(filename)[0]
-                        save_name = f"{self.prefix}-{name_no_ext}.csv" if self.prefix else f"{name_no_ext}_DRT.csv"
-                        save_path = os.path.join(self.out_dir, save_name)
-                        
-                        df_drt = pd.DataFrame({
-                            'Freq_Hz': res['freq_out'],
-                            'Tau_s': res['tau_vec'],
-                            'Log_Tau': np.log10(res['tau_vec']),
-                            'Gamma_Ohm': res['gamma']
-                        })
-                        df_drt.to_csv(save_path, index=False, float_format='%.8e')
-                        
-                        sort_key = parse_sort_key(filename)
-                        stage_label = "Charge (p)" if sort_key[1] == 0 else ("Discharge (n)" if sort_key[1] == 1 else "Unknown")
-                        seq_idx = sort_key[2] if sort_key[0] == 0 else (i + 1)
+                    name_no_ext = os.path.splitext(filename)[0]
+                    save_name = f"{self.prefix}-{name_no_ext}.csv" if self.prefix else f"{name_no_ext}_DRT.csv"
+                    save_path = os.path.join(self.out_dir, save_name)
 
-                        row_info = {
-                            'Sequence': i + 1,
-                            'Stage': stage_label,
-                            'Stage_Index': seq_idx,
-                            'Filename': filename,
-                            'R_inf_Ohm': res['R_inf'],
-                            'L0_uH': res['L_0'] * 1e6 if res['L_0'] else 0.0,
-                            'C0_F': res['C_0'] if res['C_0'] else 0.0,
-                            'R_diff_phys_Ohm': res.get('R_diff_phys', 0.0),
-                            'Lambda': res['lam_opt']
-                        }
-                        
-                        if 'peak_results' in res and res['peak_results']:
-                            row_info.update(res['peak_results'])
+                    pd.DataFrame({
+                        'Freq_Hz': 1.0 / (2.0 * np.pi * result.tau),
+                        'Tau_s': result.tau,
+                        'Log_Tau': np.log10(result.tau),
+                        'Gamma_Ohm': result.gamma
+                    }).to_csv(save_path, index=False, float_format='%.8e')
 
-                        summary_records.append(row_info)
-                        success_count += 1
-                        
+                    sort_key = parse_sort_key(filename)
+                    stage_label = "Charge (p)" if sort_key[1] == 0 else ("Discharge (n)" if sort_key[1] == 1 else "Unknown")
+                    seq_idx = sort_key[2] if sort_key[0] == 0 else (i + 1)
+
+                    row_info = {
+                        'Sequence': i + 1,
+                        'Stage': stage_label,
+                        'Stage_Index': seq_idx,
+                        'Filename': filename,
+                        'R_inf_Ohm': result.R_inf,
+                        'L0_uH': result.L_0 * 1e6,
+                        'C0_F': result.C_0,
+                        'R_diff_phys_Ohm': result.R_diff,
+                        'Lambda': result.lam,
+                        'Points_Used': result.n_points_used,
+                        'Points_Dropped': result.n_points_dropped,
+                        'Residual_RMS_Ohm': result.diagnostics.get('residual_rms'),
+                        'R2': result.diagnostics.get('r2')
+                    }
+
+                    if result.peaks:
+                        row_info.update(result.peaks)
+
+                    summary_records.append(row_info)
+                    self.results.append(result)
+                    success_count += 1
+
                 except Exception as file_error:
+                    skipped.append((filename, f"处理失败: {file_error}"))
                     self.error.emit(f"文件 {filename} 处理失败: {str(file_error)}")
                     continue
 
             summary_path = os.path.join(self.out_dir, "Batch_DRT_Summary_Report.xlsx")
-            if summary_records:
-                pd.DataFrame(summary_records).to_excel(summary_path, index=False)
-                
-            self.finished.emit(success_count, summary_path)
-            
+            if summary_records or skipped:
+                with pd.ExcelWriter(summary_path) as writer:
+                    # DRT_Summary 必须始终是首页：原位模块用 read_excel 默认读首页。
+                    pd.DataFrame(summary_records).to_excel(writer, sheet_name='DRT_Summary', index=False)
+                    if skipped:
+                        pd.DataFrame(skipped, columns=['Filename', 'Reason']).to_excel(
+                            writer, sheet_name='Skipped', index=False)
+
         except Exception as e:
             self.error.emit(f"流水线终止错误: {str(e)}")
+        finally:
+            # 唯一完成出口：无论成功、失败还是中途 return，都必须发一次。
+            # 否则调用方永远收不到通知，批处理按钮就再也回不来了。
+            self.work_done.emit(success_count, summary_path, skipped)
 
 
 class ModDrtBatch(QWidget):
@@ -174,7 +249,7 @@ class ModDrtBatch(QWidget):
     def __init__(self):
         super().__init__()
         self.raw_files = []
-        self.drt_params = {}      
+        self.drt_config = None      
         self.plot_panel = QWidget() 
         self._init_ui()
         
@@ -375,152 +450,59 @@ class ModDrtBatch(QWidget):
         if folder: line_edit.setText(folder)
 
     def _load_params(self):
+        """载入单谱模块导出的模板；模板不完整/版本不符时明确报错，绝不静默取默认值。"""
         file, _ = QFileDialog.getOpenFileName(self, "Select Parameter Config", "", "Text Files (*.txt);;All Files (*)")
-        if not file: 
+        if not file:
             return
-            
+
         try:
-            params_dict = {}
-            with open(file, 'r', encoding='utf-8', errors='ignore') as f:
-                for line in f:
-                    line_str = line.strip()
-                    if not line_str or line_str.startswith(('%', '#', '[')): 
-                        continue
-                    if '=' in line_str:
-                        key, val_str = line_str.split('=', 1)
-                        key = key.strip()
-                        val_str = val_str.strip()
-                        if val_str.lower() == 'true': 
-                            val = True
-                        elif val_str.lower() == 'false': 
-                            val = False
-                        elif key == 'Peak_Tau_Positions' and val_str:
-                            val = [float(t.strip()) for t in val_str.split(',') if t.strip()]
-                        else:
-                            try:
-                                val = float(val_str) if ('.' in val_str or 'e' in val_str.lower()) else int(val_str)
-                            except ValueError:
-                                val = val_str
-                        params_dict[key] = val
-                        
-            self.drt_params = params_dict
-            
-            if params_dict.get('Peak_Deconv_Enabled') and 'Peak_Tau_Positions' in params_dict:
-                num_p = len(params_dict['Peak_Tau_Positions'])
-                self.lbl_param_status.setText(f"Active Template: {num_p} Peaks Locked with Confidence Engine")
+            config = DRTConfig.from_file(file)
+            self.drt_config = config
+
+            if config.peak_deconv_enabled and config.peak_tau_positions:
+                count = len(config.peak_tau_positions)
+                self.lbl_param_status.setText(f"Active Template: {count} Peaks Locked with Confidence Engine")
                 self.lbl_param_status.setStyleSheet("color: #2E7D32; font-size: 11px; font-weight: bold;")
             else:
                 self.lbl_param_status.setText(f"Active File: [{os.path.basename(file)}] (No Peak Template)")
                 self.lbl_param_status.setStyleSheet("color: #D95319; font-size: 11px; font-weight: bold;")
 
-            self.log_ready.emit(f"✅ 成功加载外部拟合与峰位配置 [{os.path.basename(file)}] (生效参数项: {len(params_dict)})")
-        except Exception as e:
-            QMessageBox.critical(self, "Parse Error", f"Failed to parse config file: {e}")
+            self.log_ready.emit(
+                f"✅ 成功加载反演模板 [{os.path.basename(file)}]（Schema v{SCHEMA_VERSION}，"
+                f"L0: {config.use_L0}，C0: {config.use_C0}，扩散模型: {'开' if config.use_diff else '关'}，"
+                f"数据源: {config.data_used}）"
+            )
+        except ConfigError as exc:
+            self.log_ready.emit(f"❌ 模板不可用: {exc}")
+            QMessageBox.critical(self, "Template Error", str(exc))
+        except Exception as exc:
+            QMessageBox.critical(self, "Parse Error", f"Failed to parse config file: {exc}")
 
-    def get_active_parameters(self) -> dict:
-        if self.drt_params:
-            p = self.drt_params
-            framework = p.get('Framework', 'Discrete Regularization')
-            use_rbf = (framework == 'Basis Functions') or p.get('Use_RBF', False)
-            
-            return {
-                'Global_Mode': p.get('Global_Mode', 'Standard DRT'),
-                'Framework': framework,
-                'Data_Used': p.get('Data_Used', 'Combined Re-Im Data'),
-                'Use_L0': p.get('Use_L0', False),
-                'Use_C0': p.get('Use_C0', False),
-                'Use_Diff_Model': p.get('Use_Diff_Model', True),
-                'Tau_Diff': p.get('Tau_Diff', 5.0),
-                'Reg_Kernel': p.get('Reg_Kernel', 'Elastic Net'),
-                'Sparsity_Alpha': p.get('Sparsity_Alpha', p.get('L1_Ratio', 0.15)),
-                'Deriv_Order': p.get('Deriv_Order', '2nd-order'),
-                'Use_Edge': p.get('Use_Edge', True),
-                'Use_RBF': use_rbf,
-                'Basis_Auto': p.get('Basis_Auto', True),
-                'Basis_Type': p.get('Basis_Type', 'Gaussian'),
-                'RBF_Shape': p.get('RBF_Shape', 'FWHM Coefficient'),
-                'RBF_Val': p.get('RBF_Val', 2.0),
-                'Use_GCV': p.get('Use_GCV', True),
-                'Manual_Lambda': p.get('Manual_Lambda', 0.001),
-                'Grid_Density': p.get('Grid_Density', 20),
-                'Tau_Ext': p.get('Tau_Ext', 1000.0),
-                'f_min': p.get('f_min', 0.0),
-                'f_max': p.get('f_max', 1e9),
-                'Peak_Deconv_Enabled': p.get('Peak_Deconv_Enabled', False),
-                'Peak_Tau_Positions': p.get('Peak_Tau_Positions', [])
-            }
+    def get_active_config(self) -> DRTConfig:
+        """当前生效的反演配置：优先用载入的模板，否则从单谱面板实时读取（含已锁定的峰位）。"""
+        if self.drt_config is not None:
+            return self.drt_config
 
-        main_win = self.window()
         single_mod = None
+        main_win = self.window()
         if hasattr(main_win, 'module_cache'):
             for inst in main_win.module_cache.values():
                 if inst.__class__.__name__ == 'ModDrtSingle':
                     single_mod = inst
                     break
 
-        if single_mod and hasattr(single_mod, 'ctrl_panel'):
-            ui = single_mod.ctrl_panel
-            fw = ui.dd_fw.currentText()
-            
-            peak_deconv_enabled = False
-            init_taus = []
-            if hasattr(single_mod, 'data_state') and single_mod.data_state.peak_params is not None:
-                peak_deconv_enabled = True
-                init_taus = [float(np.exp(p[1])) for p in single_mod.data_state.peak_params]
+        if single_mod is not None and hasattr(single_mod, 'ctrl_panel'):
+            config = single_mod.ctrl_panel.get_config()
+            peaks = getattr(single_mod.data_state, 'peak_params', None)
+            if peaks is not None and len(peaks) > 0:
+                config = config.replace(
+                    peak_deconv_enabled=True,
+                    peak_tau_positions=tuple(float(np.exp(p[1])) for p in peaks),
+                )
+            return config
 
-            return {
-                'Global_Mode': ui.dd_mode.currentText(),
-                'Framework': fw,
-                'Data_Used': ui.dd_data.currentText(),
-                'Use_L0': ui.cb_L0.isChecked(),
-                'Use_C0': ui.cb_C0.isChecked(),
-                'Use_Diff_Model': True,
-                'Tau_Diff': 5.0,
-                'Reg_Kernel': ui.dd_kernel.currentText(),
-                'Sparsity_Alpha': ui.spin_alpha.value(),
-                'Deriv_Order': ui.dd_deriv.currentText(),
-                'Use_Edge': ui.cb_edge.isChecked(),
-                'Use_RBF': (fw == 'Basis Functions'),
-                'Basis_Auto': ui.cb_basis_auto.isChecked(),
-                'Basis_Type': ui.dd_basis.currentText(),
-                'RBF_Shape': ui.dd_rbf_shape.currentText(),
-                'RBF_Val': ui.spin_rbf_val.value(),
-                'Use_GCV': ui.cb_gcv.isChecked(),
-                'Manual_Lambda': ui.spin_lam.value(),
-                'Grid_Density': ui.spin_density.value(),
-                'Tau_Ext': ui.spin_tau_ext.value(),
-                'f_min': ui.spin_f_min.value(),
-                'f_max': ui.spin_f_max.value(),
-                'Peak_Deconv_Enabled': peak_deconv_enabled,
-                'Peak_Tau_Positions': init_taus
-            }
+        return DRTConfig()
 
-        return {
-            'Global_Mode': 'Standard DRT',
-            'Framework': 'Discrete Regularization',
-            'Data_Used': 'Combined Re-Im Data',
-            'Use_L0': False,
-            'Use_C0': False,
-            'Use_Diff_Model': True,
-            'Tau_Diff': 5.0,
-            'Reg_Kernel': 'Elastic Net',
-            'Sparsity_Alpha': 0.15,
-            'Deriv_Order': '2nd-order',
-            'Use_Edge': True,
-            'Use_RBF': False,
-            'Basis_Auto': True,
-            'Basis_Type': 'Gaussian',
-            'RBF_Shape': 'FWHM Coefficient',
-            'RBF_Val': 2.0,
-            'Use_GCV': True,
-            'Manual_Lambda': 0.001,
-            'Grid_Density': 20,
-            'Tau_Ext': 1000.0,
-            'f_min': 0.0,
-            'f_max': 1e9,
-            'Peak_Deconv_Enabled': False,
-            'Peak_Tau_Positions': []
-        }
 
     def _handle_load_files(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Select Raw EIS Files", "", "Data Files (*.txt *.csv *.xls *.dat);;All Files (*)")
@@ -587,6 +569,24 @@ class ModDrtBatch(QWidget):
         self._update_render_style_options("DRT Results Overlay")
 
     def _render_current_view(self):
+        """绘图槽入口：任何绘图异常都就地降级为日志 + 画布提示，绝不抛出槽外。
+
+        抛出槽外会让 PyQt6 终止整个进程（实测 0xC0000409），用户会丢掉所有未导出的结果。
+        """
+        try:
+            self._render_current_view_impl()
+        except Exception as exc:
+            traceback.print_exc()
+            self.log_ready.emit(f"❌ 绘图失败（已拦截，程序继续运行）: {type(exc).__name__}: {exc}")
+            self.fig.clear()
+            self.ax = self.fig.add_subplot(111)
+            self.ax.text(0.5, 0.5, f"Plot failed (caught, app still running):\n{type(exc).__name__}: {exc}",
+                         ha='center', va='center', transform=self.ax.transAxes,
+                         color='#D95319', fontsize=11, wrap=True)
+            self.ax.axis('off')
+            self.canvas.draw()
+
+    def _render_current_view_impl(self):
         self.fig.clear()
         current_mode = self.dd_panel_view.currentText()
         style = self.dd_render_style.currentText()
@@ -665,13 +665,23 @@ class ModDrtBatch(QWidget):
             y_col = self.dd_drt_y.currentText()
 
             all_data = []
+            skipped_curves = []
             for fpath in files:
+                name = os.path.basename(fpath)
                 try:
                     df = pd.read_csv(fpath)
-                    if x_col in df.columns and y_col in df.columns:
-                        all_data.append((df[x_col].values, df[y_col].values))
-                except Exception:
+                except Exception as exc:
+                    skipped_curves.append(f"{name} (读取失败: {exc})")
                     continue
+                if x_col not in df.columns or y_col not in df.columns:
+                    skipped_curves.append(f"{name} (缺少列 {x_col} / {y_col})")
+                    continue
+                all_data.append((df[x_col].values, df[y_col].values))
+
+            if skipped_curves:
+                shown = "; ".join(skipped_curves[:5])
+                more = f" ... 另有 {len(skipped_curves) - 5} 个" if len(skipped_curves) > 5 else ""
+                self.log_ready.emit(f"⚠️ DRT 预览跳过 {len(skipped_curves)} 个文件: {shown}{more}")
 
             valid_files_count = len(all_data)
             if valid_files_count == 0:
@@ -680,7 +690,6 @@ class ModDrtBatch(QWidget):
                 self.canvas.draw()
                 return
 
-            x_vec = all_data[0][0]
             self.ax = self.fig.add_subplot(111)
 
             if "Plane Curve" in style:
@@ -696,20 +705,31 @@ class ModDrtBatch(QWidget):
                 
             elif "2D Map" in style:
                 self.fig.subplots_adjust(left=0.15, right=0.82, top=0.92, bottom=0.15)
-                
-                z_matrix = np.zeros((valid_files_count, len(x_vec)))
-                for idx, (_, yv) in enumerate(all_data):
-                    z_matrix[idx, :] = yv
-                    
-                y_mesh_indices = np.arange(valid_files_count)
-                X_mesh, Y_mesh = np.meshgrid(x_vec, y_mesh_indices)
-                
+
+                if valid_files_count < 2:
+                    # contourf 要求 z 至少为 (2, 2)；只有一个谱时必须给提示而不是抛异常。
+                    self.ax.text(0.5, 0.5, "2D Map requires at least 2 spectra\n(only 1 DRT result found in the folder)",
+                                 ha='center', va='center', transform=self.ax.transAxes,
+                                 color='#D95319', fontsize=12)
+                    self._apply_scientific_grid(self.ax, "DRT 2D Contour Map", x_col, "Chronological Step Index (p -> n)")
+                    return
+
+                x_mesh, _, z_matrix = build_common_grid(all_data, x_col)
+                if z_matrix is None:
+                    self.ax.text(0.5, 0.5, "No usable DRT curves to map.", ha='center', va='center',
+                                 transform=self.ax.transAxes, color='gray', fontsize=12)
+                    self._apply_scientific_grid(self.ax, "DRT 2D Contour Map", x_col, "Chronological Step Index (p -> n)")
+                    return
+
+                y_mesh_indices = np.arange(z_matrix.shape[0])
+                X_mesh, Y_mesh = np.meshgrid(x_mesh, y_mesh_indices)
+
                 contour_plot = self.ax.contourf(X_mesh, Y_mesh, z_matrix, levels=100, cmap=cmap_key)
-                
+
                 cbar_ax = self.fig.add_axes([0.85, 0.15, 0.03, 0.77])
                 cbar = self.fig.colorbar(contour_plot, cbar_ax)
                 cbar.set_label(y_col, fontweight='bold')
-                
+
                 if x_col in ["Tau_s", "Freq_Hz"]:
                     self.ax.set_xscale('log')
                 self._apply_scientific_grid(self.ax, "DRT 2D Contour Map", x_col, "Chronological Step Index (p -> n)")
@@ -747,20 +767,51 @@ class ModDrtBatch(QWidget):
         out_dir = self.edit_drt_dir.text()
         prefix = self.edit_drt_prefix.text()
         
-        active_params = self.get_active_parameters()
-        self.log_ready.emit(f"🚀 启动大批量自动化求解管线，识别到有效 EIS 谱图: {len(target_files)} 组...")
-        
-        self.worker = BatchDRTWorker(target_files, out_dir, prefix, active_params)
+        active_config = self.get_active_config()
+        problems = active_config.validate()
+        if problems:
+            QMessageBox.critical(self, "Invalid Configuration",
+                                 "参数校验未通过：\n• " + "\n• ".join(problems))
+            return
+        self.log_ready.emit(
+            f"🚀 启动大批量自动化求解管线，识别到有效 EIS 谱图: {len(target_files)} 组"
+            f"（数据源 {active_config.data_used}，L0={active_config.use_L0}，C0={active_config.use_C0}，"
+            f"扩散模型={'开' if active_config.use_diff else '关'}）..."
+        )
+
+        self.worker = BatchDRTWorker(target_files, out_dir, prefix, active_config)
         self.worker.progress.connect(lambda c, t, f: self.log_ready.emit(f"[{c}/{t}] 求解并评估置信区间: {f}"))
         self.worker.error.connect(lambda e: self.log_ready.emit(f"Error: {e}"))
-        self.worker.finished.connect(self._on_batch_drt_finished)
+        self.worker.work_done.connect(self._on_batch_drt_finished)
+        # 兜底：即使工作器因故没发 work_done，QThread 的结束事件也要把按钮交还给用户。
+        self.worker.finished.connect(self._ensure_batch_button_enabled)
         self.worker.start()
 
-    def _on_batch_drt_finished(self, success_count, summary_path):
+    def _ensure_batch_button_enabled(self):
+        self.btn_run_drt.setEnabled(True)
+
+    def _on_batch_drt_finished(self, success_count, summary_path, skipped):
+        """批次结束（成功或失败）的唯一回调：无论如何都要把按钮交还给用户。"""
         self.btn_run_drt.setEnabled(True)
         self.log_ready.emit(f"✅ 批量阻抗解卷积与分峰追踪完毕。成功输出谱图数: {success_count}")
-        self.log_ready.emit(f"📊 批量汇总报告保存至: {summary_path}")
-        QMessageBox.information(
-            self, "Complete", 
-            f"批量拟合与分峰追踪已成功完成！\n\n• 成功处理谱图数: {success_count}\n• 汇总大表保存路径:\n{summary_path}"
-        )
+
+        skipped = skipped or []
+        if skipped:
+            shown = "; ".join(f"{name}（{reason}）" for name, reason in skipped[:5])
+            more = f" ... 另有 {len(skipped) - 5} 个" if len(skipped) > 5 else ""
+            self.log_ready.emit(f"⚠️ 跳过 {len(skipped)} 个文件: {shown}{more}")
+
+        if summary_path and os.path.isfile(summary_path) and success_count > 0:
+            self.log_ready.emit(f"📊 批量汇总报告保存至: {summary_path}")
+            QMessageBox.information(
+                self, "Complete", 
+                f"批量拟合与分峰追踪已成功完成！\n\n• 成功处理谱图数: {success_count}\n• 汇总大表保存路径:\n{summary_path}"
+                + (f"\n• 跳过文件数: {len(skipped)}（详见汇总表 Skipped 页）" if skipped else "")
+            )
+        else:
+            self.log_ready.emit("⚠️ 未生成有效汇总结果，请查看上方日志中的错误信息。")
+            QMessageBox.warning(
+                self, "Incomplete",
+                f"批处理未正常完成。\n\n• 成功处理谱图数: {success_count}\n"
+                f"• 跳过文件数: {len(skipped)}\n• 请查看平台日志中的错误信息。"
+            )

@@ -6,7 +6,9 @@ from PyQt6.QtWidgets import (QWidget, QFileDialog, QHBoxLayout, QVBoxLayout,
                              QMessageBox, QDialog, QCheckBox, QPushButton, 
                              QLabel, QGroupBox, QRadioButton)
 from PyQt6.QtCore import pyqtSignal
-from core.models import DRTDataState, DRTParameters
+from core.models import DRTDataState
+from core.config import DRTConfig
+from core.math_engine import MIN_FREQ_POINTS
 from core.workers import GlobalInversionWorker, PeakDeconvWorker, KKWorker
 from modules.components import ControlPanel, PlotPanel
 
@@ -264,8 +266,11 @@ class ModDrtSingle(QWidget):
             return
 
         mask = (self.raw_freq >= f_min) & (self.raw_freq <= f_max)
-        if np.sum(mask) < 10:
-            QMessageBox.critical(self, "Trim Error", "裁剪后有效点数少于 10 个，截断范围过于严苛！")
+        if np.sum(mask) < MIN_FREQ_POINTS:
+            QMessageBox.critical(
+                self, "Trim Error",
+                f"裁剪后有效点数少于 {MIN_FREQ_POINTS} 个，截断范围过于严苛！"
+            )
             return
 
         self.data_state.clear_results()
@@ -277,30 +282,32 @@ class ModDrtSingle(QWidget):
         self.ctrl_panel.enable_post_processing(False)
         self._refresh_plot()
 
-    def _start_inversion(self, params):
+    def _start_inversion(self, config: DRTConfig):
         self.ctrl_panel.enable_processing(False)
-        self.worker = GlobalInversionWorker(self.data_state, params)
+        self.worker = GlobalInversionWorker(self.data_state, config)
         self.worker.log_msg.connect(self.log_ready.emit)
         self.worker.error.connect(self.log_ready.emit)
         self.worker.result_ready.connect(self._handle_inversion_result)
-        self.worker.finished.connect(lambda: self.ctrl_panel.enable_processing(True))
+        self.worker.work_done.connect(lambda: self.ctrl_panel.enable_processing(True))
         self.worker.start()
 
-    def _handle_inversion_result(self, res):
-        self.data_state.tau_vec = res['tau_vec']
-        self.data_state.gamma = res['gamma']
-        self.data_state.gamma_lower = res.get('gamma_lower')
-        self.data_state.gamma_upper = res.get('gamma_upper')
-        self.data_state.Z_fit = res['Z_fit']
-        self.data_state.R_inf = res['R_inf']
-        
-        self.data_state.L_0 = res.get('L_0', 0.0)
-        c_inv = res.get('C_inv', 0.0)
-        self.data_state.C_0 = (1.0 / c_inv) if c_inv > 1e-12 else None
+    def _handle_inversion_result(self, result):
+        """接收 DRTResult（唯一引擎的产出）。"""
+        self.data_state.tau_vec = result.tau
+        self.data_state.gamma = result.gamma
+        self.data_state.gamma_lower = result.gamma_lower
+        self.data_state.gamma_upper = result.gamma_upper
+        self.data_state.Z_fit = result.z_fit
+        self.data_state.R_inf = result.R_inf
+        self.data_state.L_0 = result.L_0
+        self.data_state.C_0 = result.C_0
+        self.data_state.quality = dict(result.diagnostics)
+        self.data_state.peaks = dict(result.peaks)
 
         self.ctrl_panel.enable_post_processing(True)
         self.plot_panel.dd_view.setCurrentText('Relaxation Time (DRT)')
         self._refresh_plot()
+
 
     def _start_peak_deconv(self):
         if self.data_state.gamma is None:
@@ -316,7 +323,7 @@ class ModDrtSingle(QWidget):
         self.peak_worker.log_msg.connect(self.log_ready.emit)
         self.peak_worker.error.connect(self.log_ready.emit)
         self.peak_worker.result_ready.connect(self._handle_peak_result)
-        self.peak_worker.finished.connect(lambda: self.ctrl_panel.enable_post_processing(True))
+        self.peak_worker.work_done.connect(lambda: self.ctrl_panel.enable_post_processing(True))
         self.peak_worker.start()
 
     def _handle_peak_result(self, res):
@@ -329,38 +336,22 @@ class ModDrtSingle(QWidget):
         self._refresh_plot()
 
     def _start_kk_check(self):
-        if self.data_state.Z_exp is None or self.data_state.gamma is None:
-            self.log_ready.emit("❌ 无法校验：请先加载数据并执行全局反演。")
+        """Lin-KK 依从性检验：只需要实测谱，不再要求先完成反演。"""
+        if self.data_state.Z_exp is None:
+            self.log_ready.emit("❌ 无法检验：请先加载 EIS 数据。")
             return
             
         self.ctrl_panel.enable_post_processing(False)
-        ui = self.ctrl_panel
-        current_params = DRTParameters(
-            use_L0=ui.cb_L0.isChecked(), use_C0=ui.cb_C0.isChecked(),
-            mode=ui.dd_mode.currentText(), framework=ui.dd_fw.currentText(),
-            data_used=ui.dd_data.currentText(), bayes_method=ui.dd_bayes_method.currentText(),
-            ard_max_iter=ui.spin_ard_iter.value(), ard_tol=ui.spin_ard_tol.value(),
-            reg_kernel=ui.dd_kernel.currentText(),
-            sparsity_alpha=ui.spin_alpha.value(), deriv_order=ui.dd_deriv.currentText(),
-            use_edge=ui.cb_edge.isChecked(),
-            basis_auto=ui.cb_basis_auto.isChecked(), basis_type=ui.dd_basis.currentText(),
-            rbf_shape=ui.dd_rbf_shape.currentText(), rbf_val=ui.spin_rbf_val.value(),
-            use_gcv=ui.cb_gcv.isChecked(), lam_manual=ui.spin_lam.value(),
-            density=ui.spin_density.value(), tau_ext=ui.spin_tau_ext.value(),
-            ci_method=ui.dd_ci.currentText(), peak_mode=ui.dd_peak_mode.currentText(),
-            num_peaks=ui.spin_peaks.value()
-        )
-        
-        self.kk_worker = KKWorker(self.data_state, params=current_params)
+        self.kk_worker = KKWorker(self.data_state, config=self.ctrl_panel.get_config())
         self.kk_worker.log_msg.connect(self.log_ready.emit)
         self.kk_worker.error.connect(self.log_ready.emit)
         self.kk_worker.result_ready.connect(self._handle_kk_result)
-        self.kk_worker.finished.connect(lambda: self.ctrl_panel.enable_post_processing(True))
+        self.kk_worker.work_done.connect(lambda: self.ctrl_panel.enable_post_processing(True))
         self.kk_worker.start()
 
-    def _handle_kk_result(self, res):
-        self.data_state.KK_res_re = res['KK_res_re']
-        self.data_state.KK_res_im = res['KK_res_im']
+    def _handle_kk_result(self, payload):
+        self.data_state.kk_result = payload.get('kk')
+        self.data_state.kk_fit_residual = payload.get('fit_residual')
         self.plot_panel.dd_view.setCurrentText('K-K Validation Residuals')
         self._refresh_plot()
 
@@ -371,7 +362,7 @@ class ModDrtSingle(QWidget):
             return
 
         has_peaks = self.data_state.gamma_peaks is not None and len(self.data_state.gamma_peaks) > 0
-        has_kk = self.data_state.KK_res_re is not None and self.data_state.KK_res_im is not None
+        has_kk = self.data_state.kk_result is not None
 
         dlg = ExportSelectionDialog(self, has_peaks=has_peaks, has_kk=has_kk)
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -442,23 +433,28 @@ class ModDrtSingle(QWidget):
                 pd.DataFrame(ecm_records).to_csv(fp_ecm, sep=sep, index=False, float_format='%.8e')
                 exported_files.append(os.path.basename(fp_ecm))
 
-            # 3. 导出 K-K 验证残差独立文件
+            # 3. 导出 Lin-KK 验证残差独立文件（含检验结论与判据模型）
             if opts['kk'] and has_kk:
-                f = self.data_state.freq
-                z_mag = np.abs(self.data_state.Z_exp)
-                denom = np.maximum(z_mag, np.mean(z_mag) * 0.05)
-                rel_re = (self.data_state.KK_res_re / denom) * 100.0
-                rel_im = (self.data_state.KK_res_im / denom) * 100.0
-
+                kk = self.data_state.kk_result
                 kk_df = pd.DataFrame({
-                    'Frequency_Hz': f,
-                    'Re_Error_Percent': rel_re,
-                    'Im_Error_Percent': rel_im,
-                    'Delta_Re_Ohm': self.data_state.KK_res_re,
-                    'Delta_Im_Ohm': self.data_state.KK_res_im
+                    'Frequency_Hz': kk.freq,
+                    'Re_Error_Percent': kk.relative_re,
+                    'Im_Error_Percent': kk.relative_im,
+                    'Delta_Re_Ohm': kk.residual_re,
+                    'Delta_Im_Ohm': kk.residual_im,
+                    'Z_Re_KK_Ohm': np.real(kk.z_kk),
+                    'Z_Im_KK_Ohm': np.imag(kk.z_kk),
                 })
                 fp_kk = os.path.join(target_dir, f"{base_name}_KK_Residuals{ext}")
-                kk_df.to_csv(fp_kk, sep=sep, index=False, float_format='%.8e')
+                with open(fp_kk, 'w', encoding='utf-8') as handle:
+                    handle.write(f"# Lin-KK verdict: {'PASS' if kk.is_compliant else 'FAIL'}\n")
+                    handle.write(f"# tolerance = {kk.tolerance:g} % (relative residual RMS)\n")
+                    handle.write(f"# rms_residual = {kk.rms_residual:.6g} %   max_residual = {kk.max_residual:.6g} %\n")
+                    handle.write(
+                        f"# model = R0 + sum_k Rk/(1+j*w*tau_k) + j*w*L : R0 = {kk.R_0:.6g} Ohm, "
+                        f"L = {kk.L:.6g} H, elements = {kk.n_elements}, points = {kk.n_points}\n"
+                    )
+                kk_df.to_csv(fp_kk, sep=sep, index=False, float_format='%.8e', mode='a')
                 exported_files.append(os.path.basename(fp_kk))
 
             # 4. 导出基础 EIS 拟合独立文件
@@ -477,59 +473,18 @@ class ModDrtSingle(QWidget):
                 exported_files.append(os.path.basename(fp_eis))
 
             # 5. 导出配置规格独立文本 (含完备分峰峰位与峰数继承信息)
+            # 5. 导出配置模板（唯一 schema：含模型开关、频段与锁定的分峰初值）
             if opts['cfg']:
-                ui = self.ctrl_panel
-                mode = ui.dd_mode.currentText()
-                fw = ui.dd_fw.currentText()
+                config = self.ctrl_panel.get_config()
+                if has_peaks and self.data_state.peak_params is not None:
+                    config = config.replace(
+                        peak_deconv_enabled=True,
+                        peak_tau_positions=tuple(
+                            float(np.exp(p[1])) for p in self.data_state.peak_params
+                        ),
+                    )
                 fp_cfg = os.path.join(target_dir, f"{base_name}_Parameters.txt")
-                with open(fp_cfg, 'w', encoding='utf-8') as f:
-                    f.write("# ========================================================\n")
-                    f.write("# DRT Inversion and Peak Deconvolution Configuration\n")
-                    f.write("# ========================================================\n\n")
-                    f.write("[Core_Parameters]\n")
-                    f.write(f"Global_Mode = {mode}\n")
-                    f.write(f"Framework = {fw}\n")
-                    f.write(f"Data_Used = {ui.dd_data.currentText()}\n")
-                    f.write(f"Use_L0 = {ui.cb_L0.isChecked()}\n")
-                    f.write(f"Use_C0 = {ui.cb_C0.isChecked()}\n")
-                    if mode == 'Standard DRT':
-                        if fw == 'Discrete Regularization':
-                            f.write(f"Reg_Kernel = {ui.dd_kernel.currentText()}\n")
-                            f.write(f"Deriv_Order = {ui.dd_deriv.currentText()}\n")
-                            f.write(f"Sparsity_Alpha = {ui.spin_alpha.value()}\n")
-                        elif fw == 'Basis Functions':
-                            f.write(f"Basis_Auto = {ui.cb_basis_auto.isChecked()}\n")
-                            f.write(f"Basis_Type = {ui.dd_basis.currentText()}\n")
-                            f.write(f"RBF_Shape = {ui.dd_rbf_shape.currentText()}\n")
-                            f.write(f"RBF_Val = {ui.spin_rbf_val.value()}\n")
-                    f.write(f"Use_Edge = {ui.cb_edge.isChecked()}\n")
-                    f.write(f"Use_GCV = {ui.cb_gcv.isChecked()}\n")
-                    if not ui.cb_gcv.isChecked():
-                        f.write(f"Manual_Lambda = {ui.spin_lam.value()}\n")
-                    f.write(f"Grid_Density = {ui.spin_density.value()}\n")
-                    f.write(f"Tau_Ext = {ui.spin_tau_ext.value()}\n")
-                    f.write(f"f_min = {ui.spin_f_min.value()}\n")
-                    f.write(f"f_max = {ui.spin_f_max.value()}\n\n")
-
-                    f.write("[Peak_Deconvolution]\n")
-                    if has_peaks and self.data_state.peak_params is not None:
-                        peaks = self.data_state.peak_params
-                        num_p = len(peaks)
-                        tau_list = [float(np.exp(p[1])) for p in peaks]
-                        freq_list = [float(1.0 / (2.0 * np.pi * t)) for t in tau_list]
-                        sigma_list = [float(p[2]) for p in peaks]
-                        
-                        f.write("Peak_Deconv_Enabled = True\n")
-                        f.write(f"Num_Peaks = {num_p}\n")
-                        f.write(f"Peak_Tau_Positions = {', '.join([f'{t:.6e}' for t in tau_list])}\n")
-                        f.write(f"Peak_Freq_Positions = {', '.join([f'{fq:.2f}' for fq in freq_list])}\n")
-                        f.write(f"Peak_Sigmas = {', '.join([f'{s:.4f}' for s in sigma_list])}\n")
-                    else:
-                        f.write("Peak_Deconv_Enabled = False\n")
-                        f.write(f"Num_Peaks = {ui.spin_peaks.value()}\n")
-                        f.write("Peak_Tau_Positions = \n")
-                        f.write("Peak_Freq_Positions = \n")
-
+                config.to_file(fp_cfg)
                 exported_files.append(os.path.basename(fp_cfg))
 
             self.log_ready.emit(f"✅ 成功导出 {len(exported_files)} 个独立数据文件至: {target_dir}")

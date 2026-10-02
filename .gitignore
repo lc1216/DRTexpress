@@ -1,0 +1,13 @@
+# Python 运行产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# pytest（测试基建见 conftest.py / pytest.ini）
+.pytest_cache/
+tests/_artifacts/
+
+# 编辑器/系统
+.vscode/settings.json
+Thumbs.db
+desktop.ini

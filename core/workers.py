@@ -1,13 +1,11 @@
 # core/workers.py
-import os
-import sys
 import numpy as np
-import scipy.sparse as sp
 from scipy.signal import find_peaks
 from scipy.optimize import curve_fit
 from PyQt6.QtCore import QThread, pyqtSignal
-from sklearn.linear_model import ARDRegression
-import core.math_engine as eng
+
+from core.inversion import invert
+from core.kk import lin_kk
 
 def pseudo_voigt_func(x, amp, mu, sigma, eta=0.25):
     """
@@ -31,283 +29,53 @@ def multi_pseudo_voigt(x, *params):
     return y
 
 class BaseWorker(QThread):
-    finished = pyqtSignal()
+    # 注意：绝不要声明名为 finished 的信号。那会遮蔽 QThread.finished，
+    # 使 Qt 的自动发射对 Python 侧连接彻底失效（实测），只能靠手动补发。
+    # 完成一律发 work_done。
+    work_done = pyqtSignal()
     error = pyqtSignal(str)
     log_msg = pyqtSignal(str)
 
 class GlobalInversionWorker(BaseWorker):
-    result_ready = pyqtSignal(dict)
+    """单谱反演：把数据与配置交给唯一的 invert()，本类只负责线程与信号。"""
 
-    def __init__(self, data_state, params):
+    result_ready = pyqtSignal(object)
+
+    def __init__(self, data_state, config):
         super().__init__()
         self.data = data_state
-        self.p = params
+        self.config = config
 
     def run(self):
         try:
-            f = self.data.freq
-            Z_exp = self.data.Z_exp
-            omega = 2 * np.pi * f
-            M = len(f)
-            
-            tau_vec, d_ln_tau, N_tau = eng.generate_tau_grid(f, self.p.density, self.p.tau_ext)
-            
-            use_rbf = (getattr(self.p, 'framework', 'Discrete Regularization') == 'Basis Functions')
-            basis_type = getattr(self.p, 'basis_type', 'Gaussian')
-            rbf_shape = getattr(self.p, 'rbf_shape', 'FWHM Coefficient')
-            rbf_val = getattr(self.p, 'rbf_val', 2.0)
-            
-            # 引入物理列自适应缩放 scales
-            A_re_full, A_im_full, n_base_full, scales = eng.build_A_matrix(
-                omega, tau_vec, d_ln_tau, self.p.use_L0, self.p.use_C0,
-                use_rbf=use_rbf, basis_type=basis_type, rbf_shape=rbf_shape, rbf_val=rbf_val
+            freq = self.data.freq
+            z_exp = self.data.Z_exp
+            if freq is None or z_exp is None or len(freq) == 0:
+                raise ValueError("未加载 EIS 数据，无法反演。")
+
+            cfg = self.config
+            self.log_msg.emit(
+                f"开始全局反演（数据源: {cfg.data_used}，框架: {cfg.framework}，模式: {cfg.mode}）..."
             )
+            result = invert(freq, z_exp, cfg)
 
-            deriv_order = getattr(self.p, 'deriv_order', '2nd-order')
-            L_core = np.zeros((N_tau, N_tau))
-            if deriv_order == '1st-order':
-                for i in range(N_tau - 1):
-                    L_core[i, i] = -1.0; L_core[i, i + 1] = 1.0
-            else:
-                for i in range(1, N_tau - 1):
-                    L_core[i, i - 1] = 1.0; L_core[i, i] = -2.0; L_core[i, i + 1] = 1.0
-                L_core[0, 0] = -1.0; L_core[0, 1] = 1.0
-                L_core[-1, -1] = 1.0; L_core[-1, -2] = -1.0
-            
-            if self.p.use_edge:
-                self.log_msg.emit(">> 边缘发散保护 (L_bound) 已激活。")
-                edge_points = max(1, int(N_tau * 0.05))
-                for i in range(edge_points):
-                    w = 10.0 * ((edge_points - i) / edge_points)**2
-                    L_core[i, i] += w
-                    L_core[N_tau - 1 - i, N_tau - 1 - i] += w
-
-            L2_penalty_core = L_core.T @ L_core
-            L_tv_core = np.zeros((N_tau, N_tau))
-            for i in range(N_tau - 1):
-                L_tv_core[i, i] = -1.0; L_tv_core[i, i + 1] = 1.0
-            L_tv_penalty_core = L_tv_core.T @ L_tv_core
-
-            alpha = getattr(self.p, 'sparsity_alpha', 0.15)
-            kernel = getattr(self.p, 'reg_kernel', 'Elastic Net')
-
-            if kernel == 'TV Regularization':
-                L_drt_penalty = (1.0 - alpha) * L2_penalty_core + alpha * L_tv_penalty_core
-            elif kernel == 'Elastic Net':
-                L_drt_penalty = (1.0 - alpha) * L2_penalty_core
-            else:
-                L_drt_penalty = L2_penalty_core
-
-            data_mode = getattr(self.p, 'data_used', 'Combined Re-Im Data')
-            scale_factors = [1.0]
-
-            if data_mode == 'Combined Re-Im Data':
-                self.log_msg.emit("模式: 联合实部与虚部数据 (Combined Re-Im) 全局优化...")
-                A = np.vstack([A_re_full, A_im_full])
-                b = np.concatenate([np.real(Z_exp), np.imag(Z_exp)])
-                n_base = n_base_full
-                scale_factors = scales
-                Nd = 2 * M; gcv_lb = -6
-
-            elif data_mode == 'Re Data':
-                self.log_msg.emit("模式: 仅使用实部数据 (Re Data) 独立反演...")
-                A_drt = A_re_full[:, n_base_full:]
-                A_rinf = np.ones((M, 1))
-                A = np.hstack([A_rinf, A_drt])
-                b = np.real(Z_exp)
-                n_base = 1
-                scale_factors = [1.0]
-                Nd = M; gcv_lb = -4
-
-            else:  # Im Data
-                self.log_msg.emit("模式: 仅使用虚部数据 (Im Data) 独立反演...")
-                A_drt = A_im_full[:, n_base_full:]
-                cols_base = []
-                scale_im = []
-                idx_scale = 1
-                if self.p.use_L0:
-                    cols_base.append(A_im_full[:, idx_scale:idx_scale+1])
-                    scale_im.append(scales[idx_scale])
-                    idx_scale += 1
-                if self.p.use_C0:
-                    cols_base.append(A_im_full[:, idx_scale:idx_scale+1])
-                    scale_im.append(scales[idx_scale])
-                
-                if cols_base:
-                    A = np.hstack([np.hstack(cols_base), A_drt])
-                    n_base = len(cols_base)
-                    scale_factors = scale_im
-                else:
-                    A = A_drt
-                    n_base = 0
-                    scale_factors = []
-                
-                b = np.imag(Z_exp)
-                Nd = M; gcv_lb = -5
-
-            L_penalty_final = np.zeros((n_base + N_tau, n_base + N_tau))
-            L_penalty_final[n_base:, n_base:] = L_drt_penalty
-
-            reg = None 
-            scale_Z = 1.0
-            
-            if self.p.mode == 'Bayesian DRT' and self.p.bayes_method == 'ARD Regression (Sklearn)':
-                self.log_msg.emit("启动机器学习 Sklearn ARD 贝叶斯内核分析...")
-                lam_base = eng.auto_find_lambda(A, b, L_penalty_final, n_base, Nd, gcv_lb) if self.p.use_gcv else self.p.lam_manual
-                L_chol = np.linalg.cholesky(L_penalty_final + 1e-8 * np.eye(L_penalty_final.shape[0]))
-                A_aug = np.vstack([A, np.sqrt(lam_base) * L_chol.T])
-                b_aug = np.concatenate([b, np.zeros(L_penalty_final.shape[0])])
-                
-                scale_Z = np.max(np.abs(b_aug)) if np.max(np.abs(b_aug)) > 0 else 1.0
-                b_scaled = b_aug / scale_Z
-                
-                reg = ARDRegression(
-                    fit_intercept=False, compute_score=True, 
-                    max_iter=self.p.ard_max_iter, tol=self.p.ard_tol, 
-                    threshold_lambda=self.p.ard_thresh
+            quality = result.diagnostics
+            self.log_msg.emit(
+                f"执行鲁棒物理回归解算，使用 λ = {result.lam:.6e}；"
+                f"残差 RMS = {quality['residual_rms']:.4g} Ω，R² = {quality['r2']:.6f}"
+            )
+            if result.n_points_dropped:
+                self.log_msg.emit(
+                    f"ℹ️ 频段裁剪丢弃 {result.n_points_dropped} 点，实际参与拟合 {result.n_points_used} 点。"
                 )
-                reg.fit(A_aug, b_scaled)
-                mu_sub = np.clip(reg.coef_, 0, None) * scale_Z
-                lam_opt = lam_base
-            else:
-                lam_opt = eng.auto_find_lambda(A, b, L_penalty_final, n_base, Nd, gcv_lb) if self.p.use_gcv else self.p.lam_manual
-                self.log_msg.emit(f"执行鲁棒物理回归解算，使用 λ = {lam_opt:.6e}...")
-                
-                H = A.T @ A + lam_opt * L_penalty_final
-                if n_base > 0:
-                    H[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
-                f_vec = -2.0 * (A.T @ b)
 
-                if kernel == 'Elastic Net' and alpha > 0:
-                    l1_penalty = np.zeros(n_base + N_tau)
-                    l1_penalty[n_base:] = alpha * lam_opt
-                    f_vec += l1_penalty
-
-                mu_sub = eng.solve_quadprog(2 * H, f_vec, n_base, N_tau)
-
-            gamma = mu_sub[n_base:]
-
-            # -------------------------------------------------------------
-            # 利用 scale_factors 逆缩放，还原物理参数
-            # -------------------------------------------------------------
-            if data_mode == 'Combined Re-Im Data':
-                idx = 0
-                R_inf = mu_sub[idx] * scale_factors[idx]; idx += 1
-                L_0 = (mu_sub[idx] * scale_factors[idx]) if self.p.use_L0 else 0.0
-                if self.p.use_L0: idx += 1
-                C_inv = (mu_sub[idx] * scale_factors[idx]) if self.p.use_C0 else 0.0
-                
-            elif data_mode == 'Re Data':
-                R_inf = mu_sub[0]
-                L_0 = 0.0; C_inv = 0.0
-
-            else:  # Im Data
-                idx = 0
-                L_0 = (mu_sub[idx] * scale_factors[idx]) if self.p.use_L0 else 0.0
-                if self.p.use_L0: idx += 1
-                C_inv = (mu_sub[idx] * scale_factors[idx]) if self.p.use_C0 else 0.0
-                
-                drt_re_offset = (A_re_full[:, n_base_full:] @ gamma)[0]
-                R_inf = max(float(np.real(Z_exp[0]) - drt_re_offset), 0.0)
-
-            # 重构阻抗
-            A_re_pure, A_im_pure, _, _ = eng.build_A_matrix(
-                omega, tau_vec, d_ln_tau, self.p.use_L0, self.p.use_C0,
-                use_rbf=use_rbf, basis_type=basis_type, rbf_shape=rbf_shape, rbf_val=rbf_val
-            )
-            mu_pure = np.concatenate([
-                [R_inf],
-                [L_0 / scales[1]] if self.p.use_L0 else [],
-                [C_inv / scales[-1]] if self.p.use_C0 else [],
-                gamma
-            ])
-            Z_fit = (A_re_pure @ mu_pure) + 1j * (A_im_pure @ mu_pure)
-
-            # -------------------------------------------------------------
-            # 置信区间完整算法 (恢复未删减的 KKT、Bootstrap 及贝叶斯后验)
-            # -------------------------------------------------------------
-            gamma_lower = gamma.copy()
-            gamma_upper = gamma.copy()
-            res_vector = b - A @ mu_sub
-            sigma_sq = np.sum(res_vector**2) / max(len(b) - len(mu_sub), 1)
-
-            if self.p.mode == 'Standard DRT':
-                if self.p.ci_method == 'KKT Active Set':
-                    self.log_msg.emit(">> 正在通过 KKT 条件筛选有效激活集并进行解析误差传播...")
-                    max_gamma = np.max(gamma) if len(gamma) > 0 else 1.0
-                    base_active = mu_sub[:n_base] > 1e-4 if n_base > 0 else np.array([], dtype=bool)
-                    drt_active = mu_sub[n_base:] > (max_gamma * 0.01)
-                    active_idx = np.concatenate([base_active, drt_active]) if n_base > 0 else drt_active
-                    
-                    if np.any(active_idx):
-                        H_full = A.T @ A + lam_opt * L_penalty_final
-                        if n_base > 0:
-                            H_full[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
-                        H_active = H_full[np.ix_(active_idx, active_idx)]
-                        try:
-                            cov_active = sigma_sq * np.linalg.inv(H_active + 1e-5 * np.eye(H_active.shape[0]))
-                            std_mu = np.zeros_like(mu_sub)
-                            std_mu[active_idx] = np.sqrt(np.maximum(np.diag(cov_active), 0))
-                            gamma_std = std_mu[n_base:]
-                            gamma_lower = np.clip(gamma - 1.96 * gamma_std, 0, None)
-                            gamma_upper = gamma + 1.96 * gamma_std
-                        except np.linalg.LinAlgError:
-                            pass
-                            
-                elif self.p.ci_method == 'Bootstrap Residuals':
-                    self.log_msg.emit(">> 正在执行蒙特卡洛残差重采样 Bootstrap 自举循环 (15次演批)...")
-                    gamma_boot_list = []
-                    H_base = A.T @ A + lam_opt * L_penalty_final
-                    if n_base > 0:
-                        H_base[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
-                    
-                    for boot_i in range(15):
-                        b_boot = A @ mu_sub + np.random.choice(res_vector, size=len(b), replace=True)
-                        f_boot = -2.0 * (A.T @ b_boot)
-                        try:
-                            mu_b = eng.solve_quadprog(2 * H_base, f_boot, n_base, N_tau)
-                            gamma_boot_list.append(mu_b[n_base:])
-                        except Exception:
-                            gamma_boot_list.append(gamma.copy())
-                            
-                    gamma_boot_mat = np.array(gamma_boot_list)
-                    gamma_std = np.std(gamma_boot_mat, axis=0)
-                    gamma_lower = np.clip(gamma - 1.96 * gamma_std, 0, None)
-                    gamma_upper = gamma + 1.96 * gamma_std
-
-            elif self.p.mode == 'Bayesian DRT':
-                if reg is not None and self.p.ci_method == 'Bayesian Posterior' and hasattr(reg, 'sigma_'):
-                    self.log_msg.emit(">> 正在提取机器学习后验概率密度的协方差对角线方差...")
-                    n_features = A.shape[1]
-                    if reg.sigma_.shape[0] == n_features:
-                        std_w = np.sqrt(np.maximum(np.diag(reg.sigma_), 0)) * scale_Z
-                    else:
-                        std_w = np.zeros(n_features)
-                        active_mask = getattr(reg, 'lambda_', np.ones(n_features)) < getattr(reg, 'threshold_lambda', 1e4)
-                        if np.sum(active_mask) == reg.sigma_.shape[0]:
-                            std_w[active_mask] = np.sqrt(np.maximum(np.diag(reg.sigma_), 0)) * scale_Z
-                        else:
-                            active_mask = np.abs(reg.coef_) > 1e-10
-                            if np.sum(active_mask) == reg.sigma_.shape[0]:
-                                std_w[active_mask] = np.sqrt(np.maximum(np.diag(reg.sigma_), 0)) * scale_Z
-                    
-                    gamma_std = std_w[n_base:]
-                    gamma_lower = np.clip(gamma - 1.96 * gamma_std, 0, None)
-                    gamma_upper = gamma + 1.96 * gamma_std
-
-            result_pack = {
-                'tau_vec': tau_vec, 'gamma': gamma, 
-                'gamma_lower': gamma_lower, 'gamma_upper': gamma_upper, 
-                'R_inf': R_inf, 'L_0': L_0, 'C_inv': C_inv, 'Z_fit': Z_fit
-            }
-            self.result_ready.emit(result_pack)
-            l0_str = f", L0: {L_0*1e6:.3f} μH" if self.p.use_L0 else ""
-            self.log_msg.emit(f"✅ 解卷积完毕。欧姆内阻 R_inf: {R_inf:.3f} Ω{l0_str}")
+            self.result_ready.emit(result)
+            l0_str = f", L0: {result.L_0 * 1e6:.3f} μH" if cfg.use_L0 else ""
+            self.log_msg.emit(f"✅ 解卷积完毕。欧姆内阻 R_inf: {result.R_inf:.3f} Ω{l0_str}")
         except Exception as e:
             self.error.emit(f"全局解卷积计算阻断: {str(e)}")
         finally:
-            self.finished.emit()
-
+            self.work_done.emit()
 
 class PeakDeconvWorker(BaseWorker):
     """支持 Pseudo-Voigt 峰形的高精度分峰解卷积工作器"""
@@ -413,43 +181,54 @@ class PeakDeconvWorker(BaseWorker):
         except Exception as e:
             self.error.emit(f"分峰解卷积失败: {str(e)}")
         finally:
-            self.finished.emit()
+            self.work_done.emit()
 
 
 class KKWorker(BaseWorker):
-    """
-    自适应数据源的 Kramers-Kronig 依从性与模型一致性校验工作器
-    """
-    result_ready = pyqtSignal(dict)
+    """Lin-KK 依从性检验：只需要**实测谱**，不依赖任何 DRT 拟合结果。
 
-    def __init__(self, data_state, params=None):
+    原实现算的是 `Z_exp − Z_fit`（实验 vs DRT 模型残差），那只能反映模型失配，
+    无法验证因果性/线性/稳态性，却被当作 K-K 检验。
+    """
+
+    result_ready = pyqtSignal(object)
+
+    def __init__(self, data_state, config=None):
         super().__init__()
         self.data = data_state
-        self.p = params
+        self.config = config
 
     def run(self):
         try:
             freq = self.data.freq
-            Z_exp = self.data.Z_exp
-            if freq is None or Z_exp is None:
+            z_exp = self.data.Z_exp
+            if freq is None or z_exp is None or len(freq) == 0:
                 raise ValueError("缺失 EIS 实验数据，无法进行 K-K 检验。")
 
-            data_mode = getattr(self.p, 'data_used', 'Combined Re-Im Data') if self.p else 'Combined Re-Im Data'
-            self.log_msg.emit(f"正在依据当前数据源 [{data_mode}] 执行物理自洽性 K-K 检验...")
+            config = self.config
+            f_min = getattr(config, "f_min", None) if config else None
+            f_max = getattr(config, "f_max", None) if config else None
+            self.log_msg.emit(f"正在执行 Lin-KK 依从性检验（频段 {f_min} ~ {f_max} Hz）...")
 
-            Z_fit = self.data.Z_fit
-            if Z_fit is None:
-                raise ValueError("请先执行 2. Run Global Inversion 获取反演结果后再运行 K-K 检验！")
+            result = lin_kk(freq, z_exp, f_min=f_min, f_max=f_max)
+            self.log_msg.emit(("✅ " if result.is_compliant else "⚠️ ") + result.verdict)
+            if not result.is_compliant:
+                self.log_msg.emit(
+                    "   残差超阈通常意味着数据非因果 / 非线性 / 非稳态，或存在漂移、接线与量程问题。"
+                )
+            self.log_msg.emit(
+                "   说明：Lin-KK 检验的是实虚部之间的内部一致性，不判断物理合理性"
+                "（例如虚部整体反号仍可能通过）。"
+            )
 
-            delta_re = np.real(Z_exp) - np.real(Z_fit)
-            delta_im = np.imag(Z_exp) - np.imag(Z_fit)
-
-            self.log_msg.emit(f"✅ K-K 检验完毕 ({data_mode})。")
-            self.result_ready.emit({
-                'KK_res_re': delta_re,
-                'KK_res_im': delta_im
-            })
+            fit_residual = None
+            if self.data.Z_fit is not None:
+                fit_residual = (
+                    np.real(z_exp) - np.real(self.data.Z_fit),
+                    np.imag(z_exp) - np.imag(self.data.Z_fit),
+                )
+            self.result_ready.emit({"kk": result, "fit_residual": fit_residual})
         except Exception as e:
             self.error.emit(f"K-K 校验计算失败: {str(e)}")
         finally:
-            self.finished.emit()
+            self.work_done.emit()

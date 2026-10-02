@@ -1,0 +1,790 @@
+# DRTexpress 代码审查报告
+
+> 逻辑梳理 · Bug 清单 · 分阶段修改方案 · 扩展建议
+> 审查对象：`D:\experimentaldata\python\DRTexpress`（commit `3d47e38 feat: Multi-peak`，工作区干净）
+> 审查方式：全量逐行阅读 + 在本机用 `D:\anaconda\envs\ml\python.exe` 实际运行引擎/流水线/Qt 事件循环验证
+> 本报告不修改任何源码，只给出结论与补丁级建议
+
+---
+
+## 0. 审查范围与验证方法
+
+### 0.1 覆盖范围
+
+| 文件 | 行数 | 说明 |
+|---|---|---|
+| `main.py` | 137 | 主窗口 + 模块路由 |
+| `core/models.py` | 78 | 参数 dataclass 与数据状态容器 |
+| `core/workers.py` | 455 | 三个 QThread 工作器（反演 / 分峰 / K-K） |
+| `core/math_engine.py` | 325 | 数值核心（A 矩阵、正则、GCV、QP、峰追踪） |
+| `modules/components.py` | 751 | 单谱控制面板 + 绘图面板（含鼠标交互分峰） |
+| `modules/drt_single.py` | 627 | 单谱模块：加载、裁剪、反演、分峰、导出 |
+| `modules/drt_batch.py` | 766 | 批量流水线：预处理、模板挂接、批反演、多谱可视化 |
+| `modules/chi_macro.py` | 567 | CHI 电化学工作站宏脚本生成 |
+| `modules/insitu_gcd.py` | 593 | 原位 GCD-EIS 重构与动力学演变 |
+| `modules/settings.py` | 228 | 主题/字体全局样式引擎 |
+| `convert.py` | 359 | 遗留独立工具（两列互换，**不在主链路**） |
+
+### 0.2 本机实测清单（全部已执行）
+
+1. **依赖检查**：PyQt6 / numpy 2.2.5 / scipy 1.15.3 / sklearn 1.7.2 / qpsolvers 4.11.0 / pandas / matplotlib / openpyxl 全部可用。
+2. **启动冒烟**：offscreen 平台下实例化主窗口并遍历 5 个路由 → `route 0..4 OK`，`clean exit`。
+3. **参数矩阵**：20+ 组合（3 种数据源 × 3 种 CI × 4 种基函数 × 3 种正则 × 2 种导数阶 × ARD/手动 λ × 边缘保护/密度）→ 无异常、无 NaN。
+4. **批处理端到端**：3 个合成谱 → 3 个结果 CSV + `Batch_DRT_Summary_Report.xlsx`，分峰追踪列 `R_Peak_1/2` 与 95% 误差列正确生成。
+5. **崩溃复现**：两个不同长度的 DRT 结果 → 2D Map 视图 → 进程 abort，`EXITCODE=-1073740791`（`0xC0000409`）。
+6. **负值复现**：默认 OSQP 容差下出现 `γ_min = -5.8e-2`、`R_diff_phys = -5.6e-5`；传 `eps_abs=eps_rel=1e-10` 后违反量降至 `-4.8e-13`。
+7. **QThread 信号语义**：子类重新声明 `finished = pyqtSignal()` 后，Qt 自带的 `finished` 自动发射对 Python 连接**彻底失效**（实测 `delivered? False`）。
+8. **性能**：默认密度 0.11 s/谱（260 点，GCV 约 11 次求值）；极限密度 2.2 s/谱（750 点）。**性能不是瓶颈**。
+
+### 0.3 一句话结论
+
+主流程可运行，数值主干（DRT 核、GCV 帽子矩阵迹、ARD 增强、QP 非负约束框架、峰面积积分）**在数学上是正确的**；问题集中在三类：**① 1 个必然复现的整程序崩溃；② 单谱与批量两条数值链路已经漂移（同一数据给出不同结果）；③ 若干"文档承诺但代码没有 / 代码有但会静默编造数据"的信任级缺陷**。
+
+---
+
+## 1. 代码逻辑梳理
+
+### 1.1 总体架构（三层解耦）
+
+```
+main.py  WorkstationPlatform(QMainWindow)
+  ├── 左侧 QComboBox 路由 + QStackedWidget(控制面板) + QTextEdit(全局日志)
+  └── 右侧 QStackedWidget(plot_panel)
+        │  routes = [Single, Batch, ChiMacro, InSitu, Settings]
+        │  按需实例化 + module_cache 缓存（main.py:97-119）
+        ▼
+modules/*  五个业务模块（各自 QWidget，统一暴露 plot_panel 与 log_ready 信号）
+        ▼
+core/*     models(数据容器)  workers(QThread 封装)  math_engine(数值核心)
+```
+
+- **模块契约**：每个模块必须有 `plot_panel`（作为右侧视窗），可选 `log_ready`（日志信号）、`theme_changed`（仅 Settings）。`main.py:109-115` 用 `hasattr` 松耦合检查。
+- **样式下发**：`ModSettings.theme_changed(qss, font, size)` → `main.py:121-126` 全局 `app.setStyleSheet`。
+
+### 1.2 单谱反演链路（`core/workers.py` + `core/math_engine.py`）
+
+```
+drt_single._handle_data_load           解析文本(跳过 #/% 行) → 频率降序 → DRTDataState
+        │
+        ├─ _handle_freq_trim           mask 裁剪(raw_freq) → 覆盖 data_state.freq
+        │
+        ▼
+ControlPanel._emit_params → DRTParameters(dataclass)
+        ▼
+GlobalInversionWorker.run()           ① generate_tau_grid(密度, tau_ext)
+                                      ② build_A_matrix(ω, τ, use_L0/use_C0, use_rbf)
+                                      ③ 构造 L2/TV 罚矩阵 + 边缘权重
+                                      ④ 按数据源拼 A、b（Combined / Re / Im）
+                                      ⑤ auto_find_lambda (GCV, Brent 有界搜索)
+                                      ⑥ H = AᵀA + λL；f = -2Aᵀb (+L1 梯度项)
+                                      ⑦ solve_quadprog(2H, f, lb=0) → μ
+                                      ⑧ 用 scale_factors 逆缩放 → R_inf, L0, C_inv
+                                      ⑨ 重建 Z_fit（再次 build_A_matrix + mu_pure）
+                                      ⑩ CI：KKT 激活集 / Bootstrap 残差 / ARD 后验
+        ▼
+result_ready(dict) → drt_single._handle_inversion_result → PlotPanel.update_plot
+```
+
+**关键公式（已核对正确）**
+
+- 核函数：`A_re = 1/(1+(ωτ)²)·dlnτ`，`A_im = -ωτ/(1+(ωτ)²)·dlnτ`（`math_engine.py:57-58`）
+- 基函数框架：`A_drt = A_raw @ Φ`，`Φ_ij = κ(log τ_i − log τ_j)`，`ε = 2√ln2 / FWHM`（`math_engine.py:43-55`）
+- 寄生元件列：L 列 `ω·(1/ω_max)`，C 列 `(−1/ω)·ω_min`（列预条件缩放，`math_engine.py:64-74`）
+- GCV：`‖A·H⁻¹Aᵀb − b‖² / (N_d − tr(A·H⁻¹Aᵀ))²`（`math_engine.py:89-102`）
+- 峰面积：`R_k = Σ γ_k · dlnτ`（`drt_single.py:433`、`math_engine.py:298`）
+
+### 1.3 批量反演链路（`modules/drt_batch.py` + `math_engine.run_internal_batch_drt`）
+
+```
+Select Raw Files(仅保留文件名以 eis 开头) → parse_sort_key 按 (p/n, 序号) 排序
+        │
+        ├─ Execute Preprocessing  统一清洗 → np.savetxt 两列/三列标准文件
+        ├─ Load Parameters File   *_Parameters.txt → drt_params(dict)
+        │                         否则回退：从单谱模块 UI 实时抓参数（含分峰 τ）
+        ▼
+BatchDRTWorker.run()  (QThread)
+        for 每个 EIS 文件:
+            解析 → run_internal_batch_drt(data, params)
+              = 同一套 A/罚/GCV/QP + 显式有限层 Warburg 列(use_diff) + Pseudo-Voigt 峰追踪
+            → 落盘 {prefix}-{name}.csv (4 列)
+            → 汇总行 R_inf / L0 / C0 / R_diff / λ / R_Peak_i / Tau_Peak_i / *_Err
+        → Batch_DRT_Summary_Report.xlsx
+```
+
+### 1.4 分峰链路
+
+```
+PlotPanel 鼠标交互(拖拽改 μ/amp、滚轮改 σ、右键删、双击加)
+        │  peaks_interacted → ControlPanel.sync_peak_params_from_ui (自动切 Manual Init)
+        ▼
+PeakDeconvWorker.run()
+  初始 μ：Manual 解析字符串 / Auto 用 find_peaks + 线性补齐
+  curve_fit(multi_pseudo_voigt, lnτ, γ, bounds, method='trf')
+  失败 → 回退为初值 p0（仅日志警告，不报错）
+        ▼
+gamma_peaks / gamma_peak_sum / peak_params → 绘图 + 导出 + ECM 看板
+```
+
+### 1.5 导出与模板继承
+
+- 单谱导出 5 个文件（`drt_single.py:367-543`）：`_DRT_Peaks` / `_ECM_Model` / `_KK_Residuals` / `_EIS_Fit` / `_Parameters`。
+- `_Parameters.txt` 是**单谱→批量的唯一契约**，但只写了 `[Core_Parameters]` 的一个子集（见 M3）。
+
+### 1.6 原位映射链路
+
+```
+GCD 分段文件(文件名含 gcd) → parse_sort_key 排序 → 每段累加物理绝对时间 → merged_df
+        │
+        ▼ 方案A: 读 Batch_DRT_Summary_Report.xlsx，按行号 idx % 段数 绑定电压/时间
+          方案B: 读各谱 4 列 CSV，按硬编码 τ 窗口积分拆 R_SEI / R_ct / R_diff
+        ▼
+R_pol / R_ct / R_SEI / R_diff / R_ct_Ratio → 4 种演变视图 + Excel 导出
+```
+
+### 1.7 CHI 宏生成链路
+
+```
+GCD 文件 → 跳变点切分充/放电段（3 处重复实现同一段逻辑）
+        → extract_target_points（3 种采样模式：弧长密度 / 等电压 / 等容量）
+        → generate_macro：先 EIS-OCV，再逐点 "CP 到目标电压 + EIS 测量" 交替写入 .mcr
+```
+
+---
+
+## 2. Bug 清单
+
+### 2.1 🔴 BLOCKER（会导致崩溃或产出不可信数据，必须优先修）
+
+#### B1. 2D Map 视图必然崩溃（整个进程 abort，实测复现）
+
+- **位置**：`modules/drt_batch.py:700-702`
+- **代码**：
+  ```python
+  z_matrix = np.zeros((valid_files_count, len(x_vec)))   # x_vec 取自第一个文件
+  for idx, (_, yv) in enumerate(all_data):
+      z_matrix[idx, :] = yv                              # 长度不一致 → ValueError
+  ```
+- **根因**：每个谱的 τ 网格独立生成，长度 `N_tau = max(int(density*log10(tau_max/tau_min)),100)`（`core/math_engine.py:7-15`）取决于该文件自身的频段。**只要两个谱的频段不同（极常见），行数就不同**。
+- **实测**：`ValueError: could not broadcast input array from shape (160,) into shape (260,)` → `EXITCODE=-1073740791`（`0xC0000409`，abort）。PyQt6 中槽函数未捕获异常会直接 abort 整个程序，用户当场丢失全部未导出结果。
+- **附带静默错误**：即使长度凑巧相等，`X_mesh` 用的是第一个文件的 τ 序列，其余谱的网格与之并不重合 → 等高图横轴错位。
+- **修法（补丁级）**：
+  ```python
+  # 1) 先构造公共 log-τ 网格，再把每条曲线插值上去
+  log_grid = np.unique(np.concatenate([np.log10(xv) for xv, _ in all_data]))
+  if len(log_grid) > 2000:                      # 防爆：过密时降采样
+      log_grid = np.linspace(log_grid.min(), log_grid.max(), 2000)
+  z_matrix = np.array([np.interp(log_grid, np.log10(xv), yv) for xv, yv in all_data])
+  X_mesh, Y_mesh = np.meshgrid(10**log_grid, np.arange(len(all_data)))
+  self.ax.contourf(X_mesh, Y_mesh, z_matrix, levels=100, cmap=cmap_key)
+  self.ax.set_xscale('log')
+  ```
+  同时在 `_render_current_view` 外层加 `try/except`，并在 `main.py` 安装全局兜底（`sys.excepthook` + 包装 `QApplication.notify`），保证**任何槽异常只弹错误框，绝不 abort 进程**。
+
+#### B2. 批处理出错后"Execute Batch DRT Pipeline"按钮永久禁用
+
+- **位置**：`modules/drt_batch.py:85-167`（`run()` 无 `finally`）、`modules/drt_batch.py:746`（进入时禁用）、`modules/drt_batch.py:759`（唯一恢复点）
+- **触发**：任何中途异常，最现实的是**汇总 xlsx 正被 Excel 打开** → `drt_batch.py:162` `to_excel` 抛 `PermissionError` → 只发 `error` 信号 → `_on_batch_drt_finished` 永不执行 → 按钮再也回不来，只能重启程序。
+- **根因（实测确认）**：worker 重新声明了与 QThread 同名的信号：
+  ```python
+  class BaseWorker(QThread):        finished = pyqtSignal()          # core/workers.py:34
+  class BatchDRTWorker(QThread):    finished = pyqtSignal(int, str)  # modules/drt_batch.py:75
+  ```
+  实测：**重新声明后 Qt 自带的 `finished` 自动发射对 Python 侧连接彻底失效**（`delivered? False`）。现在"能用"纯粹因为每个 worker 都在 `finally` 里手动补发——靠约定支撑，任何提前 return 就退化成 B2。
+- **修法**：
+  ```python
+  class BatchDRTWorker(QThread):
+      progress = pyqtSignal(int, int, str)
+      work_done = pyqtSignal(int, str)      # 改名，不遮蔽 QThread.finished
+      error = pyqtSignal(str)
+      def run(self):
+          try:
+              ...
+              self.work_done.emit(success_count, summary_path)
+          except Exception as e:
+              self.error.emit(f"流水线终止错误: {e}")
+          finally:
+              self.work_done.emit(locals().get('success_count', 0), '')   # 必定补发
+  ```
+  并让 `_on_batch_drt_finished` 无条件 `setEnabled(True)`；`core/workers.py` 的 `BaseWorker.finished` 同样改名（统一为 `work_done`）。
+
+#### B3. 结果表与图中会写入**编造的阻抗数值**
+
+- **位置**：`modules/insitu_gcd.py:296-297`
+- **代码**：
+  ```python
+  else:
+      r_pol = 1.0; r_ct = 0.5; r_sei = 0.2; r_diff = 0.3
+  ```
+- **场景**：汇总表存在但**没有分峰列**（批处理时未挂接分峰模板，FAQ Q3 描述的情形）→ 不报错，而是塞入一组看似合理的占位阻抗，随后照常画图、照常导出 Excel（`insitu_gcd.py:586-588`）。使用者无法从输出上分辨真假，属于科研数据不可接受的行为。
+- **修法**：改为 `np.nan`，并在 `_refresh_plot` 中检测到 NaN 时于图上打红字"未检测到分峰结果，动力学阻抗不可用"；导出前若仍含 NaN 则给出明确提示。
+
+### 2.2 🟠 MAJOR（结果错误、误导或功能静默失效）
+
+#### M1. 原位映射靠"行号取模"，对不上就静默错配
+- **位置**：`modules/insitu_gcd.py:284`、`modules/insitu_gcd.py:348`
+- **代码**：`ref_seg = seg_groups.iloc[idx % len(seg_groups)]`
+- **后果**：DRT 结果第 idx 行 ↔ GCD 第 `idx % N` 段。汇总表行数与 GCD 段数一旦不等（有文件被静默跳过时必然发生，见 M8），电压/时间张冠李戴，充放电标注也可能互换。
+- **修法**：用 `parse_sort_key(Filename)` 解析出的 `(p/n, 序号)` 做真正的键连接；对不上的行显式报错并列出。
+
+#### M2. "哪个峰是 R_ct、哪个是 R_SEI"被硬编码
+- **位置**：`modules/insitu_gcd.py:293-295`（方案 A：`peak_columns[1]`→R_ct、`peak_columns[0]`→R_SEI）、`modules/insitu_gcd.py:344-346`（方案 B：写死 `τ < 5e-3` 为 SEI、`5e-3~2.0` 为 R_ct、`≥2` 为扩散）
+- **后果**：峰→物理量的映射随体系变化，代码既无依据也不可调，却直接影响 R_ct/R_pol 演化结论。
+- **修法**：映射做成可配置（τ 窗口或按 τ 排序指定），并把映射规则写入导出文件，保证可追溯。
+
+#### M3. 单谱与批量用**不同的物理模型**（实测数值不同）
+- **位置**：单谱 `core/workers.py:61-64`（`build_A_matrix` 未传 `use_diff` → 默认 `False`）；批量 `modules/drt_batch.py:432,477`（永远 `'Use_Diff_Model': True`）→ `core/math_engine.py:151`
+- **实测**（同一份合成数据，Rs=10，总阻抗 262 Ω）：
+  ```
+  Use_Diff_Model=True  -> R_inf = 3.5711
+  Use_Diff_Model=False -> R_inf = 4.0367
+  ```
+- **加重**：单谱导出的 `*_Parameters.txt`（`modules/drt_single.py:484-512`）**不含** `Use_Diff_Model` / `Tau_Diff`，因此 README 承诺的"批量继承单谱物理模型"在这一点上无法实现。
+- **修法**：统一为一个带版本号的参数 schema（见 T2.1），模板缺字段时显式报错而非静默取默认。
+
+#### M4. "TV Regularization" 不是全变分
+- **位置**：`core/math_engine.py:202-208`、`core/workers.py:86-95`
+- **事实**：`L_tv_penalty = L_tv_coreᵀ @ L_tv_core` 是**一阶差分矩阵的二次型**，全流程没有任何 L1 项，本质是"一阶 Tikhonov 平滑"。自证：当 `Deriv_Order = 1st-order` 时 `L_core` 与 `L_tv_core` 是同一矩阵，`L_drt_penalty ≡ L2_penalty`。实测逐位相同：
+  ```
+  Standard L2       | 1st-order  R_inf=2.942  gmax=97.393
+  TV Regularization | 1st-order  R_inf=2.942  gmax=97.393
+  ```
+- **修法**：二选一——对 `D1·γ` 施加真正的 L1（IRLS / ADMM / cvxpy），或把选项改名为 `1st-order Tikhonov` 并在文档说明与 L2 的关系。
+
+#### M5. 基函数框架下罚项施加在"系数"上，且导出的 γ 其实是 θ
+- **位置**：`core/math_engine.py:52-55`（`A_re_drt = A_re_raw @ Φ`）、`core/math_engine.py:233-234`（罚矩阵作用于同一块）、`core/math_engine.py:248`（θ 直接作为 γ 返回）、`modules/drt_batch.py:130`（以 `Gamma_Ohm` 之名落盘）
+- **后果**：①平滑先验打在了系数空间而非物理分布空间；②导出的"γ"不是弛豫时间分布本身。
+- **修法**：罚项改用 `L·Φ`（等价于对 γ 求差分）；返回前做 `gamma = Φ @ theta`。
+
+#### M6. "K-K 检验"实际只是"实验 − 拟合"残差
+- **位置**：`core/workers.py:444-451`
+- **后果**：只能反映模型失配，**无法**验证因果性/线性/稳态性，而 README 与说明书都声称能。
+- **修法**：接入 Lin-KK（用一串 RC 做合规模型拟合后看残差，改动量很小），或把按钮/图例/导出列名统一改为 `Fit Residuals`。
+
+#### M7. 频段裁剪可能被静默忽略，或静默丢点
+- **位置**：`core/math_engine.py:162-167`
+  ```python
+  mask = (freq >= f_min) & (freq <= f_max)
+  if np.sum(mask) >= 5:      # 少于 5 点 → 静默完全不裁剪
+  ```
+- **附加**：单谱面板门槛是 10 点（`modules/drt_single.py:267`），两处不一致；`f_min` 的 spinbox 下限为 1e-5 Hz（`modules/components.py:98`），更低频数据会被 clamp 后静默丢点。
+- **修法**：点数不足时抛出明确错误；日志中写明裁剪前后点数。
+
+#### M8. 批处理多处静默跳过文件且无清单
+- **位置**：`modules/drt_batch.py:116-117`（<5 行 `continue`）、`566`（解析失败不保存）、`629/644`（裸 `except: continue`）
+- **后果**：用户只知道"成功 N 个"，不知道少了谁、为什么少——正是 M1 错配的温床。
+- **修法**：收集 `skipped: [(filename, reason)]`，结束时弹窗 + 写入汇总表附页。
+
+#### M9. 文档承诺的功能在代码中不存在
+- **文档**：README「原位 GCD」章节与说明书第 3 模块：活性物质质量 `Active Mass (mg)`、`Manual Current (A)`（0 时自动从文件头解析）、SOC、`Impedance Evolution vs. Capacity (0 → Q_max → 0)`。
+- **代码**：`modules/insitu_gcd.py:46-107` 无任何质量/电流输入控件；`133-137` 横轴仅 Voltage/Time；`194-215` 的 `_read_chi_gcd_file` 从不解析 `Current (A) = ...`（且 `is_data_section` 赋值后从未使用，是死代码）。
+- **修法**：补齐功能（推荐，容量轴对电池用户价值最高），或把文档删到与代码一致。
+
+#### M10. CHI 宏可能写出非法/无效指令
+- **位置**：`modules/chi_macro.py:496-516`
+- **问题**：
+  1. `nV = max(El, min(Eh, V_lst[k]))` 后写 `eh: nV / el: El`，当目标电压被剪到 `El` 时出现 **`eh == el`**，CHI 要求 `eh > el` → 宏报错或行为未定义；
+  2. `chi_macro.py:362-375` 目标电压不可达时把采样点一律夹到 `S[-1]`/`S[0]` → **几十个 CP 步挤在同一电压上**（重复点），而非提示区间无效；
+  3. Ic/Ia 默认 0.0（`chi_macro.py:160-170`），忘填就生成 `ic: 0` 的 CP 指令且无任何校验；
+  4. `folder` 默认写死 `C:/Users/Default/Desktop`（`chi_macro.py:32,554`），在他人机器上必然不存在。
+- **修法**：导出前断言 `eh > el + ε`；不可达目标报错而非夹取；Ic/Ia 为 0 时阻止导出并提示；`folder` 改为用户选择并记忆。
+
+#### M11. OSQP 非负约束只是"大约"满足，输出里出现负 γ / 负 R_diff
+- **位置**：`core/math_engine.py:108-125`（`lb=0`，未设容差）
+- **实测**：Basis Functions 模式 `γ_min = -2.90e-2`；批处理汇总 `R_diff_phys_Ohm = -0.000056`。
+- **修法**：`solve_qp(..., solver="osqp", eps_abs=1e-10, eps_rel=1e-10)`（实测可把违反量压到 `-4.8e-13`），或对负值做"阈内截断 + warning"，绝不让物理上不可能的值进导出表。
+
+### 2.3 🟡 MINOR（工程卫生与体验）
+
+| 项 | 位置 | 说明 | 建议 |
+|---|---|---|---|
+| 死代码 | `core/../components.py:384-409` | `get_all_params_dict` 从未被调用 | 删除 |
+| 死代码 | `components.py:429-432` | `ControlPanel.log()` 从未被调用 → 单谱面板 `txt_log` 永远停在 "Platform initialized"，真实日志都在左侧主日志 | 删除该控件或接入 `log_ready` |
+| 无效控件 | `basis_auto` / `Basis_Auto` | "Auto Basis" 只被搬运，`workers.py` 只读 `basis_type/rbf_shape/rbf_val`，从未参与计算 | 实现自动选 ε，或删除 |
+| 死字段 | `core/models.py:19` | `bayes_iter` 从未使用 | 删除 |
+| 孤儿程序 | `convert.py` | 自带 `QMainWindow` + `__main__`，全仓无人 import（两列互换工具）；其 `336-340` 只按空白切分，喂逗号分隔文件会写出**空文件却弹"成功"**；`332-335` 先以写模式打开输出再解析，失败会留下截断文件；`output_filename` 未清洗即可越目录写文件 | 移入 `tools/` 或删除 |
+| 重复实现 | `chi_macro.py:275/383/527` | 同一段"跳变点切分"逻辑抄了三份 | 抽 `split_charge_discharge()` |
+| 重复实现 | `core/workers.py:46-309` vs `core/math_engine.py:137-325` | 两个反演引擎约 120 行同构代码（A 矩阵/罚/GCV/QP/峰追踪），**已漂移**（M3、CI 支持不同） | 合并为单一纯函数（T2.2） |
+| 名不副实 | `modules/drt_batch.py:242` | 分组标题写 "Confidence Fit"，但批处理不算任何 CI | 补 CI 或改标题 |
+| 静默兜底 | `core/workers.py:346` | 手动 τ 字符串非法时静默回退自动找峰（用户以为给了初值） | 明确告警 |
+| 峰不过滤 | `core/workers.py:395-403` | 实测 `num_peaks=5` 会拟合出 τ≈1503 s、面积 0.0 的垃圾峰，仍进入 ECM 看板与导出 | 按面积占比过滤 + 输出 R²/AIC |
+| 归一化口径 | `components.py:689-692`、`drt_single.py:449-451` | 实/虚部残差都用 `\|Z\|` 归一化 | 分别用 `\|Z'\|`、`\|Z''\|` |
+| 数值噪声 | `core/math_engine.py:80` | 高频 `tanh` 溢出告警（值有限，已验） | `np.real(s)` 先 clip |
+| 路径依赖 | `drt_batch.py:202,246` 等 `os.getcwd()` | 默认目录随启动位置变化 | 用脚本目录/用户文档目录 |
+| 解析健壮性 | `drt_batch.py:619,640` | `delimiter=',' if .csv else None`：制表符分隔的 `.csv` 解析失败后静默丢曲线 | 统一下 `core/io.py` |
+| 导入风格 | `convert.py:217` | 函数内 `import QTabWidget`；全文 2 空格缩进 | 统一 4 空格 + 顶部导入 |
+| 仓库卫生 | `.git` | 提交里含 `__pycache__/*.pyc`，且无 `.gitignore` | 加 `.gitignore` |
+
+### 2.4 结构性判断
+
+1. **参数有两套并存的表示**：单谱用 `DRTParameters` dataclass，批量用 `dict`，两者字段集不同（前者有 `ci_method`，后者有 `Use_Diff_Model`）。**所有跨模块漂移（M3）都源自这里**。
+2. **数值核心有两份实现**，且已分叉。
+3. **文档与代码脱节**（M9 及 FAQ 中若干描述），使用者按文档操作会找不到入口。
+4. **错误处理策略不统一**：`BaseWorker` 有 `finally` 补发，`BatchDRTWorker` 没有；有的地方弹 `QMessageBox`，有的只写日志，有的裸 `except: continue`。
+
+---
+
+## 3. 修改意见（分阶段）
+
+### 阶段一：止血（1–2 天，只碰正确性与安全）
+
+| 编号 | 任务 | 涉及位置 | 验收标准 |
+|---|---|---|---|
+| T1.1 | 修 B1：公共 τ 网格 + `np.interp`；槽函数加 `try/except`；`main.py` 装全局异常兜底 | `drt_batch.py:697-715`、`main.py` | 用两个不同长度结果打开 2D Map 不崩、横轴对齐；任意槽异常只弹框不 abort |
+| T1.2 | 修 B2：自定义信号改名（`work_done`），`run()` 加 `finally` 必发完成；按钮 re-enable 与导出解耦 | `drt_batch.py:70-167,759-766`、`core/workers.py:33-36` | 导出 xlsx 时故意占用文件 → 报错后按钮**仍可再点** |
+| T1.3 | 修 B3：占位阻抗改 `NaN` + 显著告警 | `insitu_gcd.py:296-297` | 无分峰列的汇总表 → 图/表中不出现 0.5/0.2/0.3 |
+| T1.4 | M7：裁剪后点数不足改显式报错；UI 与引擎共用同一阈值常量 | `math_engine.py:162-167`、`drt_single.py:267` | 设一个荒谬频段 → 明确报错，而非静默用全频段 |
+| T1.5 | M8：输出 skipped 清单（文件 + 原因），写入日志与汇总表附页 | `drt_batch.py:96-167`、`535-575` | 放入 1 个 <5 行的坏文件 → 汇总里能查到被跳过原因 |
+| T1.6 | M11：传 OSQP 容差；负值截断 + warning | `math_engine.py:108-125` | 参数矩阵测试中 `γ_min >= 0`（或 ≥ −1e-9） |
+
+### 阶段二：单一数据源与科学正确性（约 1 周）
+
+**T2.1（最高优先级重构）参数统一**
+把 `DRTParameters` 与批处理 dict 合并为**一个带版本号的 schema**：
+
+```python
+# core/config.py
+@dataclass
+class DRTConfig:
+    SCHEMA_VERSION = 2
+    # ... 全部字段（含 use_diff / tau_diff / ci_method / peak_* ）
+    def validate(self) -> list[str]: ...          # 返回问题列表，非空即拒绝运行
+    def to_text(self) -> str: ...                 # 写出 *_Parameters.txt（带 Schema_Version）
+    @classmethod
+    def from_text(cls, path) -> "DRTConfig": ...  # 缺字段 → 抛错并列出缺哪些
+```
+
+- `*_Parameters.txt` 加 `Schema_Version`，旧模板（无该字段）走显式迁移或拒绝。
+- 批处理不再"猜默认值"，缺字段即报错。
+
+**T2.2 反演引擎去重**
+抽出纯函数 `core/inversion.py: invert(data: np.ndarray, cfg: DRTConfig) -> DRTResult`（含 `freq, gamma, gamma_lower/upper, R_inf, L0, C0, R_diff, lam, gamma_peaks…`）。`GlobalInversionWorker` 只负责线程/信号，批处理只负责循环/落盘。
+**验收：同一份数据经单谱与批量两条路径，`gamma` 与 `R_inf` 逐位一致（写成测试）。** 顺带给批处理补上 CI（现在标题写 Confidence Fit 却没算）。
+
+**T2.3** 真 TV 或改名（M4）；**T2.4** 基函数罚项改 `L·Φ`、返回前 `γ = Φθ`（M5）；**T2.5** 接 Lin-KK 或改名 + 输出 R²/残差 RMS/λ 到日志与导出（M6）；**T2.6** 原位模块改键连接 + 峰归属可配置 + 补齐容量/质量/电流轴（M1/M2/M9）；**T2.7** 宏生成加校验（M10）。
+
+### 阶段三：工程化（1–2 周）
+
+- **T3.1 测试**（把本次验证固化为 `pytest`）：
+  1. 合成双 RC 反演数值金标（τ、R 与误差带），
+  2. 参数矩阵（3 数据源 × L0/C0 × 正则 × 基函数 × CI）不崩不产 NaN，
+  3. 批处理端到端（临时目录 → CSV + xlsx 字段断言），
+  4. 原位键连接单测（含"汇总行数 ≠ GCD 段数"用例），
+  5. Qt 冒烟（offscreen 实例化全部模块 + 遍历视图下拉框，可捕获 B1 这类槽异常）。
+- **T3.2 打包与卫生**：`pyproject.toml` + `requirements.txt`（PyQt6/numpy/scipy/scikit-learn/qpsolvers/pandas/matplotlib/openpyxl）、`.gitignore`（清 `__pycache__`）、删除死代码（§2.3）、`convert.py` 移入 `tools/`。
+- **T3.3 统一 I/O**：`core/io.py` 提供 `read_eis(path)` / `read_gcd(path)`，支持 CHI/BioLogic/Gamry/Autolab 表头、**自动判定 Z'' 符号约定**（现在完全靠用户保证为负）、编码回退（GBK）、列名映射、异常行报告；同时消掉三处重复解析。
+- **T3.4 长任务体验**：批量与重采样放 `QThreadPool`/进程池，支持取消、进度、失败重试；写 Excel 前先探测文件占用。
+
+---
+
+## 4. 扩展意见
+
+### 4.1 科学能力
+1. **不确定度优先**：把 ARD/层次贝叶斯做成主路径（每个 τ 点一个精度超参），CI 用后验采样（NUTS）或 wild bootstrap 取代现在的 15 次残差重采样；对每个峰输出"面积 ± 95% CI + 是否可辨识"，直接消灭"面积 0 的假峰"。
+2. **峰模型物理化**：用 ZARC / Cole-Cole（R‖CPE）替代纯经验的伪 Voigt；或用 AIC/BIC 做峰数选择，避免"输入峰数=输出峰数"的自证式分峰。
+3. **真正的 K-K 与线性度检验**：Lin-KK 残差 + 扰动幅值线性度检查，输出合规性结论而非一张残差图。
+4. **频段外推与一致性**：同一数据不同裁剪范围的反演结果对比（稳定性诊断）。
+5. **单位与归一化**：支持 Ω·cm²、F/g、mAh/g（电池用户刚需），在导出中带单位列。
+
+### 4.2 数据资产与流水线
+6. **分层 λ**：全体共享先验 + 个体偏差，批量结果族内可比。
+7. **逐谱质量评分**：残差 RMS、λ 异常、峰数突变、R_inf 漂移自动标红；异常谱隔离而非混入汇总。
+8. **Session 目录**：一次实验一个目录（配置快照 + git hash + 环境 + 原始/中间/结果），保证可复现。
+9. **长表导出**：原位结果导出 `(point_id, stage, V, Q, t, R_inf, R_ct, …, γ(τ) 全谱)` 长表，可直接喂给数据库/ML。
+10. **多循环支持**：GCD/EIS 按循环号分组，输出"循环数 × 阻抗分量"矩阵与 dQ/dV 联合图。
+
+### 4.3 交互与可视化
+11. **参数预设**：把 README 的两条准则（离散正则化关闭 L0/C0、高斯基开启 L0/C0）做成官方模板一键切换，并在不匹配时给出**合规性检查提示**（现在只写在文档里，靠人记）。
+12. **矢量导出**：SVG / 300 dpi PNG / Origin 友好列名一键导出。
+13. **分峰编辑可撤销**（Ctrl+Z / 重置为拟合结果），并把当前峰表做成可编辑表格与鼠标操作双向同步。
+14. **2D/Ridge 视图增加"只显示选中谱段"筛选**，避免上百条曲线糊成一团。
+
+### 4.4 平台化
+15. **批处理并行化**：多进程按文件并行（当前单线程 0.11 s/谱，100 谱约 11 s；若要跑上千谱再考虑，**优先级低于正确性**）。
+16. **插件式数据源**：把"读文件 → (f, Z', Z'')"做成可注册 reader；`convert.py` 的列操作需求以 reader 插件形式回归。
+17. **命令行/无头模式**：`drtcli invert --config x.txt --in data.csv --out r.csv`，便于批量脚本与 CI 回归。
+18. **结果可追溯**：每个导出文件头写入工具版本、git hash、schema 版本、λ、参数全量快照。
+
+---
+
+## 5. 已确认正确，建议不要改
+
+1. **DRT 核与标度**：`1/(1+(ωτ)²)`、`−ωτ/(1+(ωτ)²)`、`dlnτ` 定标、`R_k = ∫γ dlnτ` 全部正确。合成双 RC 数据（真值 τ=6e-4 / 1.5e-2 s，R=60 / 150 Ω）反演得到 τ≈1.1e-3 / 1.6e-2 s，R≈75.8 / 141 Ω，峰位与量级对得回来。
+2. **GCV 帽子矩阵迹公式**（`math_engine.py:96-100`）写法正确；Brent 有界搜索约 11 次求值，开销可接受。
+3. **ARD 增强矩阵**：`chol(P).T` 作先验行、`scale_Z` 往返缩放均正确（`workers.py:156-171`）。
+4. **三种数据源的列裁剪与 `scale_factors` 逆缩放**：20+ 组合（含 L0+C0、四种基函数、三种正则、两种导数阶、ARD、Bootstrap、KKT）全部无异常、无 NaN、`Z_fit` 重建自洽。
+5. **Qt 装配与线程用法**：offscreen 下 5 个模块全部实例化成功；信号/槽签名对得上；`QThread` 显式 emit 模式可用（只是应改名，见 B2）。
+6. **批处理端到端**：3 个合成谱 → 3 个结果 CSV + 汇总 xlsx，分峰追踪与 95% 误差列正确。
+7. **性能**：默认密度 0.11 s/谱；极限密度 2.2 s/谱。**不要**把性能优化排在正确性之前。
+
+---
+
+## 6. 附录：复现命令
+
+```powershell
+# 0) 启动并观察退出码（正常关闭 vs 崩溃一眼可辨）
+& D:\anaconda\envs\ml\python.exe d:/experimentaldata/python/DRTexpress/main.py; "EXITCODE=$LASTEXITCODE"
+#   崩溃时会看到 EXITCODE=-1073740791 (0xC0000409) + stderr 的 Python traceback
+
+# 1) 启动冒烟（offscreen，遍历 5 个模块）
+$env:QT_QPA_PLATFORM='offscreen'
+& D:\anaconda\envs\ml\python.exe -c "import sys; from PyQt6.QtWidgets import QApplication; import main as m; app=QApplication(sys.argv); w=m.WorkstationPlatform(); w.show(); [w._handle_navigation(i) for i in range(len(w.routes))]; print('routes OK'); app.processEvents()"
+
+# 2) B1 崩溃复现：把两个不同行数的 DRT 结果 CSV 放进同一目录，
+#    在批量模块把 Display View 设为 'DRT Results Overlay'、Render Style 设为 '2D Map'
+#    → ValueError: could not broadcast ... + 进程 abort
+
+# 3) M11 负值复现
+& D:\anaconda\envs\ml\python.exe -c "import numpy as np, core.math_engine as eng; ...(见报告 M11 参数)..."
+
+# 4) 信号遮蔽语义验证
+& D:\anaconda\envs\ml\python.exe -c "from PyQt6.QtCore import QThread, pyqtSignal; ..."   # delivered? False
+```
+
+---
+
+# 7. 阶段一执行记录（已实施）
+
+实施方式：测试驱动（先写失败的测试 → 最小实现 → 全绿），测试缝只取应用公开边界；
+每项均可复现。全套 23 项测试通过。
+
+```powershell
+cd D:\experimentaldata\python\DRTexpress
+& D:\anaconda\envs\ml\python.exe -m pytest        # 23 passed
+```
+
+> 本机注意：`tempfile.mkdtemp()` 创建的目录在此工作区连创建者都无法访问，
+> 因此测试基建弃用了 pytest 的 `tmp_path`（`pytest.ini` 中 `-p no:tmpdir`），
+> 改用 `conftest.py` 的 `tmp_workdir` 夹具（`os.makedirs` 默认权限，正常）。
+
+## 7.1 交付物
+
+| 类型 | 文件 |
+|---|---|
+| 新增测试基建 | `pytest.ini`、`conftest.py`、`.gitignore` |
+| 新增测试 | `tests/test_batch_render.py`、`tests/test_app_safety_net.py`、`tests/test_worker_lifecycle.py`、`tests/test_batch_skipped.py`、`tests/test_insitu_link.py`、`tests/test_freq_band.py`、`tests/test_qp_nonneg.py`、`tests/test_end_to_end.py` |
+| 修改源码 | `main.py`、`core/workers.py`、`core/math_engine.py`、`modules/drt_batch.py`、`modules/drt_single.py`、`modules/insitu_gcd.py` |
+
+## 7.2 逐项结果
+
+| 编号 | 状态 | 落点 | 覆盖测试 |
+|---|---|---|---|
+| T1.1 | ✅ | 新增 `build_common_grid()`（公共 log-τ 网格 + 逐条插值 + **范围外置 NaN**，不外推假平台）；`_render_current_view` 改为"槽入口 try/except + 实现体"；`main.SafeApplication` 用 `sys.excepthook` 兜底并接入平台日志 | `test_2d_map_renders_when_spectra_have_different_grid_lengths`、`test_common_grid_aligns_curves_from_different_grids`、`test_common_grid_handles_descending_frequency_axis`、`test_render_failure_is_caught_and_shown_instead_of_crashing`、`test_exception_in_slot_does_not_kill_the_process` |
+| T1.2 | ✅ | `BaseWorker.finished` → `work_done`；`BatchDRTWorker.finished` → `work_done(int, str, list)`；`run()` 加 `finally` 唯一完成出口；UI 侧接 `work_done`，另接 QThread 内建 `finished` 作兜底 | `test_batch_worker_reports_completion_when_output_dir_is_invalid`、`..._when_summary_write_fails`、`test_worker_does_not_shadow_qt_thread_finished`、`test_batch_button_recovers_even_if_worker_forgets_to_emit` |
+| T1.3 | ✅ | 缺失分峰列 → 动力学列一律 `NaN` + 告警；`_kinetic_data_is_available()`；两个动力学视图给出英文画布提示；导出时二次告警 | `test_missing_peak_columns_produce_nan_instead_of_fabricated_values`、`test_kinetic_views_explain_missing_data_instead_of_drawing_nothing`、`test_export_warns_when_kinetic_data_is_unavailable` |
+| T1.4 | ✅ | 新增共用常量 `MIN_FREQ_POINTS = 10`（UI 与引擎同源）；点数不足改为抛 `ValueError`；返回值新增 `n_points_used / n_points_dropped`，并写入汇总表 `Points_Used / Points_Dropped` 列 | `test_band_leaving_too_few_points_raises_instead_of_silently_ignoring`、`test_band_trimming_reports_how_many_points_were_used_and_dropped`、`test_batch_summary_records_point_counts` |
+| T1.5 | ✅ | 跳过文件收集 `(文件名, 原因)`，随完成信号上报、写进汇总表 `Skipped` 页，UI 汇总提示附带跳过数 | `test_skipped_files_are_reported_with_reasons` |
+| T1.6 | ✅ | `solve_quadprog` 传 `eps_abs=eps_rel=1e-10` 并统一 `_clip_non_negative()` 截断（两条求解路径都过）；超阈告警 | `test_solve_quadprog_returns_strictly_non_negative_solution`、`..._with_leading_base_columns`、`test_inversion_gamma_is_non_negative_and_still_fits` |
+| 跨模块 | ✅ | 批处理 → 汇总表 → 原位挂接全链路回归（钉住 sheet 结构契约） | `test_batch_to_insitu_pipeline_produces_real_kinetic_values` |
+
+## 7.3 执行中测试新挖出的缺陷（原报告未列，已一并修复）
+
+1. **单个谱选 2D Map 必崩**：`contourf` 要求 z 至少 (2,2)，单谱时抛
+   `TypeError: Input z must be at least a (2, 2) shaped array`，在 GUI 里同样 abort。
+   现改为画布提示"至少需要 2 个谱"。
+   覆盖：`test_2d_map_with_single_spectrum_shows_hint_instead_of_raising`
+2. **`os.path.exists()` 对目录也为真**：汇总表路径若被同名目录占住，原判断会误报"已完成"。
+   改为 `os.path.isfile()`。
+   覆盖：`test_batch_worker_reports_completion_when_summary_write_fails`
+3. **画布中文缺字**：matplotlib 默认字体无 CJK 字形，中文提示会显示成方框；
+   新增的画布提示统一用英文，中文只出现在 GUI 日志控件里。
+
+## 7.4 与原计划的差异
+
+- T1.2 额外增加了"QThread 内建 `finished` 兜底"（原计划只有 `finally` 必发）：
+  这是对 B2 的纵深防御——即使将来某个 worker 忘记发 `work_done`，按钮也不会锁死。
+- T1.4 采用**单一阈值 10**（原 UI 值）而非保留两个不同阈值：批处理中裁剪后不足 10 点的
+  文件现在会被明确跳过并记录原因，而不是静默改用全频段。
+- T1.5 把汇总表首页显式命名为 `DRT_Summary`（原位模块按首页读取，已回归验证）。
+
+## 7.5 未完成 / 待确认
+
+- 阶段二（T2.1–T2.7）尚未开始：参数 schema 统一、引擎去重、真 TV、基函数罚项、Lin-KK、原位键连接等。
+- 本机有 5 个因文件权限而无法删除的残留目录（详见 §7.6），需要完全权限才能清理。
+
+## 7.6 本机文件权限问题（与代码无关，但影响工作区整洁）
+
+执行测试期间创建了 5 个目录，随后连创建它的进程都无法列出/删除：
+
+```
+.pytest_tmp   .pytest_tmp2   pytest-cache-files-2zfdp8yv   pytest-cache-files-f28etq92   _probe_py_bdgmbry3
+```
+
+- 已按官方流程运行诊断脚本（`D:\experimentaldata\python\DRTexpress_acl_recovery\acl-report-36bbbf479acb4321bb8e00bc1dd33010.jsonl`），
+  结论 `NOT_THIS_CLASS` / `nextAction=stop`：**该问题不属于该脚本能修的类别，因此未做任何权限改动**
+  （无回滚、无恢复命令）。
+- 现状：工作区权限本身正常（脚本确认 `WRITE_DAC/WRITE_OWNER` 均可用），
+  问题出在 `mkdir(0o700)` 生成的目录上；测试已全部绕开该路径，不影响功能与测试。
+- 清理这 5 个目录需要把会话临时切到**完全权限**（full access）后执行删除。
+
+---
+
+# 8. 阶段二执行记录（T2.1 / T2.2 已完成）
+
+## 8.1 交付物
+
+| 类型 | 文件 |
+|---|---|
+| 新增（参数唯一来源） | `core/config.py`：`DRTConfig` + `SCHEMA_VERSION` + `ConfigError`，一张 `_FIELDS` 表驱动序列化/解析/校验 |
+| 新增（唯一引擎） | `core/inversion.py`：`invert(freq, z_exp, config) -> DRTResult`（含 CI、分峰追踪、拟合质量诊断） |
+| 删除 | `core/math_engine.run_internal_batch_drt`（203 行重复实现）、`core/math_engine.solve_quadprog`（脆弱回退）、`core/models.DRTParameters`（第二套默认值）、`ControlPanel.get_all_params_dict` 与无效的 "Auto Basis" 勾选框 |
+| 重接 | `core/workers.py`（`GlobalInversionWorker` 由 ~260 行瘦身为 41 行，只负责线程与信号）、`modules/drt_batch.py`、`modules/drt_single.py`、`modules/components.py`（新增 `get_config()`、新增显式扩散开关 `cb_diff`） |
+| 新增测试 | `tests/test_config.py`（19）、`tests/test_inversion.py`（18）、`tests/test_config_plumbing.py`（4），并扩充 `tests/test_qp_nonneg.py` |
+
+配套：`*_Parameters.txt` 现在由 `DRTConfig.to_text()` 统一生成，带 `Schema_Version = 2` 与**全部模型字段**；
+批量载入走 `DRTConfig.from_file()`，旧模板/缺字段/拼错键/非法值一律抛 `ConfigError` 并弹窗，不再静默取默认。
+
+## 8.2 验收结果
+
+| 编号 | 状态 | 验收标准 | 证据 |
+|---|---|---|---|
+| T2.1 | ✅ | 模板往返不丢字段；旧模板被拒绝 | `tests/test_config.py` 19 项；`test_batch_loader_rejects_a_legacy_template` |
+| T2.2 | ✅ | **同一数据 + 同一配置，单谱与批量逐位一致** | `tests/test_inversion.py::test_single_and_batch_paths_agree_exactly`（11 组配置，比较 `np.array_equal(gamma)`，`R_inf`/`lam` 绝对相等） |
+| T2.3–T2.7 | ⏳ | 见第 3 节 | 待实施 |
+
+阶段二前的实测差异：同一份合成谱，单谱路径 `R_inf = 4.04 Ω`、批量路径 `R_inf = 3.57 Ω`（模型开关不同）；
+现在两条路径共用 `invert()`，差异为 0。
+
+## 8.3 ⚠️ 重要更正：之前"数值主干正确"的结论需要修正
+
+第 5 节曾写"DRT 核、GCV、QP 非负框架在数学上是正确的"。数学推导确实正确，但**求解环节是坏的**：
+给引擎加上拟合优度诊断后，干净合成数据（真值 Rs=10、R1=60/τ=6e-4、R2=200/τ=2e-2、无噪声）出现
+
+```
+invert  : r2 = 0.4281   rms = 88.849 Ω     ← 旧实现（OSQP 默认容差 + eigh 回退）
+```
+
+逐层定位（全部可复现）：
+
+| 步骤 | 结论 |
+|---|---|
+| 无约束最小二乘（忽略非负约束） | rms = **0.0074 Ω** → 模型完全能拟合，问题在求解器 |
+| 增广设计 + NNLS（正确目标函数） | rms = **0.11 Ω** → 有可靠参考解 |
+| `cond(H)` | **3.3e11** → 严重病态 |
+| 旧实现路径 | 收紧容差后 OSQP 返回 `None` → 回退到 `eigh(H)` 并把小特征值 clip 到 `1e-12`，把 L2 罚矩阵的零空间方向精度彻底丢掉 → rms 88.8 Ω |
+
+修法（`core/math_engine.solve_nonneg_qp`）：**变量尺度化（Jacobi）→ OSQP → KKT 残差自检 → 增广设计 + NNLS 兜底**。
+修复后同一数据的 `r2 = 0.99998`、`rms = 0.52 Ω`。
+
+### 过程中发现并修掉的自身回归（因子 2）
+重构求解器签名时，把原来调用处的 `solve_quadprog(2*H, f, ...)` 写成了 `solve_nonneg_qp(A, b, L, lam, ...)`，
+内部却按 `0.5·xᵀHx + fᵀx` 交给 OSQP —— **漏掉了因子 2**，求解器因此在解另一个问题。
+由于那个错误的解满足它自己问题的 KKT 条件，自检无法发现；只是原先 1e-6 的阈值恰好把兜底路径
+一直触发，才掩盖了它（表现为"结果对但每次多花 5 倍时间"）。现已修正，并留下两颗钉子：
+
+* `test_solver_objective_convention_matches_its_docstring`：解析金标 `x* = 1/(1+λ)`（漏因子 2 会得 0.5 而非 0.25）
+* `test_osqp_path_alone_is_accurate_enough` / `test_broken_solver_result_is_rejected_and_fallback_used`
+
+### 性能取舍（诚实记录）
+求解器容差收紧后单谱耗时由 **0.11 s 升到 0.34 s**（默认配置，100 谱约 35 s；极限密度 4.6 s/谱），
+换来拟合优度从 `r2 = 0.43` 到 `0.99998`。阈值取 `1e-3` 的实测依据：六类配置中五类走 OSQP 快速路径，
+仅 `Im Data + L0/C0` 触发一次兜底。
+
+## 8.4 全量测试
+
+```
+& D:\anaconda\envs\ml\python.exe -m pytest        # 71 passed（阶段一结束时为 23）
+```
+
+真实入口冒烟：5 个路由全部实例化；`ctrl_panel.get_config()` 校验通过；槽异常仍被拦截并进日志。
+
+---
+
+# 9. 阶段二执行记录（T2.3 / T2.4 已完成）
+
+## 9.1 T2.3：TV 正则化改为真正的全变分
+
+原实现 `L = (1-α)·L2 + α·D1ᵀD1` 中两个罚项**都是二次型**，全流程没有任何 L1 项；当
+`Deriv_Order = 1st-order` 时 `L_core` 与 `L_tv_core` 是同一个矩阵，两项合并后与 `Standard L2`
+**逐位相同**（第 2.2 节 M4 的实测）。
+
+现改为**对 |D1·γ| 的 IRLS 线性化**（`_tv_weights` + 8 次迭代）：
+
+```
+第 k 轮：w_i = 1 / max(|Δγ_i| / max|Δγ|, 1e-3)      ← L1 的加权二次代理
+        罚项 = (1-α)·L2 + α·D1ᵀdiag(w)·D1
+        γ ← 解一次非负 QP
+```
+
+λ 仍由初始（未加权）罚矩阵的 GCV 选定，避免每轮重算 GCV；迭代次数记入
+`diagnostics['tv_irls_iterations']`，可追溯。
+
+## 9.2 T2.4：基函数框架的罚项与回变换
+
+新增 `math_engine.build_basis_matrix()` 作为 Φ 的**唯一**构造（映射矩阵、罚项变换、γ 回变换共用）：
+
+* 罚项作用在物理分布上：`L_θ = Φᵀ·L·Φ`（原来直接打在 θ 上）；
+* 返回给调用方/导出的是 `γ = Φ·θ`（原来把 θ 当 γ 返回并写进 `Gamma_Ohm`）；
+* 置信区间经 `Φ·Σ·Φᵀ` 从系数空间传播到 γ（Bootstrap 路径直接把每个重采样样本回变换）；
+* `DRTResult.coefficients` 暴露原始系数，`diagnostics['elastic_net_l1_applied']` 如实记录
+  "基函数框架下弹性网的 L1 项无法在 θ 空间等价表示，故未施加"。
+
+## 9.3 执行中发现并修掉的两个问题
+
+1. **KKT 激活集用错量级**：原判据 `mu[n_base:] > max(gamma)·0.01` 拿 γ 的量级去筛 **θ** 的分量。
+   离散框架下 θ 与 γ 是同一个向量所以看不出问题；基函数下 θ 尺度与 γ 差一两个数量级，
+   会筛出空集 → 置信带宽度恒为 0（静默错误）。现改为在系数向量内部取相对阈值。
+2. **测试统计量用错**（我的问题）：KKT 激活集只在少数 τ 点有不确定度，用 `np.median(宽度)`
+   会恒为 0；改为检查峰值处的带宽。这条记录在此是因为它差点掩盖上面那个真 bug。
+
+## 9.4 验收
+
+| 编号 | 验收标准 | 证据（`tests/test_regularization.py`，14 项） |
+|---|---|---|
+| T2.3 | TV 不再等价于 L2 | `test_tv_is_no_longer_identical_to_standard_l2` |
+| T2.3 | 同 λ 下 TV(γ) 显著小于 L2(γ)，且拟合不崩 | `test_tv_produces_a_less_oscillatory_distribution_than_l2`（TV 变小 + `r2 > 0.95`） |
+| T2.3 | 确定性 | `test_tv_is_deterministic` |
+| T2.4 | γ = Φθ（5 种基函数） | `test_basis_framework_returns_gamma_not_raw_coefficients` |
+| T2.4 | 拟合质量不降 | `test_basis_framework_keeps_fit_quality`（`r2 > 0.999`） |
+| T2.4 | 罚项确实作用在 γ 上 | `test_basis_framework_penalty_acts_on_gamma`（强平滑把 TV 压到 1/4 以下） |
+| T2.4 | 不确定度传播到 γ | `test_confidence_bounds_propagate_through_basis_matrix` |
+| 回归 | 离散框架语义不变（θ ≡ γ） | `test_discrete_framework_coefficients_equal_gamma` |
+
+## 9.5 剩余（阶段二）
+
+* **T2.5** K-K 检验：接入 Lin-KK 或改名 "Fit Residuals"，并输出 R²/残差 RMS（质量指标已在 T2.2 落地）。
+* **T2.6** 原位模块：`idx % len(segments)` 改键连接、峰→物理量映射可配置、补容量/质量/电流轴与文档对齐。
+* **T2.7** CHI 宏：`eh > el`、目标电压不可达、Ic/Ia 为零的校验。
+
+---
+
+# 10. 阶段二执行记录（T2.5 已完成）
+
+## 10.1 从"模型失配残差"改为真正的 Lin-KK
+
+原实现算的是 `Z_exp − Z_fit`（实验 vs DRT 模型残差），只能反映模型失配，
+**无法**验证因果性/线性/稳态性，却对外宣称是 K-K 检验。
+
+新增 [core/kk.py](core/kk.py)：`lin_kk(freq, z_exp, ...) -> KKResult`
+
+* 判据模型是 Voigt 网络 `R_0 + Σ R_k/(1+jωτ_k) (+ jωL)`——**按构造即 K-K 合规**，
+  所以残差反映的是数据本身是否因果/线性/稳态，而不是某个 DRT 模型的失配；
+* 拟合是**按 |Z| 加权**的非负最小二乘（最小化相对残差，系数天然非负）；
+* 残差符号约定 `experiment − model`；`relative_*` 为相对 |Z| 的百分比；
+* 判据：相对残差 RMS ≤ `tolerance`（默认 1%，与用户文档一致），输出 `verdict`；
+* 只要实测谱、不依赖反演结果——因此单谱模块里"必须先跑完反演"的门槛被移除。
+
+## 10.2 实测的检测能力（用于设定预期，而非拍脑袋）
+
+| 输入 | RMS 相对残差 | 判定 |
+|---|---|---|
+| 构造性合规谱（无噪声，τ 恰好落在网格上） | ~4.6e-3 % | PASS |
+| 合规谱 + 0.2% 噪声 | ~0.19 % | PASS |
+| 虚部整体 ×1.5 | ~13.7 % | FAIL |
+| 实部整体 ×1.2 | ~5.5 % | FAIL |
+| 实部 × 频率斜坡 | ~94 % | FAIL |
+| 虚部整体反号 | ~0.32 % | **PASS（正确行为）** |
+
+最后一行是重要边界：Lin-KK 检验的是**实虚部之间的内部一致性**，不是物理合理性；
+整体反号得到的是另一个因果系统的阻抗（可被电感项吸收），不该判为 K-K 违反。
+这一条已写成测试并在 UI 日志里说明，避免用户把接线极性问题误当成因果性问题。
+
+## 10.3 执行中发现并修掉的 bug（电感单位）
+
+`lin_kk` 里电感列的系数换算写反了（写成 `c / (1/ω_max)`，应为 `c / ω_max`），
+纯 RC 谱会拟合出 `L ≈ 1.98e5 H` 的荒谬值。原因是我的两条断言只检查了 `L ≥ 0` 与"开关生效"，
+没有检查量纲。现补解析金标：谱中含 5e-7 H 时，拟合值必须落在其 ±15% 内。
+
+## 10.4 接线与验收
+
+| 位置 | 改动 |
+|---|---|
+| `core/workers.py::KKWorker` | 产出 `{'kk': KKResult, 'fit_residual': …}`；拟合残差仅在已反演时提供（不会编造） |
+| `modules/drt_single.py` | 移除反演门槛；导出 `*_KK_Residuals.txt` 带 `#` 结论头（PASS/FAIL、容差、RMS、模型参数）与判据模型列 |
+| `modules/components.py` | K-K 视图画出 ±容差带与结论，纵轴**按实际残差自适应**（原实现硬编码 ±3%，超阈时会被裁掉） |
+| `core/models.py` | `kk_result` / `kk_fit_residual`；删除已无用的 `KK_res_re/KK_res_im` |
+
+测试：`tests/test_kk.py`（12）+ `tests/test_kk_wiring.py`（6）。全量 **103 项通过**。
+
+---
+
+# 11. 阶段二执行记录（T2.6 / T2.7 已完成）
+
+## 11.1 T2.6：原位模块——键连接、峰归属、容量轴
+
+### (a) 按键匹配取代"行号取模"
+
+原实现 `ref_seg = seg_groups.iloc[idx % len(seg_groups)]`：DRT 结果与 GCD 分段按下标取模绑定，
+行数与段数不等时会把电压/时间张冠李戴、甚至把充放电标反。现改为按**文件名键**（阶段 + 序号）匹配：
+
+* `segment_key(segment_label, filename)`：优先用文件名（`EIS-p-3` / `GCD-n-2`），退化时用段标签（`Charge_3`）；
+* 汇总表每行用自己的 `Filename` 找对应分段；找不到就**跳过该行并在日志中列出**；
+* 一行都匹配不上时不再产出任何"看起来正确"的映射，改为明确报错。
+
+**证据**：`tests/test_insitu_matching.py`（7 项）——含"行序被打乱仍各归其位"、
+"p/n 混排时充放电标记跟随自身文件名"、"无法匹配的行被丢弃并报告"、"全不匹配时报错"。
+
+> 顺带说明：端到端测试因此**必须修改**——它原先只提供 1 个 GCD 段却断言 3 行，
+> 靠的正是取模"凑"出来的 3 行。现在按真实工作流给出 3 段 GCD，并断言电压逐一对应。
+
+### (b) 峰归属可配置、可追溯
+
+原实现在代码里写死"第 2 个峰就是 R_ct、第 1 个是 R_SEI"，且无任何界面可调。现在：
+
+* `set_peak_assignment(sei, ct, diff)` + `_resolved_peak_assignment()`：默认仍是 峰1→SEI、峰2→CT、峰3→diff（与既有文档一致），但**显式可见、可改**；
+* 新增 `4. Peak Assignment` 三个下拉框，改动立即重算；
+* 每次挂接都在日志里打印实际生效的归属，导出文件里同样带着这些列，便于追溯。
+
+### (c) 容量 / 质量 / 电流（把文档承诺补成真实功能）
+
+* 新增 `Active Mass (mg)` 与 `Manual Current (A)` 输入（后者为 0 时从文件头解析 `Current (A) = ...`）；
+* `_read_chi_gcd_file` 现在返回 `(data, metadata)`，metadata 携带解析到的电流；
+* 比容量按充放电方向累加（mAh/g）：充电递增、放电回退，因此容量横轴天然 `0 → Max → 0`；
+* 新增横轴模式 `Capacity (mAh/g) (0 -> Max -> 0)`，Full Profile 视图也支持；
+* **读不到电流时容量整段留空（NaN）并在日志提示**，绝不写 0 冒充。
+
+**证据**：`tests/test_insitu_capacity.py`（6 项）——含解析金标
+"I = 1 mA、质量 2 mg、3600 s → 500 mAh/g"、充放电等量后容量回到 0、缺电流留空。
+
+### (d) 文档与代码对齐（M9 的根因）
+
+README 与说明书此前承诺的 `Active Mass`、`Manual Current`、容量轴、SOC 在代码里并不存在。
+现在这些功能已实现，并同步更新了两份文档（K-K 改为 Lin-KK、模板 Schema 要求、
+汇总表新增 `Skipped` 页与点数/质量列、原位模块的键匹配与峰归属、容量轴行为）。
+
+## 11.2 T2.7：CHI 宏生成校验
+
+新增 `ModChiMacro.validate_plan(params, gcd_x, gcd_y)`，导出前统一校验并以弹窗列明问题：
+
+* 电流必须为正（`ic: 0` 这类无效指令直接拦下）、`Eh > El`、`fh > fl`、`si > 0`、`cl >= 1`、
+  `Tc/Ta > 0`、`amp > 0`、输出目录非空；
+* **目标电压可达性**：等电压模式下，实测数据覆盖不到的目标电压会被逐个列出，
+  而不是像原来那样被 `find_crossings` 静默夹到区间端点（结果是把几十个 CP 步挤在同一电压上）；
+* 目标电压改为取开区间内点（`linspace(El, Eh, n+2)[1:-1]`），从源头避免目标与保护限重合；
+* 每个 CP 步在写出前用 `step_is_valid()` 检查 `eh > el`，不通过的步会被跳过并在宏里留下
+  `# SKIPPED ...` 注释（可追溯，而不是无声地写出无效指令）。
+
+**执行中测试抓到的真 bug**（原代码就有，我第一版重构照抄了）：对齐步写成
+`el: {V_lst[0] if is_ch else El}` ——
+* 充电对齐：`eh == el == V_lst[0]`，生成的是**无效宏**；
+* 放电对齐：`el = El` 而不是目标电压，**永远停不到目标**。
+
+现统一由 `step_limits(target, is_charge, Eh, El)` 计算（充电 `eh=target, el=El`；放电 `eh=Eh, el=target`）。
+
+顺带清理：原先"跳变点切分"逻辑在预览、采样点计算与宏生成里各写了一份（3 份），
+现统一为模块级 `_split_segments()`，校验也复用它。
+
+**证据**：`tests/test_chi_macro.py`（15 项），含对导出宏的**逐块审计**
+（每个 CP 块必须 `eh > el`、`ic/ia` 必须为正）。
+
+## 11.3 阶段二收尾
+
+| 项 | 状态 | 测试 |
+|---|---|---|
+| T2.1 统一参数 schema | ✅ | test_config.py（19） |
+| T2.2 单一反演引擎 + 两路径逐位一致 | ✅ | test_inversion.py（18）+ test_config_plumbing.py（4） |
+| T2.3 真 TV（IRLS） | ✅ | test_regularization.py（14） |
+| T2.4 基函数罚项作用于 γ=Φθ | ✅ | 同上 |
+| T2.5 Lin-KK | ✅ | test_kk.py（12）+ test_kk_wiring.py（6） |
+| T2.6 键连接 / 峰归属 / 容量轴 / 文档 | ✅ | test_insitu_matching.py（7）+ test_insitu_capacity.py（6） |
+| T2.7 CHI 宏校验 | ✅ | test_chi_macro.py（15） |
+
+全量测试：**23（阶段一结束）→ 116（T2.6 结束）→ 131（T2.7 结束）**。
+
+---
+
+*阶段二报告完。*
+
+
+
+
+

@@ -1,0 +1,472 @@
+# core/inversion.py
+"""唯一反演引擎：单谱与批量都只经由 `invert()`。
+
+调用方必须知道的事实：
+
+* `invert(freq, z_exp, config)` 是纯函数：不碰 UI、不写文件、可在线程里跑。
+* 频率顺序任意；内部统一按**降序**（高频→低频）组织矩阵，结果里的 `freq` 即实际参与拟合的降序频率。
+* `config.f_min / f_max` 是硬约束：裁剪后频点少于 `MIN_FREQ_POINTS` 会抛 `ValueError`，
+  绝不静默改用全频段；实际用了多少点由 `n_points_used / n_points_dropped` 如实回报。
+* γ 恒为非负（求解器容差造成的负值已截断）；`gamma_lower/upper` 仅在选择置信区间方法时非 None。
+* 配置非法会抛 `ConfigError`（继承自 `ValueError`）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+import numpy as np
+from scipy.optimize import curve_fit
+from sklearn.linear_model import ARDRegression
+
+import core.math_engine as eng
+from core.config import DRTConfig
+
+# 基块列的顺序由 build_A_matrix 保证：R_inf, L0, C0, 扩散列
+_BASE_NAMES = ("R_inf", "L0", "C0", "diff")
+# GCV 搜索下界（按数据源区分，沿用既有标定）
+_GCV_LOWER_BOUND = {
+    "Combined Re-Im Data": -6,
+    "Re Data": -4,
+    "Im Data": -5,
+}
+_CI_BOOTSTRAP_ROUNDS = 15
+# TV 正则化用 IRLS 迭代：把 |D1·γ| 的 L1 罚逐次线性化为加权二次罚
+_TV_IRLS_ITERATIONS = 8
+
+
+@dataclass
+class DRTResult:
+    """一次反演的全部产出（数值 + 诊断 + 分峰追踪）。"""
+
+    freq: np.ndarray
+    tau: np.ndarray
+    gamma: np.ndarray
+    z_fit: np.ndarray
+    R_inf: float
+    L_0: float
+    C_inv: float
+    R_diff: float
+    lam: float
+    n_points_used: int
+    n_points_dropped: int
+    gamma_lower: Optional[np.ndarray] = None
+    gamma_upper: Optional[np.ndarray] = None
+    coefficients: Optional[np.ndarray] = None  # 求解出的原始系数（基函数框架下 γ = Φθ）
+    peaks: dict = field(default_factory=dict)
+    diagnostics: dict = field(default_factory=dict)
+
+    @property
+    def C_0(self) -> float:
+        """串联电容（F）；引擎内部拟合的是 1/C，这里换算回物理量。"""
+        return (1.0 / self.C_inv) if self.C_inv > 1e-12 else 0.0
+
+    def peak_area(self, index: int) -> float:
+        """第 index 个追踪峰的面积阻抗（Ω），即 ∫γ dlnτ。"""
+        return float(self.peaks.get(f"R_Peak_{index + 1}", 0.0))
+
+
+def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
+    """对单条 EIS 谱做 DRT 反演。"""
+    config.require_valid()
+
+    freq = np.asarray(freq, dtype=float)
+    z_exp = np.asarray(z_exp, dtype=complex)
+    if freq.size != z_exp.size:
+        raise ValueError(f"频率与阻抗长度不一致：{freq.size} vs {z_exp.size}")
+    if freq.size < eng.MIN_FREQ_POINTS:
+        raise ValueError(
+            f"有效频点仅 {freq.size} 个，少于下限 {eng.MIN_FREQ_POINTS} 个，无法反演。"
+        )
+
+    # ---------------------------------------------------------- 频段裁剪
+    n_points_total = int(freq.size)
+    mask = (freq >= config.f_min) & (freq <= config.f_max)
+    n_points_used = int(np.sum(mask))
+    if n_points_used < n_points_total:
+        if n_points_used < eng.MIN_FREQ_POINTS:
+            raise ValueError(
+                f"频段裁剪后仅剩 {n_points_used} 个频点，少于下限 {eng.MIN_FREQ_POINTS} 个"
+                f"（f_min={config.f_min:g} Hz, f_max={config.f_max:g} Hz，原始 {n_points_total} 点）。"
+                f"请放宽频段或检查数据频率范围。"
+            )
+        freq = freq[mask]
+        z_exp = z_exp[mask]
+    n_points_dropped = n_points_total - n_points_used
+
+    if freq[0] < freq[-1]:
+        freq = freq[::-1]
+        z_exp = z_exp[::-1]
+
+    omega = 2.0 * np.pi * freq
+    M = int(freq.size)
+
+    # ------------------------------------------------- 网格、映射矩阵、罚矩阵
+    tau_vec, d_ln_tau, N_tau = eng.generate_tau_grid(freq, config.density, config.tau_ext)
+    use_rbf = config.framework == "Basis Functions"
+    A_re_full, A_im_full, n_base_full, scales = eng.build_A_matrix(
+        omega, tau_vec, d_ln_tau, config.use_L0, config.use_C0,
+        use_diff=config.use_diff, tau_diff=config.tau_diff,
+        use_rbf=use_rbf, basis_type=config.basis_type,
+        rbf_shape=config.rbf_shape, rbf_val=config.rbf_val,
+    )
+
+    base_names = list(_BASE_NAMES[: n_base_full])
+    base_cols, base_scales = _select_base_columns(base_names, scales, config.data_used)
+    n_base = len(base_cols)
+
+    # 基函数框架：未知量是权重 θ，物理分布 γ = Φ·θ。
+    # 罚项必须作用在 γ 上（ΦᵀLΦ），返回给调用方的也必须是 γ 本身。
+    phi = None
+    if use_rbf:
+        phi, _ = eng.build_basis_matrix(
+            tau_vec, config.basis_type, config.rbf_shape, config.rbf_val
+        )
+
+    def drt_penalty(weights=None):
+        penalty = _build_drt_penalty(N_tau, config, tv_weights=weights)
+        return penalty if phi is None else phi.T @ penalty @ phi
+
+    L_penalty_final = np.zeros((n_base + N_tau, n_base + N_tau))
+    L_penalty_final[n_base:, n_base:] = drt_penalty()
+
+    A, b, Nd, gcv_lb = _assemble_system(
+        A_re_full, A_im_full, n_base_full, base_cols, z_exp, config.data_used
+    )
+
+    # ------------------------------------------------------------- 超参数 λ
+    reg = None
+    scale_z = 1.0
+    if config.mode == "Bayesian DRT" and config.bayes_method == "ARD Regression (Sklearn)":
+        lam_opt = (
+            eng.auto_find_lambda(A, b, L_penalty_final, n_base, Nd, gcv_lb)
+            if config.use_gcv
+            else config.lam_manual
+        )
+        chol = np.linalg.cholesky(
+            L_penalty_final + 1e-8 * np.eye(L_penalty_final.shape[0])
+        )
+        A_aug = np.vstack([A, np.sqrt(lam_opt) * chol.T])
+        b_aug = np.concatenate([b, np.zeros(L_penalty_final.shape[0])])
+        scale_z = float(np.max(np.abs(b_aug))) or 1.0
+
+        reg = ARDRegression(
+            fit_intercept=False, compute_score=True,
+            max_iter=config.ard_max_iter, tol=config.ard_tol,
+            threshold_lambda=10000.0,
+        )
+        reg.fit(A_aug, b_aug / scale_z)
+        mu = np.clip(reg.coef_, 0, None) * scale_z
+    else:
+        lam_opt = (
+            eng.auto_find_lambda(A, b, L_penalty_final, n_base, Nd, gcv_lb)
+            if config.use_gcv
+            else config.lam_manual
+        )
+        l1_shift = None
+        if config.reg_kernel == "Elastic Net" and config.sparsity_alpha > 0:
+            l1_shift = np.zeros(n_base + N_tau)
+            l1_shift[n_base:] = config.sparsity_alpha * lam_opt
+
+        # TV 正则化：IRLS 把 |D1·γ| 的 L1 罚逐次线性化为加权二次罚。
+        # λ 仍由初始（未加权）罚矩阵的 GCV 选定，避免每轮重算 GCV。
+        iterations = _TV_IRLS_ITERATIONS if config.reg_kernel == "TV Regularization" else 1
+        weights = None
+        for _ in range(iterations):
+            L_penalty_final = np.zeros((n_base + N_tau, n_base + N_tau))
+            L_penalty_final[n_base:, n_base:] = drt_penalty(weights)
+            mu = eng.solve_nonneg_qp(A, b, L_penalty_final, lam_opt, n_base, l1_shift)
+            if iterations == 1:
+                break
+            weights = _tv_weights(_gamma_of(mu[n_base:], phi))
+
+    gamma = _gamma_of(mu[n_base:], phi)
+
+    # --------------------------------------------------- 物理量与置信区间
+    expanded = _expand_full(mu, base_cols, n_base_full, N_tau)
+    physical = {
+        base_names[col]: float(mu[pos] * base_scales[pos])
+        for pos, col in enumerate(base_cols)
+    }
+
+    if "R_inf" in physical:
+        R_inf = physical["R_inf"]
+    else:
+        # 仅虚部数据里 R_inf 与频率无关、不可辨识：由高频实部扣除已拟合项后反推
+        fitted_real = float(np.real(A_re_full[0, :] @ expanded))
+        R_inf = max(float(np.real(z_exp[0]) - fitted_real), 0.0)
+
+    L_0 = physical.get("L0", 0.0)
+    C_inv = physical.get("C0", 0.0)
+    R_diff = physical.get("diff", 0.0)
+
+    if "R_inf" not in physical:
+        expanded[0] = R_inf
+    z_fit = (A_re_full @ expanded) + 1j * (A_im_full @ expanded)
+
+    gamma_lower, gamma_upper = _confidence_bounds(
+        config, A, b, mu, n_base, N_tau, gamma, L_penalty_final, lam_opt, reg, scale_z, l1_shift, phi
+    )
+    peaks = _track_peaks(config, tau_vec, gamma, d_ln_tau)
+
+    residual = z_exp - z_fit
+    diagnostics = {
+        "residual_rms": float(np.sqrt(np.mean(np.abs(residual) ** 2))),
+        "r2": _r_squared(z_exp, residual),
+        "lambda": float(lam_opt),
+        # 基函数框架下 γ = Φθ，弹性网的 L1 项无法在 θ 空间等价表示，这里如实记录
+        "elastic_net_l1_applied": config.reg_kernel == "Elastic Net" and phi is None,
+        "tv_irls_iterations": _TV_IRLS_ITERATIONS if config.reg_kernel == "TV Regularization" else 0,
+    }
+
+    return DRTResult(
+        freq=freq, tau=tau_vec, gamma=gamma, z_fit=z_fit,
+        R_inf=float(R_inf), L_0=float(L_0), C_inv=float(C_inv), R_diff=float(R_diff),
+        lam=float(lam_opt), n_points_used=n_points_used, n_points_dropped=n_points_dropped,
+        gamma_lower=gamma_lower, gamma_upper=gamma_upper,
+        coefficients=mu[n_base:],
+        peaks=peaks, diagnostics=diagnostics,
+    )
+
+
+# ------------------------------------------------------------------ 内部实现
+def _select_base_columns(base_names, scales, data_used):
+    """挑出对当前数据源真正有贡献的基列（全零列会让自由度过高、条件数变差）。"""
+    if data_used == "Re Data":
+        keep = [n for n in ("R_inf", "diff") if n in base_names]
+    elif data_used == "Im Data":
+        keep = [n for n in ("L0", "C0", "diff") if n in base_names]
+    else:
+        keep = list(base_names)
+    cols = [base_names.index(name) for name in keep]
+    return cols, np.asarray(scales, dtype=float)[cols]
+
+
+def _expand_full(mu, base_cols, n_base_full, N_tau):
+    """把「选定基列 + γ」的系数向量摊回完整基块布局。"""
+    full = np.zeros(n_base_full)
+    for pos, col in enumerate(base_cols):
+        full[col] = mu[pos]
+    return np.concatenate([full, mu[len(base_cols):]])
+
+
+def _gamma_of(coefficients, phi):
+    """把求解出的权重换算成物理分布 γ；离散网格下两者相同。"""
+    return coefficients if phi is None else phi @ coefficients
+
+
+def _tv_weights(gamma, floor_ratio=1e-3):
+    """IRLS 权重：|Δγ| 越小权重越大，从而逼近 L1（全变分）罚。"""
+    diff = np.abs(np.diff(np.asarray(gamma, dtype=float)))
+    scale = max(float(np.max(diff)) if diff.size else 0.0, 1e-30)
+    weights = 1.0 / np.maximum(diff / scale, floor_ratio)
+    return np.concatenate([weights, [weights[-1] if weights.size else 1.0]])
+
+
+def _build_drt_penalty(N_tau, config: DRTConfig, tv_weights=None):
+    L_core = np.zeros((N_tau, N_tau))
+    if config.deriv_order == "1st-order":
+        for i in range(N_tau - 1):
+            L_core[i, i] = -1.0
+            L_core[i, i + 1] = 1.0
+    else:
+        for i in range(1, N_tau - 1):
+            L_core[i, i - 1] = 1.0
+            L_core[i, i] = -2.0
+            L_core[i, i + 1] = 1.0
+        L_core[0, 0] = -1.0
+        L_core[0, 1] = 1.0
+        L_core[-1, -1] = 1.0
+        L_core[-1, -2] = -1.0
+
+    if config.use_edge:
+        edge_points = max(1, int(N_tau * 0.05))
+        for i in range(edge_points):
+            weight = 10.0 * ((edge_points - i) / edge_points) ** 2
+            L_core[i, i] += weight
+            L_core[N_tau - 1 - i, N_tau - 1 - i] += weight
+
+    L2_penalty = L_core.T @ L_core
+    L_tv_core = np.zeros((N_tau, N_tau))
+    for i in range(N_tau - 1):
+        L_tv_core[i, i] = -1.0
+        L_tv_core[i, i + 1] = 1.0
+
+    if tv_weights is None:
+        L_tv_penalty = L_tv_core.T @ L_tv_core
+    else:
+        weights = np.asarray(tv_weights, dtype=float).reshape(-1, 1)
+        L_tv_penalty = L_tv_core.T @ (weights * L_tv_core)
+
+    if config.reg_kernel == "TV Regularization":
+        return (1.0 - config.sparsity_alpha) * L2_penalty + config.sparsity_alpha * L_tv_penalty
+    if config.reg_kernel == "Elastic Net":
+        return (1.0 - config.sparsity_alpha) * L2_penalty
+    return L2_penalty
+
+
+def _assemble_system(A_re_full, A_im_full, n_base_full, base_cols, z_exp, data_used):
+    re_base = A_re_full[:, base_cols]
+    im_base = A_im_full[:, base_cols]
+    re_drt = A_re_full[:, n_base_full:]
+    im_drt = A_im_full[:, n_base_full:]
+    M = len(z_exp)
+
+    if data_used == "Re Data":
+        return np.hstack([re_base, re_drt]), np.real(z_exp), M, _GCV_LOWER_BOUND["Re Data"]
+    if data_used == "Im Data":
+        return np.hstack([im_base, im_drt]), np.imag(z_exp), M, _GCV_LOWER_BOUND["Im Data"]
+    A = np.vstack([np.hstack([re_base, re_drt]), np.hstack([im_base, im_drt])])
+    b = np.concatenate([np.real(z_exp), np.imag(z_exp)])
+    return A, b, 2 * M, _GCV_LOWER_BOUND["Combined Re-Im Data"]
+
+
+def _bounds_from_std(gamma, std):
+    return np.clip(gamma - 1.96 * std, 0, None), gamma + 1.96 * std
+
+
+def _propagate_std(phi, std_theta, cov_theta=None):
+    """把系数空间的不确定度传播到 γ = Φθ。
+
+    有协方差矩阵时用 Φ·Σ·Φᵀ 的对角线；否则用 Φ²·var 的对角近似。
+    """
+    if phi is None:
+        return std_theta
+    if cov_theta is None:
+        return np.sqrt(np.maximum((phi ** 2) @ (std_theta ** 2), 0.0))
+    return np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", phi, cov_theta, phi), 0.0))
+
+
+def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt, reg, scale_z,
+                       l1_shift=None, phi=None):
+    """95% 置信上下界；基函数框架下把系数空间的不确定度传播到 γ。"""
+    if config.ci_method == "None":
+        return None, None
+
+    residual = b - A @ mu
+    sigma_sq = float(np.sum(residual ** 2) / max(len(b) - len(mu), 1))
+
+    if config.ci_method == "Bayesian Posterior" and reg is not None and hasattr(reg, "sigma_"):
+        n_features = A.shape[1]
+        std_w = np.zeros(n_features)
+        cov_w = np.zeros((n_features, n_features))
+        if reg.sigma_.shape[0] == n_features:
+            std_w = np.sqrt(np.maximum(np.diag(reg.sigma_), 0)) * scale_z
+            cov_w = reg.sigma_ * (scale_z ** 2)
+        else:
+            active = getattr(reg, "lambda_", np.ones(n_features)) < 10000.0
+            if int(np.sum(active)) != reg.sigma_.shape[0]:
+                active = np.abs(reg.coef_) > 1e-10
+            if int(np.sum(active)) == reg.sigma_.shape[0]:
+                std_w[active] = np.sqrt(np.maximum(np.diag(reg.sigma_), 0)) * scale_z
+                cov_w[np.ix_(active, active)] = reg.sigma_ * (scale_z ** 2)
+        std_theta = std_w[n_base:]
+        if phi is None:
+            return _bounds_from_std(gamma, std_theta)
+        return _bounds_from_std(gamma, _propagate_std(phi, std_theta, cov_w[n_base:, n_base:]))
+
+    H_full = A.T @ A + lam_opt * penalty
+    if n_base > 0:
+        H_full[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
+
+    if config.ci_method == "KKT Active Set":
+        # 激活集必须在**系数**空间判定（非负约束加在 θ 上）；用 γ 的量级去筛 θ 是错的：
+        # 基函数框架下 θ 与 γ 尺度不同，会筛出空集，置信带宽度直接变成 0。
+        max_coef = float(np.max(mu[n_base:])) if N_tau and np.size(mu[n_base:]) else 1.0
+        base_active = mu[:n_base] > 1e-4 if n_base > 0 else np.array([], dtype=bool)
+        drt_active = mu[n_base:] > (max_coef * 0.01)
+        active_idx = np.concatenate([base_active, drt_active]) if n_base > 0 else drt_active
+        if not np.any(active_idx):
+            return None, None
+        H_active = H_full[np.ix_(active_idx, active_idx)]
+        try:
+            cov_active = sigma_sq * np.linalg.inv(H_active + 1e-5 * np.eye(H_active.shape[0]))
+        except np.linalg.LinAlgError:
+            return None, None
+
+        std_coef = np.zeros_like(mu)
+        std_coef[active_idx] = np.sqrt(np.maximum(np.diag(cov_active), 0))
+        std_theta = std_coef[n_base:]
+        if phi is None:
+            return _bounds_from_std(gamma, std_theta)
+
+        n_active_base = int(np.sum(base_active)) if n_base > 0 else 0
+        drt_positions = np.nonzero(np.asarray(active_idx)[n_base:])[0]
+        cov_theta = np.zeros((N_tau, N_tau))
+        cov_theta[np.ix_(drt_positions, drt_positions)] = cov_active[n_active_base:, n_active_base:]
+        return _bounds_from_std(gamma, _propagate_std(phi, std_theta, cov_theta))
+
+    if config.ci_method == "Bootstrap Residuals":
+        samples = []
+        fallback = np.asarray(gamma, dtype=float)
+        for _ in range(_CI_BOOTSTRAP_ROUNDS):
+            b_boot = A @ mu + np.random.choice(residual, size=len(b), replace=True)
+            try:
+                mu_boot = eng.solve_nonneg_qp(A, b_boot, penalty, lam_opt, n_base, l1_shift)
+                samples.append(_gamma_of(mu_boot[n_base:], phi))
+            except Exception:
+                samples.append(fallback)
+        return _bounds_from_std(gamma, np.std(np.array(samples), axis=0))
+
+    return None, None
+
+
+def _track_peaks(config: DRTConfig, tau_vec, gamma, d_ln_tau) -> dict:
+    """按给定峰位初值做伪 Voigt 分解，输出各峰面积/时间常数及其 95% 误差。"""
+    results = {}
+    init_taus = list(config.peak_tau_positions or ())
+    if not (config.peak_deconv_enabled and init_taus):
+        return results
+
+    ln_tau = np.log(tau_vec)
+    max_gamma = float(np.max(gamma)) if gamma.size else 1.0
+    p0, lower, upper = [], [], []
+    for tau_val in init_taus:
+        mu_init = float(np.log(tau_val))
+        nearest = int(np.argmin(np.abs(ln_tau - mu_init)))
+        amp_init = max(float(gamma[nearest]), max_gamma * 0.1)
+        p0.extend([amp_init, mu_init, 0.5, 0.25])
+        lower.extend([0.0, mu_init - 1.2, 0.05, 0.0])
+        upper.extend([max(max_gamma * 2.5, 10.0), mu_init + 1.2, 3.0, 1.0])
+
+    try:
+        popt, pcov = curve_fit(
+            eng._batch_multi_pseudo_voigt, ln_tau, gamma,
+            p0=p0, bounds=(lower, upper), maxfev=3000,
+        )
+        perr = np.sqrt(np.diag(pcov)) if pcov is not None else np.zeros_like(popt)
+        params = popt.reshape(-1, 4)
+        errors = perr.reshape(-1, 4)
+        order = np.argsort(params[:, 1])
+        params, errors = params[order], errors[order]
+
+        for index in range(len(params)):
+            amp, mu_i, sigma, eta = params[index]
+            amp_err, mu_err, sigma_err, _ = errors[index]
+            safe_sigma = max(sigma, 1e-4)
+            gauss = np.exp(-((ln_tau - mu_i) ** 2) / (2.0 * safe_sigma ** 2))
+            lorentz = 1.0 / (1.0 + ((ln_tau - mu_i) / safe_sigma) ** 2)
+            curve = amp * ((1.0 - eta) * gauss + eta * lorentz)
+            area = float(np.sum(curve) * d_ln_tau)
+            rel_err = np.sqrt(
+                (amp_err / max(amp, 1e-5)) ** 2 + (sigma_err / safe_sigma) ** 2
+            )
+            results[f"R_Peak_{index + 1}"] = area
+            results[f"R_Peak_{index + 1}_Err"] = float(area * rel_err * 1.96)
+            results[f"Tau_Peak_{index + 1}"] = float(np.exp(mu_i))
+            results[f"Tau_Peak_{index + 1}_Err"] = float(np.exp(mu_i) * mu_err * 1.96)
+    except Exception:
+        for index, tau_val in enumerate(init_taus):
+            results[f"R_Peak_{index + 1}"] = 0.0
+            results[f"R_Peak_{index + 1}_Err"] = 0.0
+            results[f"Tau_Peak_{index + 1}"] = float(tau_val)
+            results[f"Tau_Peak_{index + 1}_Err"] = 0.0
+    return results
+
+
+def _r_squared(z_exp, residual) -> float:
+    total = float(np.sum(np.abs(z_exp - np.mean(z_exp)) ** 2))
+    if total <= 0:
+        return 1.0
+    return float(1.0 - np.sum(np.abs(residual) ** 2) / total)

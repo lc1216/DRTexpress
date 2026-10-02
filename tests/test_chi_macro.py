@@ -1,0 +1,193 @@
+"""T2.7：CHI 宏生成的校验。
+
+原实现的三个问题：
+1. `nV = max(El, min(Eh, V_lst[k]))` 之后写 `eh: nV / el: El`——目标电压被剪到 El 时
+   会出现 `eh == el`，而 CHI 要求 `eh > el`，生成的是无效宏；
+2. 目标电压不可达时 `find_crossings` 一律夹到区间端点，于是几十个 CP 步挤在同一个电压上，
+   而不是提示用户；
+3. Ic/Ia 默认为 0，会静默生成 `ic: 0` 的充放电指令。
+"""
+
+import numpy as np
+import pytest
+from PyQt6.QtWidgets import QFileDialog
+
+from modules.chi_macro import ModChiMacro
+
+
+def _gcd(n=200, v_min=2.0, v_max=4.0):
+    x = np.linspace(0.0, 100.0, n)
+    y = np.concatenate([
+        np.linspace(v_min, v_max, n // 2),
+        np.linspace(v_max, v_min, n - n // 2),
+    ])
+    return x, y
+
+
+def _params(**overrides):
+    params = {
+        "mode": 2,
+        "n_points": 11,
+        "Ic": 0.0001,
+        "Ia": 0.0001,
+        "Eh": 4.0,
+        "El": 2.0,
+        "fh": 1e5,
+        "fl": 0.01,
+        "align_start": True,
+        "folder": "C:/Data/EIS",
+        "amp": 0.005,
+        "qt": 2,
+        "delay": 10,
+        "Tc": 86400.0,
+        "Ta": 86400.0,
+        "si": 0.1,
+        "cl": 1,
+    }
+    params.update(overrides)
+    return params
+
+
+def _prepare(mod, params):
+    mod.gcd_x, mod.gcd_y = _gcd()
+    mod.adv_params = {k: params[k] for k in ("folder", "amp", "qt", "delay", "Tc", "Ta", "si", "cl")}
+    mod.mode_combo.setCurrentIndex(params["mode"] - 1)
+    mod.pts_spin.setValue(params["n_points"])
+    mod.ic_spin.setValue(params["Ic"])
+    mod.ia_spin.setValue(params["Ia"])
+    mod.eh_spin.setValue(params["Eh"])
+    mod.el_spin.setValue(params["El"])
+    mod.fh_spin.setValue(params["fh"])
+    mod.fl_spin.setValue(params["fl"])
+    mod.chk_align.setChecked(params["align_start"])
+    return mod._get_params_dict()
+
+
+# ------------------------------------------------------------------ 参数校验
+@pytest.mark.parametrize(
+    "overrides, fragment",
+    [
+        ({"Ic": 0.0}, "充电电流"),
+        ({"Ia": 0.0}, "放电电流"),
+        ({"Eh": 2.0, "El": 3.0}, "上限电压"),
+        ({"Eh": 3.0, "El": 3.0}, "上限电压"),
+        ({"fh": 1.0, "fl": 100.0}, "高频"),
+        ({"si": 0.0}, "采样间隔"),
+        ({"cl": 0}, "循环"),
+        ({"Tc": 0.0}, "充电超时"),
+        ({"folder": ""}, "输出目录"),
+    ],
+)
+def test_invalid_parameters_are_reported(qapp, overrides, fragment):
+    mod = ModChiMacro()
+    params = _ready_params(mod, overrides)
+    problems = mod.validate_plan(params, *_gcd())
+
+    assert any(fragment in problem for problem in problems), f"未报告 {fragment}: {problems}"
+
+
+def _ready_params(mod, overrides):
+    params = _params(**overrides)
+    _prepare(mod, params)
+    return mod._get_params_dict()
+
+
+def test_valid_parameters_produce_no_problems(qapp):
+    mod = ModChiMacro()
+    params = _ready_params(mod, {})
+    assert mod.validate_plan(params, *_gcd()) == []
+
+
+def test_tiny_data_sets_do_not_crash_validation_or_preview(qapp):
+    """点数极少的垃圾文件也不能让校验/预览越界崩溃。"""
+    mod = ModChiMacro()
+    params = _ready_params(mod, {})
+    tiny_x, tiny_y = np.array([0.0, 1.0]), np.array([3.0, 3.5])
+
+    problems = mod.validate_plan(params, tiny_x, tiny_y)
+    assert isinstance(problems, list), problems
+
+    mod.gcd_x, mod.gcd_y = tiny_x, tiny_y
+    mod._update_preview()  # 不应抛异常
+
+
+# ------------------------------------------------------------- 目标电压可达性
+def test_unreachable_target_voltages_are_reported(qapp):
+    """要求从 2.0~4.0 V 取样，但数据只到 3.0 V：必须报错而不是把点全夹到端点。"""
+    mod = ModChiMacro()
+    params = _ready_params(mod, {"Eh": 4.0, "El": 2.0})
+    x, y = _gcd(v_min=2.0, v_max=3.0)
+
+    problems = mod.validate_plan(params, x, y)
+    assert any("可达" in problem or "不可达" in problem for problem in problems), problems
+
+
+def test_reachable_targets_pass(qapp):
+    mod = ModChiMacro()
+    params = _ready_params(mod, {"Eh": 4.0, "El": 2.0})
+    assert mod.validate_plan(params, *_gcd(v_min=1.8, v_max=4.2)) == []
+
+
+# ------------------------------------------------------------------ 导出行为
+def test_export_is_blocked_when_validation_fails(qapp, tmp_workdir, monkeypatch, no_blocking_dialogs):
+    mod = ModChiMacro()
+    params = _ready_params(mod, {"Ic": 0.0})
+    target = tmp_workdir / "blocked.mcr"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(target), "")))
+
+    mod._export_macro()
+
+    assert not target.exists(), "参数非法时仍然写出了宏文件"
+    assert any(kind == "critical" for kind, _ in no_blocking_dialogs), no_blocking_dialogs
+
+
+def test_exported_macro_has_strict_eh_greater_than_el(qapp, tmp_workdir, monkeypatch, no_blocking_dialogs):
+    mod = ModChiMacro()
+    _ready_params(mod, {})
+    target = tmp_workdir / "valid.mcr"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(target), "")))
+
+    mod._export_macro()
+    assert target.exists(), "合法参数未能导出宏"
+
+    problems = _audit_macro_text(target.read_text(encoding="utf-8"))
+    assert not problems, f"生成的宏含无效指令: {problems}"
+
+
+def test_exported_macro_uses_positive_currents(qapp, tmp_workdir, monkeypatch, no_blocking_dialogs):
+    mod = ModChiMacro()
+    _ready_params(mod, {})
+    target = tmp_workdir / "currents.mcr"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(target), "")))
+
+    mod._export_macro()
+    text = target.read_text(encoding="utf-8")
+
+    for line in text.splitlines():
+        if line.startswith("ic:") or line.startswith("ia:"):
+            value = float(line.split(":", 1)[1].strip())
+            assert value > 0, f"宏里出现了非正电流: {line}"
+
+
+def _audit_macro_text(text):
+    """逐块检查：每个 CP 块的 eh 必须严格大于 el。"""
+    problems = []
+    block = {}
+    block_index = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#"):
+            continue
+        if line == "":
+            continue
+        if line.startswith(("tech:", "ic:", "ia:", "eh:", "el:", "tc:", "ta:", "pn:", "si:", "cl:", "fh:", "fl:", "amp:", "qt:")):
+            key, _, value = line.partition(":")
+            block[key] = value.strip()
+        if line == "run":
+            block_index += 1
+            if block.get("tech") == "cp":
+                eh, el = block.get("eh"), block.get("el")
+                if eh is not None and el is not None and float(eh) <= float(el):
+                    problems.append(f"第 {block_index} 个 CP 块 eh={eh} <= el={el}")
+            block = {}
+    return problems

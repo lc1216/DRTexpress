@@ -98,8 +98,114 @@ class AdvancedParamsDialog(QDialog):
         }
 
 
+def step_limits(target_voltage, is_charge, upper_limit, lower_limit):
+    """一个 CP 步的 (eh, el)。CHI 要求 eh 严格大于 el，否则指令无效。"""
+    if is_charge:
+        return target_voltage, lower_limit
+    return upper_limit, target_voltage
+
+
+def step_is_valid(target_voltage, is_charge, upper_limit, lower_limit, margin=1e-9) -> bool:
+    eh, el = step_limits(target_voltage, is_charge, upper_limit, lower_limit)
+    return eh > el + margin
+
+
+def _split_segments(gcd_x, gcd_y):
+    """按容量/时间跳变或电压极值把 GCD 数据切成两段（充、放）。
+
+    这是唯一的一处分段实现：绘制预览、目标点计算与校验都复用它，
+    避免同一段逻辑散落三份、各自漂移。点数过少时安全退化（不越界）。
+    """
+    gcd_x = np.asarray(gcd_x, dtype=float)
+    gcd_y = np.asarray(gcd_y, dtype=float)
+    if gcd_x.size < 3:
+        return [(gcd_x, gcd_y), (np.array([]), np.array([]))]
+
+    diff_x = np.diff(gcd_x)
+    jump_candidates = np.where(diff_x < -np.max(gcd_x) * 0.2)[0]
+    if len(jump_candidates) > 0:
+        x_jump = jump_candidates[0]
+        index_sets = (np.arange(0, x_jump + 1), np.arange(x_jump + 1, len(gcd_x)))
+    else:
+        max_index, min_index = np.argmax(gcd_y), np.argmin(gcd_y)
+        window = int(min(max(2, round(len(gcd_y) * 0.05)), len(gcd_y) - 1))
+        jump_index = max_index if (
+            np.mean(gcd_y[:window]) < np.mean(gcd_y[-window:]) or gcd_y[window] > gcd_y[0]
+        ) else min_index
+        index_sets = (np.arange(0, jump_index + 1), np.arange(jump_index, len(gcd_x)))
+    return [(gcd_x[index], gcd_y[index]) for index in index_sets]
+
+
+def _unreachable_targets(params, gcd_x, gcd_y) -> list:
+    """等电压采样模式下，实测数据覆盖不到的目标电压。
+
+    只有 mode 2（等电压对齐）会下达"绝对电压"目标；另两种模式的目标由数据插值得到，
+    天然落在范围内，因此无需校验。
+    """
+    if int(params.get('mode', 2) or 2) != 2:
+        return []
+
+    total = int(params.get('n_points', 51) or 51)
+    if total % 2 == 0:
+        total += 1
+    n_charge = (total // 2) + 1
+    n_discharge = total - n_charge + 1
+    lower, upper = float(params.get('El', 0.0) or 0.0), float(params.get('Eh', 0.0) or 0.0)
+
+    unreachable = []
+    for position, (_, segment_y) in enumerate(_split_segments(gcd_x, gcd_y)):
+        if len(segment_y) < 5:
+            continue
+        is_charge = segment_y[-1] > segment_y[0]
+        count = n_charge if position == 0 else n_discharge
+        targets = np.linspace(lower, upper, count) if is_charge else np.linspace(upper, lower, count)
+        low, high = float(np.min(segment_y)), float(np.max(segment_y))
+        span = max(high - low, 1e-9)
+        for target in targets:
+            if target < low - 1e-3 * span or target > high + 1e-3 * span:
+                unreachable.append(round(float(target), 4))
+    return sorted(set(unreachable))
+
+
 class ModChiMacro(QWidget):
     log_ready = pyqtSignal(str)
+
+    def validate_plan(self, params: dict, gcd_x, gcd_y) -> list:
+        """导出前的完整校验；返回问题清单（空列表 = 可以导出）。
+
+        CHI 对指令有硬性要求（`eh > el`、电流必须为正等），而"目标电压是否可达"取决于
+        实测 GCD 的电位范围。与其生成一个会被仪器拒绝、或把几十个点挤在同一电压上的宏，
+        不如在导出前把问题讲清楚。
+        """
+        problems = []
+
+        def require(condition, message):
+            if not condition:
+                problems.append(message)
+
+        require(float(params.get('Ic', 0) or 0) > 0, "充电电流 Ic 必须为正数（0 会生成无效的 ic 指令）")
+        require(float(params.get('Ia', 0) or 0) > 0, "放电电流 Ia 必须为正数（0 会生成无效的 ia 指令）")
+        require(float(params.get('Eh', 0) or 0) > float(params.get('El', 0) or 0),
+                "上限电压 Eh 必须严格大于下限电压 El（CHI 要求 eh > el）")
+        require(float(params.get('fh', 0) or 0) > float(params.get('fl', 0) or 0),
+                "EIS 高频 fh 必须大于低频 fl")
+        require(float(params.get('amp', 0) or 0) > 0, "EIS 扰动幅值 amp 必须为正数")
+        require(float(params.get('si', 0) or 0) > 0, "采样间隔 si 必须为正数")
+        require(int(params.get('cl', 0) or 0) >= 1, "循环圈数 cl 必须 >= 1")
+        require(float(params.get('Tc', 0) or 0) > 0, "充电超时 Tc 必须为正数")
+        require(float(params.get('Ta', 0) or 0) > 0, "放电超时 Ta 必须为正数")
+        require(bool(str(params.get('folder', '') or '').strip()),
+                "输出目录 folder 不能为空（否则仪器会把文件写到意外位置）")
+
+        unreachable = _unreachable_targets(params, gcd_x, gcd_y)
+        if unreachable:
+            shown = ", ".join(f"{value:.3f} V" for value in unreachable[:6])
+            more = " ..." if len(unreachable) > 6 else ""
+            problems.append(
+                f"以下目标电压在实测 GCD 数据中不可达: {shown}{more}；"
+                f"请把 Eh / El 收进实测电位范围"
+            )
+        return problems
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -271,21 +377,12 @@ class ModChiMacro(QWidget):
 
         params = self._get_params_dict()
         self.ax.clear()
-        
-        diff_X = np.diff(self.gcd_x)
-        jump_candidates = np.where(diff_X < -np.max(self.gcd_x) * 0.2)[0]
-        
-        if len(jump_candidates) > 0:
-            x_jump = jump_candidates[0]
-            idx1, idx2 = np.arange(0, x_jump + 1), np.arange(x_jump + 1, len(self.gcd_x))
-        else:
-            mIdx, mnIdx = np.argmax(self.gcd_y), np.argmin(self.gcd_y)
-            idx_5 = max(2, int(round(len(self.gcd_y) * 0.05)))
-            jump_idx = mIdx if (np.mean(self.gcd_y[:idx_5]) < np.mean(self.gcd_y[-idx_5:]) or self.gcd_y[idx_5] > self.gcd_y[0]) else mnIdx
-            idx1, idx2 = np.arange(0, jump_idx + 1), np.arange(jump_idx, len(self.gcd_x))
 
-        self.ax.plot(self.gcd_x[idx1], self.gcd_y[idx1], 'b-', label="Original GCD", alpha=0.7)
-        self.ax.plot(self.gcd_x[idx2], self.gcd_y[idx2], 'b-', alpha=0.7)
+        segments = _split_segments(self.gcd_x, self.gcd_y)
+        (seg1_x, seg1_y), (seg2_x, seg2_y) = segments[0], segments[1]
+
+        self.ax.plot(seg1_x, seg1_y, 'b-', label="Original GCD", alpha=0.7)
+        self.ax.plot(seg2_x, seg2_y, 'b-', alpha=0.7)
 
         x1, y1, x2, y2 = self._calculate_sampling_points(params)
         if len(x1) > 0:
@@ -327,6 +424,12 @@ class ModChiMacro(QWidget):
 
         try:
             params = self._get_params_dict()
+            problems = self.validate_plan(params, self.gcd_x, self.gcd_y)
+            if problems:
+                detail = "宏脚本未生成，存在以下问题：\n\n• " + "\n• ".join(problems)
+                self.log_ready.emit("❌ " + detail.replace("\n", " "))
+                QMessageBox.critical(self, "Invalid Macro Plan", detail)
+                return
             self.generate_macro(self.gcd_x, self.gcd_y, save_path, params)
             QMessageBox.information(self, "导出成功", f"CHI 宏脚本已成功保存至:\n{save_path}")
             self.log_ready.emit(f"宏脚本成功输出至: {save_path}")
@@ -378,31 +481,21 @@ class ModChiMacro(QWidget):
         N_total = int(params.get('n_points', 51))
         if N_total % 2 == 0:
             N_total += 1
-            
+
         mode_idx = params.get('mode', 2)
-        diff_X = np.diff(self.gcd_x)
-        jump_candidates = np.where(diff_X < -np.max(self.gcd_x) * 0.2)[0]
-        
-        if len(jump_candidates) > 0:
-            x_jump = jump_candidates[0]
-            idx1, idx2 = np.arange(0, x_jump + 1), np.arange(x_jump + 1, len(self.gcd_x))
-        else:
-            mIdx, mnIdx = np.argmax(self.gcd_y), np.argmin(self.gcd_y)
-            idx_5 = max(2, int(round(len(self.gcd_y) * 0.05)))
-            jump_idx = mIdx if (np.mean(self.gcd_y[:idx_5]) < np.mean(self.gcd_y[-idx_5:]) or self.gcd_y[idx_5] > self.gcd_y[0]) else mnIdx
-            idx1, idx2 = np.arange(0, jump_idx + 1), np.arange(jump_idx, len(self.gcd_x))
-            
+        (seg1_x, seg1_y), (seg2_x, seg2_y) = _split_segments(self.gcd_x, self.gcd_y)
+
         N_charge = (N_total // 2) + 1
         N_discharge_full = N_total - N_charge + 1
-        
+
         input_v_lims = (params['El'], params['Eh'])
-        
-        x1, y1, _ = self.extract_target_points(self.gcd_x[idx1], self.gcd_y[idx1], N_charge, mode_idx, input_v_lims)
-        x2_full, y2_full, _ = self.extract_target_points(self.gcd_x[idx2], self.gcd_y[idx2], N_discharge_full, mode_idx, input_v_lims)
-        
+
+        x1, y1, _ = self.extract_target_points(seg1_x, seg1_y, N_charge, mode_idx, input_v_lims)
+        x2_full, y2_full, _ = self.extract_target_points(seg2_x, seg2_y, N_discharge_full, mode_idx, input_v_lims)
+
         x2 = x2_full[1:] if len(x2_full) > 1 else x2_full
         y2 = y2_full[1:] if len(y2_full) > 1 else y2_full
-        
+
         return x1, y1, x2, y2
 
     @classmethod
@@ -437,7 +530,10 @@ class ModChiMacro(QWidget):
             s_pts = np.clip(np.interp(np.linspace(0, 1, n_pts), uC, S[uid]), S[0], S[-1])
             y_pts = np.interp(s_pts, S, Y)
         elif mode == 2:
-            t_Y = np.linspace(v_lims[0], v_lims[1], n_pts) if is_charge else np.linspace(v_lims[1], v_lims[0], n_pts)
+            # 目标电压取开区间内点：若把目标取成 El/Eh 本身，对齐步会写出 eh == el，
+            # 而 CHI 要求 eh 严格大于 el（原实现正是这样生成无效宏的）。
+            limits = np.linspace(v_lims[0], v_lims[1], n_pts + 2)[1:-1]
+            t_Y = limits if is_charge else limits[::-1]
             s_pts = np.clip(cls.find_crossings(Y_sm, S, t_Y, is_charge), S[0], S[-1])
             y_pts = t_Y
         else:
@@ -452,9 +548,9 @@ class ModChiMacro(QWidget):
     def write_voltage_macro(cls, fid, seg_data: dict, params: dict, eis_idx: int, cp_idx: int, is_first: bool) -> tuple:
         if len(seg_data['y']) == 0:
             return eis_idx, cp_idx
-        
+
         V_lst, is_ch = seg_data['y'], seg_data['is_charge']
-        
+
         # 从 params 读入全部动态控制项
         Ia, Ic = params['Ia'], params['Ic']
         Tc, Ta = params['Tc'], params['Ta']
@@ -464,57 +560,76 @@ class ModChiMacro(QWidget):
         delay = params['delay']
         si, cl = params['si'], params['cl']
         align_start = params.get('align_start', False)
-        
+        skipped = []
+
         if is_first:
             fid.write(f"# EIS-OCV\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-OCV\ntsave=EIS-OCV\ndelay: {cls.num2plain(delay)}\n\n")
-            
+
             if align_start:
                 # =========================================================================
                 # 【GCD 对齐参数说明与配置规则】
-                # CHI 要求 eh 严格大于 el (eh > el)。参数必须根据开路电压 (OCV) 与目标电位的关系动态设定：
+                # CHI 要求 eh 严格大于 el (eh > el)，否则该指令无效。参数按 OCV 与目标电位的关系设定：
                 # 1. 充电对齐 (OCV < Target, pn: p):
                 #    - pn 设为 'p' (充电极性)
                 #    - eh 设为目标对齐电压 (V_lst[0])，到达该电压时自动截止停机
-                #    - el 设为安全下限保护值 (El)，必须严格小于初始 OCV (例如 1.5 V 或 1.0 V)
+                #    - el 设为安全下限保护值 (El)，必须严格小于目标电压
                 # 2. 放电对齐 (OCV > Target, pn: n):
                 #    - pn 设为 'n' (放电极性)
-                #    - eh 设为安全上限保护值 (Eh)，必须严格大于初始 OCV (例如 2.5 V 或 4.0 V)
+                #    - eh 设为安全上限保护值 (Eh)，必须严格大于目标电压
                 #    - el 设为目标对齐电压 (V_lst[0])，降至该电压时自动截止停机
+                # 目标电压由 extract_target_points 取开区间内点，因此不会与 El/Eh 重合。
                 # =========================================================================
-                align_mode_str = "充电对齐 (OCV < Target)" if is_ch else "放电对齐 (OCV > Target)"
-                fid.write(f"# === GCD Alignment: {align_mode_str} ===\n")
-                fid.write(f"# Rules: if OCV < Target -> pn: p, eh: Target({V_lst[0]:.3f}V), el: Safety Low Limit({El}V)\n")
-                fid.write(f"#        if OCV > Target -> pn: n, eh: Safety High Limit({Eh}V), el: Target({V_lst[0]:.3f}V)\n")
-                fid.write(f"# Align to: {V_lst[0]:.3f} V\ntech: cp\nic: {cls.num2plain(Ic)}\nia: {cls.num2plain(Ia)}\n")
-                fid.write(f"eh: {cls.num2plain(Eh if not is_ch else V_lst[0])}\nel: {cls.num2plain(V_lst[0] if is_ch else El)}\ntc: {cls.num2plain(Tc)}\nta: {cls.num2plain(Ta)}\npn: {'p' if is_ch else 'n'}\n")
-                fid.write(f"si: {cls.num2plain(si)}\ncl: {cls.num2plain(cl)}\nrun\nsave=GCD-Align\ntsave=GCD-Align\ndelay: {cls.num2plain(delay)}\n\n")
-                
-                pn_s = 'p' if is_ch else 'n'
-                fid.write(f"# EIS-{eis_idx}\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-{pn_s}-{eis_idx}\ntsave=EIS-{pn_s}-{eis_idx}\ndelay: {cls.num2plain(delay)}\n\n")
-                eis_idx += 1
+                if step_is_valid(V_lst[0], is_ch, Eh, El):
+                    align_eh, align_el = step_limits(float(V_lst[0]), is_ch, Eh, El)
+                    align_mode_str = "充电对齐 (OCV < Target)" if is_ch else "放电对齐 (OCV > Target)"
+                    fid.write(f"# === GCD Alignment: {align_mode_str} ===\n")
+                    fid.write(f"# Rules: if OCV < Target -> pn: p, eh: Target({V_lst[0]:.3f}V), el: Safety Low Limit({El}V)\n")
+                    fid.write(f"#        if OCV > Target -> pn: n, eh: Safety High Limit({Eh}V), el: Target({V_lst[0]:.3f}V)\n")
+                    fid.write(f"# Align to: {V_lst[0]:.3f} V\ntech: cp\nic: {cls.num2plain(Ic)}\nia: {cls.num2plain(Ia)}\n")
+                    # 充电：eh = 目标、el = 安全下限；放电：eh = 安全上限、el = 目标。
+                    # 原实现写成 el = (V_lst[0] if is_ch else El)：充电时 eh == el（无效指令），
+                    # 放电时又永远停不到目标电压。
+                    fid.write(f"eh: {cls.num2plain(align_eh)}\nel: {cls.num2plain(align_el)}\ntc: {cls.num2plain(Tc)}\nta: {cls.num2plain(Ta)}\npn: {'p' if is_ch else 'n'}\n")
+                    fid.write(f"si: {cls.num2plain(si)}\ncl: {cls.num2plain(cl)}\nrun\nsave=GCD-Align\ntsave=GCD-Align\ndelay: {cls.num2plain(delay)}\n\n")
+
+                    pn_s = 'p' if is_ch else 'n'
+                    fid.write(f"# EIS-{eis_idx}\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-{pn_s}-{eis_idx}\ntsave=EIS-{pn_s}-{eis_idx}\ndelay: {cls.num2plain(delay)}\n\n")
+                    eis_idx += 1
+                else:
+                    skipped.append(("GCD-Align", float(V_lst[0])))
 
             for k in range(1, len(V_lst)):
                 nV = max(El, min(Eh, V_lst[k]))
+                if not step_is_valid(nV, is_ch, Eh, El):
+                    skipped.append((f"CP-{cp_idx}", float(nV)))
+                    cp_idx += 1
+                    continue
                 fid.write(f"# CP-{cp_idx}\ntech: cp\nic: {cls.num2plain(Ic)}\nia: {cls.num2plain(Ia)}\n")
                 fid.write(f"eh: {cls.num2plain(nV if is_ch else Eh)}\nel: {cls.num2plain(El if is_ch else nV)}\ntc: {cls.num2plain(Tc)}\nta: {cls.num2plain(Ta)}\npn: {'p' if is_ch else 'n'}\n")
                 fid.write(f"si: {cls.num2plain(si)}\ncl: {cls.num2plain(cl)}\nrun\nsave=GCD-{'p' if is_ch else 'n'}-{cp_idx}\ntsave=GCD-{'p' if is_ch else 'n'}-{cp_idx}\ndelay: {cls.num2plain(delay)}\n\n")
                 cp_idx += 1
-                
+
                 pn_s = 'p' if is_ch else 'n'
                 fid.write(f"# EIS-{eis_idx}\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-{pn_s}-{eis_idx}\ntsave=EIS-{pn_s}-{eis_idx}\ndelay: {cls.num2plain(delay)}\n\n")
                 eis_idx += 1
         else:
             for k in range(len(V_lst)):
                 nV = max(El, min(Eh, V_lst[k]))
+                if not step_is_valid(nV, is_ch, Eh, El):
+                    skipped.append((f"CP-{cp_idx}", float(nV)))
+                    cp_idx += 1
+                    continue
                 fid.write(f"# CP-{cp_idx}\ntech: cp\nic: {cls.num2plain(Ic)}\nia: {cls.num2plain(Ia)}\n")
                 fid.write(f"eh: {cls.num2plain(nV if is_ch else Eh)}\nel: {cls.num2plain(El if is_ch else nV)}\ntc: {cls.num2plain(Tc)}\nta: {cls.num2plain(Ta)}\npn: {'p' if is_ch else 'n'}\n")
                 fid.write(f"si: {cls.num2plain(si)}\ncl: {cls.num2plain(cl)}\nrun\nsave=GCD-{'p' if is_ch else 'n'}-{cp_idx}\ntsave=GCD-{'p' if is_ch else 'n'}-{cp_idx}\ndelay: {cls.num2plain(delay)}\n\n")
                 cp_idx += 1
-                
+
                 pn_s = 'p' if is_ch else 'n'
                 fid.write(f"# EIS-{eis_idx}\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-{pn_s}-{eis_idx}\ntsave=EIS-{pn_s}-{eis_idx}\ndelay: {cls.num2plain(delay)}\n\n")
                 eis_idx += 1
-                
+
+        for label, voltage in skipped:
+            fid.write(f"# SKIPPED {label}: 目标 {voltage:.4f} V 会产生 eh <= el 的无效指令，已跳过\n")
         return eis_idx, cp_idx
 
     @classmethod
@@ -524,25 +639,15 @@ class ModChiMacro(QWidget):
             N_total += 1
             
         mode_idx = params.get('mode', 2)
-        diff_X = np.diff(gcd_x)
-        jump_candidates = np.where(diff_X < -np.max(gcd_x) * 0.2)[0]
-        
-        if len(jump_candidates) > 0:
-            x_jump = jump_candidates[0]
-            idx1, idx2 = np.arange(0, x_jump + 1), np.arange(x_jump + 1, len(gcd_x))
-        else:
-            mIdx, mnIdx = np.argmax(gcd_y), np.argmin(gcd_y)
-            idx_5 = max(2, int(round(len(gcd_y) * 0.05)))
-            jump_idx = mIdx if (np.mean(gcd_y[:idx_5]) < np.mean(gcd_y[-idx_5:]) or gcd_y[idx_5] > gcd_y[0]) else mnIdx
-            idx1, idx2 = np.arange(0, jump_idx + 1), np.arange(jump_idx, len(gcd_x))
-            
+        (seg1_x, seg1_y), (seg2_x, seg2_y) = _split_segments(gcd_x, gcd_y)
+
         N_charge = (N_total // 2) + 1
         N_discharge_full = N_total - N_charge + 1
-        
+
         input_v_lims = (params['El'], params['Eh'])
-        
-        x1, y1, c1 = cls.extract_target_points(gcd_x[idx1], gcd_y[idx1], N_charge, mode_idx, input_v_lims)
-        x2_f, y2_f, c2 = cls.extract_target_points(gcd_x[idx2], gcd_y[idx2], N_discharge_full, mode_idx, input_v_lims)
+
+        x1, y1, c1 = cls.extract_target_points(seg1_x, seg1_y, N_charge, mode_idx, input_v_lims)
+        x2_f, y2_f, c2 = cls.extract_target_points(seg2_x, seg2_y, N_discharge_full, mode_idx, input_v_lims)
         
         x2 = x2_f[1:] if len(x2_f) > 1 else x2_f
         y2 = y2_f[1:] if len(y2_f) > 1 else y2_f

@@ -6,7 +6,7 @@ import pandas as pd
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, 
                              QLabel, QFileDialog, QMessageBox, QGroupBox, 
                              QComboBox, QDoubleSpinBox, QTableWidget, QTableWidgetItem, 
-                             QHeaderView, QCheckBox)
+                             QHeaderView, QCheckBox, QGridLayout)
 from PyQt6.QtCore import pyqtSignal
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
@@ -27,9 +27,54 @@ def parse_sort_key(filename: str):
     return (2, 2, 999999, fname)
 
 
+# 方案 B（无分峰列时）按 τ 窗口粗分物理量；阈值随体系变化，优先用方案 A 的峰归属
+_TAU_WINDOW_SEI = 5e-3
+_TAU_WINDOW_CT = 2.0
+
+
+def segment_key(segment_label, filename) -> tuple:
+    """把 GCD 分段或 DRT 结果映射成 (阶段, 序号) 键。
+
+    阶段：0=充电(p) / 1=放电(n) / 2=其他。优先用文件名（EIS-p-3 / GCD-n-2），
+    退化时用段落标签（Charge_3 / Discharge_2）。返回 None 表示无法定键。
+    """
+    match = re.search(r'(?:gcd|eis)[\-_]?([pn])?[\-_]?(\d+)', str(filename or ''), re.IGNORECASE)
+    if match:
+        direction = (match.group(1) or '').lower()
+        order = 0 if direction == 'p' else (1 if direction == 'n' else 2)
+        return (order, int(match.group(2)))
+
+    match = re.search(r'(charge|discharge|align)[\-_]?(\d+)?', str(segment_label or ''), re.IGNORECASE)
+    if match and match.group(2):
+        name = match.group(1).lower()
+        order = 0 if name == 'charge' else (1 if name == 'discharge' else 2)
+        return (order, int(match.group(2)))
+    return None
+
+
+def _index_segments(seg_groups) -> dict:
+    """建立 键 → 分段行 的索引（重复键保留先出现者）。"""
+    index = {}
+    for _, segment in seg_groups.iterrows():
+        key = segment_key(segment.get('Segment'), segment.get('File'))
+        if key is not None and key not in index:
+            index[key] = segment
+    return index
+
+
+def _lookup_segment(index, filename):
+    key = segment_key(None, filename)
+    return index.get(key) if key is not None else None
+
+
 class ModInSituGcd(QWidget):
     """批量原位中枢：负责原位分段GCD重构与批量DRT动力学阻抗演变曲线关联生成"""
     log_ready = pyqtSignal(str)
+
+    _CURRENT_PATTERN = re.compile(
+        r'current\s*(?:\(a\))?\s*[=:]\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)',
+        re.IGNORECASE,
+    )
 
     def __init__(self):
         super().__init__()
@@ -39,6 +84,8 @@ class ModInSituGcd(QWidget):
         self.drt_folder = None
         self.peak_columns = []
         self.peak_err_columns = []
+        self.peak_assignment = {'sei': None, 'ct': None, 'diff': None}
+        self.link_problem = ""
         self.plot_panel = QWidget()
         self._init_ui()
         self._init_plot_panel()
@@ -70,6 +117,24 @@ class ModInSituGcd(QWidget):
         self.table_files.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table_files.setMaximumHeight(160)
         lay_files.addWidget(self.table_files)
+
+        # 电池参数：容量轴的输入（Manual Current = 0 时自动从文件头解析）
+        grid_cell = QGridLayout()
+        grid_cell.setSpacing(4)
+        grid_cell.addWidget(QLabel("Active Mass (mg):"), 0, 0)
+        self.spin_mass_mg = QDoubleSpinBox()
+        self.spin_mass_mg.setRange(0.001, 100000.0)
+        self.spin_mass_mg.setDecimals(3)
+        self.spin_mass_mg.setValue(1.0)
+        grid_cell.addWidget(self.spin_mass_mg, 0, 1)
+        grid_cell.addWidget(QLabel("Manual Current (A):"), 1, 0)
+        self.spin_current = QDoubleSpinBox()
+        self.spin_current.setRange(0.0, 100.0)
+        self.spin_current.setDecimals(6)
+        self.spin_current.setValue(0.0)
+        self.spin_current.setToolTip("设为 0 时自动从 GCD 文件头解析 Current (A)")
+        grid_cell.addWidget(self.spin_current, 1, 1)
+        lay_files.addLayout(grid_cell)
 
         layout.addWidget(grp_files)
 
@@ -104,7 +169,61 @@ class ModInSituGcd(QWidget):
         lay_action.addWidget(self.btn_export)
 
         layout.addWidget(grp_action)
+
+        # 4. 峰归属：把分峰指派给物理量（默认峰1→R_SEI、峰2→R_ct、峰3→R_diff），
+        #    归属会随导出文件一起留痕，避免"哪个峰是 R_ct"变成隐含假设。
+        grp_assign = QGroupBox("4. Peak Assignment (峰 → 物理量)")
+        lay_assign = QGridLayout(grp_assign)
+        lay_assign.setSpacing(4)
+        self.dd_peak_sei = QComboBox()
+        self.dd_peak_ct = QComboBox()
+        self.dd_peak_diff = QComboBox()
+        for row, (label, combo) in enumerate(
+            (("R_SEI ←", self.dd_peak_sei), ("R_ct ←", self.dd_peak_ct), ("R_diff ←", self.dd_peak_diff))
+        ):
+            lay_assign.addWidget(QLabel(label), row, 0)
+            lay_assign.addWidget(combo, row, 1)
+        self.lbl_peak_assign_hint = QLabel("连接 DRT 结果目录后可用")
+        self.lbl_peak_assign_hint.setStyleSheet("color: gray; font-size: 11px;")
+        lay_assign.addWidget(self.lbl_peak_assign_hint, 3, 0, 1, 2)
+        for combo in (self.dd_peak_sei, self.dd_peak_ct, self.dd_peak_diff):
+            combo.currentTextChanged.connect(self._handle_peak_assignment_changed)
+        layout.addWidget(grp_assign)
+
         layout.addStretch()
+
+    def _refresh_peak_assignment_options(self):
+        """按当前分峰列刷新三个下拉框（刷新期间屏蔽信号，避免自触发重算）。"""
+        options = ["(none)"] + list(self.peak_columns)
+        for role, combo in (("sei", self.dd_peak_sei), ("ct", self.dd_peak_ct), ("diff", self.dd_peak_diff)):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(options)
+            current = self.peak_assignment.get(role)
+            combo.setCurrentText(current if current in options else "(none)")
+            combo.blockSignals(False)
+            combo.setEnabled(bool(self.peak_columns))
+
+        if self.peak_columns:
+            self.lbl_peak_assign_hint.setText(
+                f"可用分峰: {', '.join(self.peak_columns)}；改动会立即重算动力学演变"
+            )
+            self.lbl_peak_assign_hint.setStyleSheet("color: #2E7D32; font-size: 11px;")
+        else:
+            self.lbl_peak_assign_hint.setText("未检测到分峰列：需在批处理时挂接分峰模板")
+            self.lbl_peak_assign_hint.setStyleSheet("color: #D95319; font-size: 11px;")
+
+    def _handle_peak_assignment_changed(self, _text=None):
+        if not self.peak_columns:
+            return
+        self.set_peak_assignment(
+            sei=self.dd_peak_sei.currentText(),
+            ct=self.dd_peak_ct.currentText(),
+            diff=self.dd_peak_diff.currentText(),
+        )
+        if self.drt_mapped_df is not None or self.merged_df is not None:
+            self._link_drt_peak_evolution()
+            self._refresh_plot()
 
     def _init_plot_panel(self):
         plot_layout = QVBoxLayout(self.plot_panel)
@@ -132,6 +251,7 @@ class ModInSituGcd(QWidget):
         self.dd_x_axis = QComboBox()
         self.dd_x_axis.addItems([
             "Voltage (Continuous Charge -> Discharge)",
+            "Capacity (mAh/g) (0 -> Max -> 0)",
             "Time (Hours)", 
             "Time (Seconds)"
         ])
@@ -191,17 +311,27 @@ class ModInSituGcd(QWidget):
         self.lbl_drt_status.setStyleSheet("color: #2E7D32; font-weight: bold; font-size: 11px;")
         self.log_ready.emit(f"✅ 批量模块成功挂载 DRT 结果目录，就绪待匹配。")
 
-    def _read_chi_gcd_file(self, filepath: str) -> np.ndarray:
-        """从标准两列 CSV / TXT 文件中读取 (Time/sec, Potential/V) 数据"""
+    def _read_chi_gcd_file(self, filepath: str):
+        """读取 (Time/sec, Potential/V)，并解析文件头里的电流。
+
+        返回 `(data, metadata)`；`metadata['current']` 单位为安培。
+        这是容量轴的数据来源——用户文档承诺"Manual Current 为 0 时自动从文件头解析"。
+        """
         data_lines = []
-        is_data_section = False
+        metadata = {}
         with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
             for line in f:
                 line_str = line.strip()
                 if not line_str or line_str.startswith(('#', '%')):
                     continue
+                if 'current' not in metadata:
+                    match = self._CURRENT_PATTERN.search(line_str)
+                    if match:
+                        try:
+                            metadata['current'] = abs(float(match.group(1)))
+                        except ValueError:
+                            pass
                 if "time" in line_str.lower() or "potential" in line_str.lower() or "volt" in line_str.lower():
-                    is_data_section = True
                     continue
                 # 兼容无表头的纯数值文件
                 parts = line_str.replace(',', ' ').split()
@@ -212,7 +342,7 @@ class ModInSituGcd(QWidget):
                         data_lines.append((t_val, v_val))
                 except ValueError:
                     continue
-        return np.array(data_lines)
+        return np.array(data_lines), metadata
 
     def _reconstruct_gcd(self):
         if not self.raw_files:
@@ -220,7 +350,11 @@ class ModInSituGcd(QWidget):
             return
 
         include_align = self.chk_include_align.isChecked()
+        mass_g = max(float(self.spin_mass_mg.value()), 1e-9) / 1000.0
+        manual_current = float(self.spin_current.value())
         time_cum = 0.0
+        capacity_cum = 0.0
+        current_missing = False
         all_dfs = []
 
         for idx, fp in enumerate(self.raw_files):
@@ -229,7 +363,7 @@ class ModInSituGcd(QWidget):
             if "align" in fname and not include_align:
                 continue
 
-            data = self._read_chi_gcd_file(fp)
+            data, metadata = self._read_chi_gcd_file(fp)
             if data is None or len(data) == 0:
                 continue
 
@@ -241,10 +375,24 @@ class ModInSituGcd(QWidget):
             t_global = t_local + time_cum
             seg_label = "Align" if "align" in fname else (f"Charge_{key[2]}" if key[1] == 0 else f"Discharge_{key[2]}")
 
+            # 比容量坐标：充电段累加、放电段回退（按阶段定方向），缺电流则整段留空
+            current = manual_current if manual_current > 0 else metadata.get('current')
+            direction = 1.0 if key[1] == 0 else (-1.0 if key[1] == 1 else 0.0)
+            if current is not None and np.isfinite(current) and current > 0:
+                capacity = capacity_cum + direction * abs(current) * t_local / 3.6 / mass_g
+                current_column = np.full(n_pts, float(current))
+                capacity_cum = float(capacity[-1])
+            else:
+                capacity = np.full(n_pts, np.nan)
+                current_column = np.full(n_pts, np.nan)
+                current_missing = True
+
             all_dfs.append(pd.DataFrame({
                 'Time_s': t_global,
                 'Time_h': t_global / 3600.0,
                 'Voltage_V': voltage,
+                'Capacity_mAh_g': capacity,
+                'Current_A': current_column,
                 'Segment': seg_label,
                 'File': os.path.basename(fp)
             }))
@@ -255,6 +403,11 @@ class ModInSituGcd(QWidget):
             return
 
         self.merged_df = pd.concat(all_dfs, ignore_index=True)
+        if current_missing:
+            self.log_ready.emit(
+                "⚠️ 部分分段缺少电流信息（文件头无 Current (A) 且 Manual Current 为 0）："
+                "这些点的比容量将留空，容量横轴不可用。"
+            )
 
         if self.drt_folder:
             self._link_drt_peak_evolution()
@@ -263,114 +416,185 @@ class ModInSituGcd(QWidget):
         self._refresh_plot()
         self.log_ready.emit(f"⚡ 批量模块：原位 GCD 轨迹与阻抗演变数据重构完毕！")
 
+    def set_peak_assignment(self, sei=None, ct=None, diff=None):
+        """设置峰 → 物理量的归属（None 或 '(none)' 表示不指派）。"""
+        self.peak_assignment = {'sei': sei, 'ct': ct, 'diff': diff}
+
+    def _resolved_peak_assignment(self, peak_columns) -> dict:
+        """把默认约定实例化成具体列名，并剔除不存在的列。
+
+        默认约定（与既有文档一致）：峰1 → R_SEI，峰2 → R_ct，峰3 → R_diff。
+        """
+        resolved = dict(self.peak_assignment or {})
+        if resolved.get('sei') in (None, '', '(none)') and peak_columns:
+            resolved['sei'] = peak_columns[0]
+        if resolved.get('ct') in (None, '', '(none)'):
+            if len(peak_columns) > 1:
+                resolved['ct'] = peak_columns[1]
+            elif peak_columns:
+                resolved['ct'] = peak_columns[0]
+        if resolved.get('diff') in (None, '', '(none)') and len(peak_columns) > 2:
+            resolved['diff'] = peak_columns[2]
+        for role in ('sei', 'ct', 'diff'):
+            if resolved.get(role) not in peak_columns:
+                resolved[role] = None
+        return resolved
+
     def _link_drt_peak_evolution(self):
-        """核心匹配逻辑：严格按时序与段落绑定对应的电压与时间节点"""
-        summary_xlsx = os.path.join(self.drt_folder, "Batch_DRT_Summary_Report.xlsx")
-        records = []
+        """把批量 DRT 结果按**文件名键**（阶段 + 序号）绑定到 GCD 分段。
+
+        原实现用 `seg_groups.iloc[idx % len(seg_groups)]` 按下标取模：行数与段数不等时
+        会把电压/时间张冠李戴、甚至把充放电标反，静默产出错误结论。
+        """
         self.peak_columns = []
         self.peak_err_columns = []
-        
-        # 提取每段 GCD 的终止状态点（对应 EIS 测量的时刻）
-        seg_groups = self.merged_df.groupby('Segment', sort=False).last().reset_index()
+        self.link_problem = ""
 
+        seg_groups = self.merged_df.groupby('Segment', sort=False).last().reset_index()
+        segment_index = _index_segments(seg_groups)
+
+        records, unmatched = [], []
+        summary_xlsx = os.path.join(self.drt_folder, "Batch_DRT_Summary_Report.xlsx")
         if os.path.exists(summary_xlsx):
             try:
-                df_sum = pd.read_excel(summary_xlsx)
-                self.peak_columns = sorted([c for c in df_sum.columns if c.startswith('R_Peak_') and not c.endswith('_Err')],
-                                           key=lambda x: int(re.search(r'\d+', x).group()) if re.search(r'\d+', x) else 0)
-                self.peak_err_columns = [f"{c}_Err" for c in self.peak_columns if f"{c}_Err" in df_sum.columns]
-                
-                for idx, row in df_sum.iterrows():
-                    ref_seg = seg_groups.iloc[idx % len(seg_groups)]
-                    r_inf = row.get('R_inf_Ohm', 0.0)
-                    fname_str = str(row.get('Filename', ''))
-                    is_discharge = ('-n-' in fname_str.lower() or '_n_' in fname_str.lower() or 'discharge' in str(ref_seg['Segment']).lower())
-
-                    r_diff_phys = float(row.get('R_diff_phys_Ohm', 0.0))
-
-                    if self.peak_columns:
-                        r_pol = sum([row[c] for c in self.peak_columns]) + r_diff_phys
-                        r_ct = row[self.peak_columns[0]] if len(self.peak_columns) == 1 else (row[self.peak_columns[1]] if len(self.peak_columns) > 1 else row[self.peak_columns[0]])
-                        r_sei = row[self.peak_columns[0]] if len(self.peak_columns) > 1 else 0.0
-                        r_diff = r_diff_phys if r_diff_phys > 1e-4 else (row[self.peak_columns[-1]] if len(self.peak_columns) > 2 else 0.0)
-                    else:
-                        r_pol = 1.0; r_ct = 0.5; r_sei = 0.2; r_diff = 0.3
-
-                    ratio = (r_ct / r_pol) if r_pol > 1e-5 else 0.0
-
-                    rec_item = {
-                        'Point_Index': idx + 1,
-                        'Is_Discharge': is_discharge,
-                        'Segment': ref_seg['Segment'],
-                        'Voltage_V': ref_seg['Voltage_V'],
-                        'Time_s': ref_seg['Time_s'],
-                        'Time_h': ref_seg['Time_h'],
-                        'R_inf_Ohm': r_inf,
-                        'R_Total_Pol_Ohm': r_pol,
-                        'R_SEI_Ohm': r_sei,
-                        'R_ct_Ohm': r_ct,
-                        'R_diff_Ohm': r_diff,
-                        'R_ct_Ratio': ratio,
-                        'Source': row.get('Filename', f'Point_{idx+1}')
-                    }
-                    for pc in self.peak_columns:
-                        rec_item[pc] = float(row.get(pc, 0.0))
-                        rec_item[f'{pc}_Err'] = float(row.get(f'{pc}_Err', 0.0))
-
-                    records.append(rec_item)
-
-                if records:
-                    self.drt_mapped_df = pd.DataFrame(records)
-                    self.log_ready.emit(f"🔗 从汇总大表成功挂接 {len(self.drt_mapped_df)} 组动力学参数 (包含 {len(self.peak_columns)} 个独立分峰与 95% 置信带)！")
-                    return
+                records, unmatched = self._records_from_summary(summary_xlsx, segment_index)
             except Exception as e:
                 self.log_ready.emit(f"⚠️ 读取大表汇总失败 ({e})，切换为谱线安全模式。")
+                records, unmatched = [], []
 
-        # 方案 B: 独立谱图安全模式
-        drt_files = [os.path.join(self.drt_folder, f) for f in os.listdir(self.drt_folder) if f.endswith('.csv') and not f.startswith(('Batch', 'InSitu'))]
-        drt_files.sort(key=parse_sort_key)
+        if not records:
+            records, unmatched = self._records_from_spectra(segment_index)
 
-        for idx, fp in enumerate(drt_files):
-            try:
-                df = pd.read_csv(fp)
-                if 'Tau_s' not in df.columns or 'Gamma_Ohm' not in df.columns:
-                    continue
-                
-                tau = df['Tau_s'].values
-                gamma = np.maximum(df['Gamma_Ohm'].values, 0.0)
-                d_ln_tau = np.log(tau[1]) - np.log(tau[0])
+        if not records:
+            self.drt_mapped_df = None
+            self.link_problem = (
+                "DRT 结果与 GCD 分段无法匹配：请确认两边文件名含相同的阶段与序号"
+                "（例如 EIS-p-3.csv 对应 GCD-p-3.csv）。"
+            )
+            self.log_ready.emit("❌ " + self.link_problem)
+            return
 
-                r_total = float(np.sum(gamma) * d_ln_tau)
-                r_sei = float(np.sum(gamma[tau < 5e-3]) * d_ln_tau)
-                r_ct = float(np.sum(gamma[(tau >= 5e-3) & (tau < 2.0)]) * d_ln_tau)
-                r_diff = float(np.sum(gamma[tau >= 2.0]) * d_ln_tau)
+        self.drt_mapped_df = pd.DataFrame(records)
+        self.log_ready.emit(
+            f"🔗 按键匹配挂接 {len(records)} 组动力学参数"
+            f"（分峰 {len(self.peak_columns)} 个，含 95% 置信带）"
+        )
+        self._refresh_peak_assignment_options()
+        if unmatched:
+            shown = "、".join(str(name) for name in unmatched[:5])
+            more = f" 等 {len(unmatched)} 个" if len(unmatched) > 5 else ""
+            self.log_ready.emit(f"⚠️ 未匹配并已跳过: {shown}{more}")
 
-                ref_seg = seg_groups.iloc[idx % len(seg_groups)]
-                fname_str = os.path.basename(fp).lower()
-                is_discharge = ('-n-' in fname_str or '_n_' in fname_str or 'discharge' in str(ref_seg['Segment']).lower())
-                ratio = (r_ct / r_total) if r_total > 1e-5 else 0.0
+    def _records_from_summary(self, summary_xlsx, segment_index):
+        records, unmatched = [], []
+        df_sum = pd.read_excel(summary_xlsx)
+        self.peak_columns = sorted(
+            [c for c in df_sum.columns if c.startswith('R_Peak_') and not c.endswith('_Err')],
+            key=lambda x: int(re.search(r'\d+', x).group()) if re.search(r'\d+', x) else 0,
+        )
+        self.peak_err_columns = [f"{c}_Err" for c in self.peak_columns if f"{c}_Err" in df_sum.columns]
+        self.peak_assignment = self._resolved_peak_assignment(self.peak_columns)
+        if self.peak_columns:
+            self.log_ready.emit(
+                "峰归属: R_SEI ← " + str(self.peak_assignment['sei'])
+                + "，R_ct ← " + str(self.peak_assignment['ct'])
+                + "，R_diff ← " + str(self.peak_assignment['diff'])
+            )
+        elif len(df_sum) > 0:
+            self.log_ready.emit(
+                "⚠️ 汇总表不含分峰列：动力学阻抗 (R_pol / R_ct / R_SEI / R_diff) 不可用，"
+                "相关曲线与导出列将留空。请在批处理时挂接含 [Peak_Deconvolution] 的参数模板。"
+            )
 
-                records.append({
-                    'Point_Index': idx + 1,
-                    'Is_Discharge': is_discharge,
-                    'Segment': ref_seg['Segment'],
-                    'Voltage_V': ref_seg['Voltage_V'],
-                    'Time_s': ref_seg['Time_s'],
-                    'Time_h': ref_seg['Time_h'],
-                    'R_inf_Ohm': 0.0,
-                    'R_Total_Pol_Ohm': r_total,
-                    'R_SEI_Ohm': r_sei,
-                    'R_ct_Ohm': r_ct,
-                    'R_diff_Ohm': r_diff,
-                    'R_ct_Ratio': ratio,
-                    'Source': os.path.basename(fp)
-                })
-            except Exception:
+        for idx, row in df_sum.iterrows():
+            filename = str(row.get('Filename', ''))
+            ref_seg = _lookup_segment(segment_index, filename)
+            if ref_seg is None:
+                unmatched.append(filename or f"第 {idx + 1} 行")
                 continue
 
-        if records:
-            self.drt_mapped_df = pd.DataFrame(records)
-            self.log_ready.emit(f"🔗 谱线安全积分挂接完成: 成功绑定 {len(self.drt_mapped_df)} 组充放电状态与特征阻抗！")
+            assignment = self.peak_assignment
+            r_diff_phys = float(row.get('R_diff_phys_Ohm', 0.0))
+            if self.peak_columns:
+                r_pol = float(sum(row[c] for c in self.peak_columns) + r_diff_phys)
+                r_sei = float(row[assignment['sei']]) if assignment['sei'] else 0.0
+                r_ct = float(row[assignment['ct']]) if assignment['ct'] else np.nan
+                r_diff = float(row[assignment['diff']]) if assignment['diff'] else r_diff_phys
+            else:
+                r_pol = r_ct = r_sei = r_diff = np.nan
+
+            ratio = (r_ct / r_pol) if (np.isfinite(r_pol) and np.isfinite(r_ct) and r_pol > 1e-5) else np.nan
+            key = segment_key(None, filename)
+
+            record = {
+                'Point_Index': idx + 1,
+                'Is_Discharge': bool(key and key[0] == 1),
+                'Segment': ref_seg['Segment'],
+                'Voltage_V': ref_seg['Voltage_V'],
+                'Time_s': ref_seg['Time_s'],
+                'Time_h': ref_seg['Time_h'],
+                'R_inf_Ohm': float(row.get('R_inf_Ohm', 0.0)),
+                'R_Total_Pol_Ohm': r_pol,
+                'R_SEI_Ohm': r_sei,
+                'R_ct_Ohm': r_ct,
+                'R_diff_Ohm': r_diff,
+                'R_ct_Ratio': ratio,
+                'Source': filename,
+            }
+            for column in self.peak_columns:
+                record[column] = float(row.get(column, 0.0))
+                record[f'{column}_Err'] = float(row.get(f'{column}_Err', 0.0))
+            records.append(record)
+        return records, unmatched
+
+    def _records_from_spectra(self, segment_index):
+        """方案 B：汇总表不可用时，直接积分各谱的 DRT 曲线（按 τ 窗口粗分物理量）。"""
+        drt_files = [
+            os.path.join(self.drt_folder, name) for name in os.listdir(self.drt_folder)
+            if name.endswith('.csv') and not name.startswith(('Batch', 'InSitu'))
+        ]
+        drt_files.sort(key=parse_sort_key)
+
+        records, unmatched = [], []
+        for idx, path in enumerate(drt_files):
+            name = os.path.basename(path)
+            ref_seg = _lookup_segment(segment_index, name)
+            if ref_seg is None:
+                unmatched.append(name)
+                continue
+            try:
+                frame = pd.read_csv(path)
+                if 'Tau_s' not in frame.columns or 'Gamma_Ohm' not in frame.columns:
+                    unmatched.append(name)
+                    continue
+                tau = frame['Tau_s'].values
+                gamma = np.maximum(frame['Gamma_Ohm'].values, 0.0)
+                d_ln_tau = np.log(tau[1]) - np.log(tau[0])
+                r_total = float(np.sum(gamma) * d_ln_tau)
+                r_sei = float(np.sum(gamma[tau < _TAU_WINDOW_SEI]) * d_ln_tau)
+                r_ct = float(np.sum(gamma[(tau >= _TAU_WINDOW_SEI) & (tau < _TAU_WINDOW_CT)]) * d_ln_tau)
+                r_diff = float(np.sum(gamma[tau >= _TAU_WINDOW_CT]) * d_ln_tau)
+            except Exception:
+                unmatched.append(name)
+                continue
+
+            key = segment_key(None, name)
+            records.append({
+                'Point_Index': idx + 1,
+                'Is_Discharge': bool(key and key[0] == 1),
+                'Segment': ref_seg['Segment'],
+                'Voltage_V': ref_seg['Voltage_V'],
+                'Time_s': ref_seg['Time_s'],
+                'Time_h': ref_seg['Time_h'],
+                'R_inf_Ohm': 0.0,
+                'R_Total_Pol_Ohm': r_total,
+                'R_SEI_Ohm': r_sei,
+                'R_ct_Ohm': r_ct,
+                'R_diff_Ohm': r_diff,
+                'R_ct_Ratio': (r_ct / r_total) if r_total > 1e-5 else np.nan,
+                'Source': name,
+            })
+        return records, unmatched
 
     def _render_continuous_voltage_axis(self, df_charge, df_discharge, v_min, v_max):
         """构建连续充放电闭环电压横坐标轴，并施加单调保底防止回折"""
@@ -411,6 +635,12 @@ class ModInSituGcd(QWidget):
             xc, xd = self._render_continuous_voltage_axis(df_charge, df_discharge, v_min, v_max)
             x_label = "Cell Potential / Voltage (V) [Continuous Charge -> Discharge]"
             is_voltage = True
+        elif "Capacity" in x_mode:
+            # 比容量坐标本身已按充/放方向累加（充电上升、放电回落），无需镜像
+            xc = df_charge['Capacity_mAh_g'].values if len(df_charge) > 0 else np.array([])
+            xd = df_discharge['Capacity_mAh_g'].values if len(df_discharge) > 0 else np.array([])
+            x_label = "Specific Capacity (mAh/g) [0 -> Max -> 0]"
+            is_voltage = False
         elif "Hours" in x_mode:
             xc = df_charge['Time_h'].values if len(df_charge) > 0 else np.array([])
             xd = df_discharge['Time_h'].values if len(df_discharge) > 0 else np.array([])
@@ -423,6 +653,22 @@ class ModInSituGcd(QWidget):
             is_voltage = False
         return xc, xd, x_label, is_voltage
 
+    _KINETIC_COLUMNS = ("R_Total_Pol_Ohm", "R_ct_Ohm", "R_SEI_Ohm", "R_diff_Ohm")
+
+    def _kinetic_data_is_available(self) -> bool:
+        """动力学分项是否存在可用（有限）数值；缺失时不允许画出空图而不作解释。"""
+        if self.drt_mapped_df is None or len(self.drt_mapped_df) == 0:
+            return False
+        columns = [c for c in self._KINETIC_COLUMNS if c in self.drt_mapped_df.columns]
+        if not columns:
+            return False
+        return bool(np.isfinite(self.drt_mapped_df[columns].to_numpy(dtype=float)).any())
+
+    def _draw_unavailable_hint(self, message: str):
+        self.ax.text(0.5, 0.5, message, ha='center', va='center',
+                     transform=self.ax.transAxes, color='#D95319', fontsize=11.5, fontweight='bold')
+        self._apply_scientific_grid()
+
     def _refresh_plot(self):
         if self.merged_df is None:
             return
@@ -434,15 +680,22 @@ class ModInSituGcd(QWidget):
 
         # 1. 完整充放电 GCD 时序曲线
         if plot_view == "Full In-Situ GCD Profile":
-            x_col = 'Time_h' if "Hours" in x_mode else ('Time_s' if "Seconds" in x_mode else 'Time_h')
-            x_label = "Testing Time (Hours)" if "Hours" in x_mode else ("Testing Time (Seconds)" if "Seconds" in x_mode else "Testing Time (Hours)")
-            
+            if "Capacity" in x_mode:
+                x_col, x_label = 'Capacity_mAh_g', "Specific Capacity (mAh/g)"
+                title = "Reconstructed Full In-Situ GCD Profile (Voltage vs Capacity)"
+            elif "Seconds" in x_mode:
+                x_col, x_label = 'Time_s', "Testing Time (Seconds)"
+                title = "Reconstructed Full In-Situ GCD Chronological Profile"
+            else:
+                x_col, x_label = 'Time_h', "Testing Time (Hours)"
+                title = "Reconstructed Full In-Situ GCD Chronological Profile"
+
             for seg_name, group in self.merged_df.groupby('Segment', sort=False):
                 color = '#D95319' if "Charge" in seg_name else ('#0072BD' if "Discharge" in seg_name else '#7E2F8E')
                 self.ax.plot(group[x_col], group['Voltage_V'], color=color, linewidth=1.5, 
                              label=seg_name if seg_name in ["Align", "Charge_1", "Discharge_1", "Charge_2"] else None)
 
-            self.ax.set_title("Reconstructed Full In-Situ GCD Chronological Profile", fontweight='bold')
+            self.ax.set_title(title, fontweight='bold')
             self.ax.set_xlabel(x_label, fontweight='bold')
             self.ax.set_ylabel("Cell Potential / Voltage (V)", fontweight='bold')
 
@@ -508,6 +761,12 @@ class ModInSituGcd(QWidget):
                              ha='center', va='center', transform=self.ax.transAxes, color='gray', fontsize=12)
                 self._apply_scientific_grid()
                 return
+            if not self._kinetic_data_is_available():
+                self._draw_unavailable_hint(
+                    "Kinetic impedance unavailable:\n"
+                    "the linked batch summary has no deconvolution (R_Peak_*) columns."
+                )
+                return
 
             df = self.drt_mapped_df
             df_charge = df[~df['Is_Discharge']].sort_values('Point_Index')
@@ -543,6 +802,12 @@ class ModInSituGcd(QWidget):
         # 4. 电荷转移阻抗占比演变 (时间/电压自适应切换)
         elif "Kinetic Resistance Ratios" in plot_view:
             if self.drt_mapped_df is None or len(self.drt_mapped_df) == 0:
+                return
+            if not self._kinetic_data_is_available():
+                self._draw_unavailable_hint(
+                    "Kinetic resistance ratios unavailable:\n"
+                    "the linked batch summary has no deconvolution (R_Peak_*) columns."
+                )
                 return
 
             df = self.drt_mapped_df
@@ -581,6 +846,11 @@ class ModInSituGcd(QWidget):
             return
 
         try:
+            if self.drt_mapped_df is not None and len(self.drt_mapped_df) > 0 \
+                    and not self._kinetic_data_is_available():
+                self.log_ready.emit(
+                    "⚠️ 动力学阻抗列为空（未挂接分峰结果），导出表中 R_pol / R_ct / R_SEI / R_diff 将留空。"
+                )
             with pd.ExcelWriter(file_path) as writer:
                 if self.merged_df is not None:
                     self.merged_df.to_excel(writer, sheet_name='Full_GCD_Profile', index=False)
