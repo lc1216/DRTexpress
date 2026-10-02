@@ -379,7 +379,7 @@ class DRTConfig:
 ## 4. 扩展意见
 
 ### 4.1 科学能力
-1. **不确定度优先**：把 ARD/层次贝叶斯做成主路径（每个 τ 点一个精度超参），CI 用后验采样（NUTS）或 wild bootstrap 取代现在的 15 次残差重采样；对每个峰输出"面积 ± 95% CI + 是否可辨识"，直接消灭"面积 0 的假峰"。
+1. **不确定度优先**（⚠️ 本条中的 MCMC/NUTS 部分经评估后已决定不做，理由见 §16；wild bootstrap 已在 T4.7 落地）：把 ARD/层次贝叶斯做成主路径（每个 τ 点一个精度超参），CI 用后验采样或 wild bootstrap 取代现在的 15 次残差重采样；对每个峰输出"面积 ± 95% CI + 是否可辨识"，直接消灭"面积 0 的假峰"。
 2. **峰模型物理化**：用 ZARC / Cole-Cole（R‖CPE）替代纯经验的伪 Voigt；或用 AIC/BIC 做峰数选择，避免"输入峰数=输出峰数"的自证式分峰。
 3. **真正的 K-K 与线性度检验**：Lin-KK 残差 + 扰动幅值线性度检查，输出合规性结论而非一张残差图。
 4. **频段外推与一致性**：同一数据不同裁剪范围的反演结果对比（稳定性诊断）。
@@ -934,7 +934,6 @@ drtcli invert --config TEMPLATE.txt --input <file|dir>... --output DIR [--prefix
 | 项 | 状态 | 说明 |
 |---|---|---|
 | ZARC / Cole-Cole 峰模型 + AIC/BIC 选峰 | ⬜ | 需要用物理核替换经验伪 Voigt，并做峰数选择；工作量中等偏大 |
-| NUTS / wild bootstrap 后验采样 | ⬜ | 目前是解析高斯近似（13.1）；采样可给出非高斯分位数 |
 | Ω·cm² 面积归一化 | ⬜ | 原位模块已有 mAh/g 比容量；阻抗的面积归一化未做 |
 | Session 目录 / 可复现头信息 | ⬜ | 把配置快照 + git hash + 环境写进输出目录 |
 | 批量并行（进程池） | ⬜ | 当前 0.34 s/谱，100 谱约 35 s，尚不构成瓶颈 |
@@ -1112,7 +1111,6 @@ Bayesian DRT -> None / Bayesian Posterior / Bayesian Covariance / Bayesian Poste
 
 | 项 | 说明 |
 |---|---|
-| 真正的 MCMC（NUTS） | 本环境 `pymc`/`emcee` 均不可用；引入重型可选依赖需要你确认。当前用解析高斯后验抽样给出非对称分位数 |
 | GUI 端批量并行 | 并行只接在 `drtcli`（无 Qt 依赖、风险低）；GUI 批量仍是单线程 worker |
 | 参数预设、分峰撤销、原位多循环长表导出 | 交互与数据格式增强，未做 |
 
@@ -1140,3 +1138,57 @@ Bayesian DRT -> None / Bayesian Posterior / Bayesian Covariance / Bayesian Poste
 
 
 
+
+---
+
+# 16. 决策记录：不做 MCMC
+
+**决定（用户）**：不引入 MCMC，代码中也不保留任何 MCMC 机制。
+
+## 16.1 现状核实（决定作出时的实际状态）
+
+对全仓做了检索（`mcmc|emcee|pymc|numpyro|jax|metropolis|hamiltonian|hmc|nuts|burn-in|walker|markov`），
+命中的 4 处**全在文档**，且都是"未引入/不做"的说明。**代码中不存在 MCMC**：
+
+| 文件 | 命中内容 |
+|---|---|
+| `README.md` | "真正的 MCMC（NUTS）需要 pymc/emcee，当前未引入" |
+| `CODE_REVIEW.md` §4 | 原始审查里的阶段四设想（后验采样（NUTS）） |
+| `CODE_REVIEW.md` §13.4 / §15.7 | "未做"清单中的 NUTS 条目 |
+
+代码中的不确定度路径共 7 条，全部是解析或重采样，没有马尔可夫链、转移核、
+warmup/chains/walkers：
+
+| 路径 | 性质 |
+|---|---|
+| `Bayesian Covariance` | 解析后验协方差 `σ²(AᵀA + λL)⁻¹` |
+| `Bayesian Posterior Sampling` | 从**闭式**高斯后验独立抽 2000 个样本后取分位数（**不是 MCMC**） |
+| `Bootstrap Wild` | 残差乘 Rademacher 权重重解 |
+| `Bootstrap Residuals` | 残差重采样 |
+| `KKT Active Set` | 活跃集子块求逆 |
+| `Bayesian Posterior` | ARD 后验（scikit-learn `sigma_`） |
+| `None` | 关闭 |
+
+`np.random.default_rng` 的全部用途：解析抽样的正态随机数、wild bootstrap 的 ±1 符号、测试造数据。
+
+## 16.2 为什么不做（技术理由）
+
+1. **当前模型下 MCMC 不增加信息**：线性高斯似然 + 高斯先验的后验是闭式的，
+   解析协方差与解析抽样已经给出精确结果，MCMC 只会更慢、结果相同。
+2. **代价不对称**：一次反演 0.34 s，260 维 NUTS 通常是它的 10²–10⁴ 倍；
+   而且要引入种子、burn-in、收敛判据，**牺牲当前"逐位可复现"的资产**
+   （这是阶段三/四建立的审计链的一部分）。本机还缺 C 编译器，pytensor 纯 Python 后端实际跑不动。
+3. **收益只出现在我们尚未采用的模型上**：层次贝叶斯 λ、Student-t 重尾似然、
+   跨维峰数后验——这些都不是当前需求；若将来真要做，应作为独立课题单独评估，
+   而不是顺手塞进现有流程。
+
+## 16.3 替代方案（已落地，不依赖 MCMC）
+
+* λ 的不确定度：可在证据函数上做一维边缘化（`evidence(λ)` 加权）——**尚未实施**，
+  但它是零新增依赖、秒级、且不破坏可复现性的路线；需要时再单独提。
+* 非对称可信区间：`Bayesian Posterior Sampling`（解析抽样）已提供。
+* 异方差数据的稳健性：`Bootstrap Wild` 已提供。
+
+---
+
+*决策记录完。*
