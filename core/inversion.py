@@ -432,7 +432,7 @@ def _track_peaks(config: DRTConfig, tau_vec, gamma, d_ln_tau) -> dict:
 
     try:
         popt, pcov = curve_fit(
-            eng._batch_multi_pseudo_voigt, ln_tau, gamma,
+            eng.batch_multi_pseudo_voigt, ln_tau, gamma,
             p0=p0, bounds=(lower, upper), maxfev=3000,
         )
         perr = np.sqrt(np.diag(pcov)) if pcov is not None else np.zeros_like(popt)

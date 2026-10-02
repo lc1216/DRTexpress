@@ -232,7 +232,7 @@ def _clip_non_negative(x, tol=1e-9):
         )
     return np.maximum(x, 0.0)
 
-def _batch_multi_pseudo_voigt(x, *params):
+def batch_multi_pseudo_voigt(x, *params):
     y = np.zeros_like(x)
     for i in range(0, len(params), 4):
         amp, mu, sigma, eta = params[i:i+4]

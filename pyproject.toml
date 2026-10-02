@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drtexpress"
+version = "0.3.0"
+description = "Pro Electrochemical Workstation Assistant: DRT inversion, peak deconvolution, Lin-KK validation and in-situ EIS-GCD reconstruction"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Proprietary" }
+dependencies = [
+    "PyQt6>=6.5",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "scikit-learn>=1.2",
+    "qpsolvers>=4.0",
+    "pandas>=2.0",
+    "matplotlib>=3.7",
+    "openpyxl>=3.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+]
+
+[project.scripts]
+drtexpress = "main:main"
+
+[tool.setuptools]
+py-modules = ["main"]
+packages = ["core", "modules"]

@@ -782,7 +782,96 @@ README 与说明书此前承诺的 `Active Mass`、`Manual Current`、容量轴�
 
 ---
 
-*阶段二报告完。*
+# 12. 阶段三执行记录（工程化）
+
+## 12.1 T3.3：统一读取层 `core/io.py`（本阶段最有价值的一项）
+
+原先"读文件"的逻辑散落在至少四处，各有各的毛病：
+
+| 位置 | 原做法 | 后果 |
+|---|---|---|
+| 单谱加载 | 手写 `float()` 逐行解析 | 无编码回退、无表头映射、Z'' 符号全靠用户保证 |
+| 批量 worker | 同样的手写解析 | 同上 |
+| 批量预处理 | 同样的手写解析 | 把未归一的数据原样落盘 |
+| 叠加视图 | `np.loadtxt(delimiter=',' if .csv else None)` + 裸 `except: continue` | 制表符分隔的 .csv 会**静默消失** |
+| 原位 GCD | 自己解析时间/电位/电流 | 与 EIS 解析各写一套 |
+
+现在统一为 `core/io.py`：
+
+* `read_eis(path) -> EISData`：任意分隔符（逗号 / 制表符 / 空格 / 分号）、
+  编码回退（utf-8 → utf-8-sig → gbk → latin-1 → 忽略非法字节）、
+  **按表头名映射列**（列顺序可打乱；只有 `|Z|`+相位时自动换算）、
+  **Z'' 符号约定判定**、频率降序归一、无效行与重复频率清理；
+* `read_gcd(path) -> GCDData`：时间、电位与文件头电流（解析不到则为 `None`）；
+* 每一个判断（编码、映射、符号取反、丢弃行数）都记入 `notes`，**由界面显示给用户**，
+  不再默默替用户做决定；
+* 不依赖 Qt / matplotlib，可单独测试。
+
+接线的五个位置：单谱加载、批量 worker、批量预处理、EIS 叠加视图、原位 GCD 读取。
+
+**测试**：`tests/test_io.py`（14 项），含 `-Z''` 取反、GBK 回退、表头乱序、`|Z|`+相位换算、
+重复/非法频率清理、点数不足与无法解析时报错。
+
+执行中修掉的两个自身缺陷：
+
+1. **子串误匹配**：表头 `Z'` 会命中 `Z''`（`"z'" in "z''/ohm"` 为真），把虚部当实部用。
+   现改为"先匹配虚部、再匹配实部并排除已占用列"。
+2. **列截断**：原先只保留前三列数值，导致列顺序被打乱的 5 列文件无法按表头映射。
+   现保留全部列并把不等长行补齐为 NaN。
+
+另外把"至少几个点才能读"的策略从读取层移回消费者：读取层只要求"是一条谱"（≥2 点），
+能否反演由 `MIN_FREQ_POINTS` 判定——读取层不该替引擎做业务判定。
+
+## 12.2 T3.2：打包与卫生
+
+* 新增 `pyproject.toml`（元数据、8 项运行依赖、`dev` 附件、`drtexpress = main:main` 入口）
+  与 `requirements.txt`；`main.py` 增加 `main()` 入口函数（原先没有 `main`，控制台脚本会指向空目标）。
+  已用 `tomli` 解析校验全部键值，并实测 `main()` 可正常启动与退出（返回 0）。
+* `convert.py` → `tools/convert.py`：它是与主程序无关的独立小工具（自带 `QMainWindow` 与
+  `__main__`，仓库内无人 import），不再作为包模块分发，`git mv` 保留历史。
+* 清理死代码：单谱面板里从未被写入的日志框与其 `log()` 方法、
+  `chi_macro` 的模块级别名 `generate_chi_macro_from_gcd`、`models.py` 未使用的 numpy 导入；
+  跨模块使用的 `_batch_multi_pseudo_voigt` 去掉下划线改名为 `batch_multi_pseudo_voigt`。
+* 编译产物：`.gitignore` 覆盖 `__pycache__/`、`.pytest_cache/`、`tests/_artifacts/`，
+  并在阶段一/二那次提交中停止跟踪已被提交的 `.pyc`。
+
+> 诚实记录：`pip install --dry-run .` 在本机失败，原因是沙箱下 `pip` 自己的临时目录
+> `Permission denied`（与已知的 `mkdtemp` 权限问题同源），**不是打包配置问题**；
+> 元数据已用 `tomli` 解析校验，但"从零安装一遍"这一验证在本机没能完成。
+
+## 12.3 T3.1：CI 与运行说明
+
+* 新增 `.github/workflows/tests.yml`：Python 3.10 / 3.12 矩阵，安装 Qt 运行库后以
+  `QT_QPA_PLATFORM=offscreen` 跑全量测试（仓库有 GitHub remote）。
+* README 增加"安装、运行与测试"一节：安装命令、启动方式、测试命令，
+  以及三条开发约定（测试夹具为何不用 `tmp_path`、`core` 与 `modules` 的分层、
+  `tools/` 不属于分发包）。
+* `pytest.ini` 保持唯一配置来源（不在 `pyproject.toml` 里重复声明 pytest 配置，避免两处漂移）。
+
+> 未执行项：GitHub Actions 需要远端 runner，本机无法验证 workflow 本身是否可跑通；
+> 本地全量测试是通过的（下节）。首次 push 后应看一眼 Action 结果。
+
+## 12.4 T3.4：长任务体验 —— 本阶段未做（明确说明）
+
+批量反演已经在 `QThread` 里跑并有进度信号，取消/线程池/失败重试属于体验增强，
+优先级低于上面两项，故本阶段未实施，留待需要时再做。
+
+## 12.5 阶段三验收
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| T3.3 统一读取层 | ✅ | `core/io.py` + `tests/test_io.py`（14 项）+ 5 处接线 |
+| T3.2 打包与卫生 | ✅ | `pyproject.toml` / `requirements.txt` / `tools/` / 死代码清理 |
+| T3.1 CI 与说明 | ✅（workflow 未在远端验证） | `.github/workflows/tests.yml` + README 章节 |
+| T3.4 长任务体验 | ⬜ 未做 | 见 12.4 |
+
+全量测试：**132 → 146 项**（新增 14 项 I/O 测试），`compileall` 全部通过，
+`main()` 入口冒烟返回 0。
+
+---
+
+*阶段三报告完。剩余阶段四（层次贝叶斯不确定度、ZARC/Cole-Cole 峰模型、原位长表导出…）未开始。*
+
 
 
 

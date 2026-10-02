@@ -167,9 +167,14 @@ class WorkstationPlatform(QMainWindow):
         scrollbar = self.txt_log.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
 
-if __name__ == '__main__':
-    app = SafeApplication(sys.argv)
+def main(argv=None) -> int:
+    """程序入口（`pip install -e .` 之后可直接运行 `drtexpress`）。"""
+    app = SafeApplication(sys.argv if argv is None else list(argv))
     window = WorkstationPlatform()
     app.error_reporter = window.log_msg  # 被拦截的异常直接进平台日志
     window.show()
-    sys.exit(app.exec())
+    return app.exec()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

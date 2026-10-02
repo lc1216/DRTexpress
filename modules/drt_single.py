@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (QWidget, QFileDialog, QHBoxLayout, QVBoxLayout,
 from PyQt6.QtCore import pyqtSignal
 from core.models import DRTDataState
 from core.config import DRTConfig
+from core.io import read_eis
 from core.math_engine import MIN_FREQ_POINTS
 from core.workers import GlobalInversionWorker, PeakDeconvWorker, KKWorker
 from modules.components import ControlPanel, PlotPanel
@@ -212,35 +213,13 @@ class ModDrtSingle(QWidget):
             return
             
         try:
-            data_list = []
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith(('%', '#')): 
-                        continue
-                    parts = line.replace(',', ' ').split()
-                    try:
-                        nums = [float(p) for p in parts]
-                        if len(nums) >= 3: 
-                            data_list.append(nums[:3])
-                    except ValueError: 
-                        continue
-                        
-            data_matrix = np.array(data_list)
-            if data_matrix.shape[0] == 0 or data_matrix.shape[1] < 3:
-                raise ValueError("无效的数据格式。至少需要3列 (Freq, Z', Z'').")
-            
-            f_vec = data_matrix[:, 0]
-            Z = data_matrix[:, 1] + 1j * data_matrix[:, 2]
-            
-            valid = f_vec > 0
-            f_vec = f_vec[valid]
-            Z = Z[valid]
-            
-            if f_vec[0] < f_vec[-1]: 
-                f_vec = f_vec[::-1]
-                Z = Z[::-1]
-                
+            eis = read_eis(file_path)
+            for note in eis.notes:
+                self.log_ready.emit(f"ℹ️ {note}")
+
+            f_vec = eis.freq
+            Z = eis.z_exp
+
             self.raw_freq = f_vec.copy()
             self.raw_Z = Z.copy()
 

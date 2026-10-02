@@ -5,9 +5,6 @@
 （带 schema 版本、校验与模板读写），避免出现第二套会漂移的默认值。
 """
 
-import numpy as np
-
-
 class DRTDataState:
     """一条 EIS 谱及其反演产出（供绘图、导出与下游模块读取）。"""
 

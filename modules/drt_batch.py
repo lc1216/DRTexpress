@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt
 import core.math_engine as eng
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.inversion import invert
+from core.io import read_eis
 
 def parse_sort_key(filename: str):
     """
@@ -155,32 +156,20 @@ class BatchDRTWorker(QThread):
                 self.progress.emit(i + 1, total, filename)
                 
                 try:
-                    data_list = []
-                    with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-                        for line in f:
-                            line_str = line.strip()
-                            if not line_str or line_str.startswith(('#', '%')):
-                                continue
-                            parts = line_str.replace(',', ' ').split()
-                            try:
-                                nums = [float(p) for p in parts]
-                                if len(nums) >= 3:
-                                    data_list.append(nums[:3])
-                            except ValueError:
-                                continue
-                                
-                    data = np.array(data_list)
-                    if data.ndim != 2 or data.shape[1] < 3:
-                        skipped.append((filename, f"未解析出 3 列数值数据（有效行数 {len(data_list)}）"))
-                        self.error.emit(f"文件 {filename} 跳过: 未解析出 3 列数值数据")
-                        continue
-                    if data.shape[0] < eng.MIN_FREQ_POINTS:
-                        skipped.append((filename, f"有效数据行不足 {eng.MIN_FREQ_POINTS} 行（仅 {data.shape[0]} 行）"))
-                        self.error.emit(f"文件 {filename} 跳过: 有效数据行不足 {eng.MIN_FREQ_POINTS} 行")
-                        continue
+                    eis = read_eis(filepath)
+                except Exception as parse_error:
+                    skipped.append((filename, f"解析失败: {parse_error}"))
+                    self.error.emit(f"文件 {filename} 跳过: {parse_error}")
+                    continue
 
+                if len(eis) < eng.MIN_FREQ_POINTS:
+                    skipped.append((filename, f"有效数据行不足 {eng.MIN_FREQ_POINTS} 行（仅 {len(eis)} 行）"))
+                    self.error.emit(f"文件 {filename} 跳过: 有效数据行不足 {eng.MIN_FREQ_POINTS} 行")
+                    continue
+
+                try:
                     # 与单谱模块完全相同的唯一引擎
-                    result = invert(data[:, 0], data[:, 1] + 1j * data[:, 2], self.config)
+                    result = invert(eis.freq, eis.z_exp, self.config)
 
                     name_no_ext = os.path.splitext(filename)[0]
                     save_name = f"{self.prefix}-{name_no_ext}.csv" if self.prefix else f"{name_no_ext}_DRT.csv"
@@ -530,22 +519,10 @@ class ModDrtBatch(QWidget):
         success_count = 0
         for fp in self.raw_files:
             try:
-                data_list = []
-                with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
-                    for line in f:
-                        line_str = line.strip()
-                        if not line_str or line_str.startswith(('#', '%')):
-                            continue
-                        parts = line_str.replace(',', ' ').split()
-                        try:
-                            nums = [float(p) for p in parts]
-                            if len(nums) >= 3:
-                                data_list.append(nums[:3])
-                        except ValueError:
-                            continue
-
-                data = np.array(data_list)
-                if data.ndim == 2 and data.shape[0] > 0 and data.shape[1] >= 3:
+                # 统一读取层：分隔符/编码/表头映射/Z'' 符号一次性归一，再写标准三列
+                eis = read_eis(fp)
+                data = np.column_stack([eis.freq, np.real(eis.z_exp), np.imag(eis.z_exp)])
+                if data.shape[0] > 0 and data.shape[1] >= 3:
                     base_name = os.path.splitext(os.path.basename(fp))[0]
                     new_name = f"{prefix}-{base_name}{ext}" if prefix else f"{base_name}{ext}"
                     np.savetxt(os.path.join(out_dir, new_name), data, delimiter=delimiter, fmt='%.8e')
@@ -567,6 +544,33 @@ class ModDrtBatch(QWidget):
         self.dd_panel_view.setCurrentText("DRT Results Overlay")
         self.dd_panel_view.blockSignals(False)
         self._update_render_style_options("DRT Results Overlay")
+
+    def _load_overlay_curves(self, files):
+        """用统一读取层加载叠加视图曲线；返回 (曲线列表, 跳过清单)。
+
+        原先两处都是 `np.loadtxt(delimiter=... if .csv else None)` + 裸 `except: continue`：
+        分隔符猜错或编码不符时曲线会**静默消失**。现在由 core.io 负责解析并回报原因。
+        """
+        curves, skipped = [], []
+        for path in files:
+            try:
+                eis = read_eis(path)
+            except Exception as exc:
+                skipped.append(f"{os.path.basename(path)}（{exc}）")
+                continue
+            curves.append({
+                0: eis.freq,
+                1: np.real(eis.z_exp),
+                2: np.imag(eis.z_exp),
+                3: np.abs(eis.z_exp),
+                4: np.degrees(np.angle(eis.z_exp)),
+                5: -np.imag(eis.z_exp),
+            })
+        if skipped:
+            shown = "；".join(skipped[:5])
+            more = f" 等 {len(skipped)} 个" if len(skipped) > 5 else ""
+            self.log_ready.emit(f"⚠️ EIS 叠加视图跳过 {len(skipped)} 个文件: {shown}{more}")
+        return curves, skipped
 
     def _render_current_view(self):
         """绘图槽入口：任何绘图异常都就地降级为日志 + 画布提示，绝不抛出槽外。
@@ -608,42 +612,31 @@ class ModDrtBatch(QWidget):
             y_idx = self.dd_eis_y.currentIndex()
             x_label = self.dd_eis_x.currentText()
             y_label = self.dd_eis_y.currentText()
-            total_lines = len(files)
+            curves, _ = self._load_overlay_curves(files)
+            total_lines = len(curves)
 
             if "3D Waterfall Point-Line" in style and total_lines >= 3:
                 self.fig.subplots_adjust(left=0.05, right=0.95, top=0.95, bottom=0.05)
                 self.ax = self.fig.add_subplot(111, projection='3d')
-                
-                for idx, fpath in enumerate(files):
-                    try:
-                        data = np.loadtxt(fpath, delimiter=',' if fpath.endswith('.csv') else None)
-                        v = {0:data[:,0], 1:data[:,1], 2:data[:,2], 3:np.hypot(data[:,1], data[:,2]), 4:np.degrees(np.arctan2(data[:,2], data[:,1])), 5:-data[:,2]}
-                        line_color = plt.get_cmap(cmap_key)(idx / max(1, total_lines - 1))
-                        
-                        x_data = v[x_idx]
-                        y_data = np.full_like(x_data, idx)
-                        z_data = v[y_idx]
-                        
-                        self.ax.plot(x_data, y_data, z_data, linestyle='-', marker='o', 
-                                     markersize=2.5, color=line_color, linewidth=1.2, alpha=0.8)
-                    except: 
-                        continue
+
+                for idx, v in enumerate(curves):
+                    line_color = plt.get_cmap(cmap_key)(idx / max(1, total_lines - 1))
+                    x_data = v[x_idx]
+                    y_data = np.full_like(x_data, idx, dtype=float)
+                    z_data = v[y_idx]
+                    self.ax.plot(x_data, y_data, z_data, linestyle='-', marker='o', 
+                                 markersize=2.5, color=line_color, linewidth=1.2, alpha=0.8)
                 
                 self.ax.set_zlabel(y_label, fontweight='bold')
                 self._apply_scientific_grid(self.ax, f"EIS 3D Waterfall Profile ({total_lines} lines)", x_label, "Sequential Chronological Index", is_3d=True)
             else:
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)
                 self.ax = self.fig.add_subplot(111)
-                
-                for idx, fpath in enumerate(files):
-                    try:
-                        data = np.loadtxt(fpath, delimiter=',' if fpath.endswith('.csv') else None)
-                        v = {0:data[:,0], 1:data[:,1], 2:data[:,2], 3:np.hypot(data[:,1], data[:,2]), 4:np.degrees(np.arctan2(data[:,2], data[:,1])), 5:-data[:,2]}
-                        line_color = plt.get_cmap(cmap_key)(idx / max(1, total_lines - 1))
-                        self.ax.plot(v[x_idx], v[y_idx], '-', color=line_color, linewidth=1.5, alpha=0.8)
-                    except: 
-                        continue
-                    
+
+                for idx, v in enumerate(curves):
+                    line_color = plt.get_cmap(cmap_key)(idx / max(1, total_lines - 1))
+                    self.ax.plot(v[x_idx], v[y_idx], '-', color=line_color, linewidth=1.5, alpha=0.8)
+
                 if x_idx == 0: 
                     self.ax.set_xscale('log')
                 if y_idx == 0: 

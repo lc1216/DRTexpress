@@ -6,6 +6,32 @@
 
 ---
 
+## 安装、运行与测试
+
+```powershell
+# 1) 安装依赖（任选其一）
+pip install -r requirements.txt
+pip install -e .            # 或：可编辑安装，随后可直接运行 drtexpress
+
+# 2) 启动界面
+python main.py              # 或（安装后）drtexpress
+
+# 3) 运行测试（130+ 项，含端到端回归；无显示环境用 offscreen）
+python -m pytest
+```
+
+开发说明：
+
+* 测试配置在 `pytest.ini`；`conftest.py` 提供 `qapp`（无头 Qt）与 `tmp_workdir` 夹具。
+  夹具刻意不使用 pytest 的 `tmp_path`：部分 Windows 环境下 `tempfile.mkdtemp()` 生成的目录
+  连创建进程都无法访问，而 `os.makedirs` 正常，故测试自建临时目录并在同进程内清理。
+* 代码分层：`core/`（配置 schema、唯一反演引擎、Lin-KK、统一读取层、数值内核）与
+  `modules/`（五个界面模块）。界面只调用 `core` 的公开函数，不自己实现数值逻辑。
+* CI：`.github/workflows/tests.yml` 在 Python 3.10 / 3.12 上以 `QT_QPA_PLATFORM=offscreen` 跑全量测试。
+* `tools/convert.py` 是与主程序无关的独立小工具（两列互换），不随包分发。
+
+---
+
 ## 核心物理框架与配置匹配准则 (重要)
 
 在执行 DRT 反演前，需要根据选用的数学框架（Framework）与基函数类型（Basis Type）匹配对应的寄生元件开关（$L_0$ 电感与 $C_0$ 电容），以确保阻抗矩阵的条件数稳定并符合物理规律：

@@ -297,9 +297,8 @@ class ControlPanel(QWidget):
         self.btn_export_custom.setEnabled(False)
         layout.addWidget(self.btn_export_custom)
 
-        self.txt_log = QTextEdit(); self.txt_log.setReadOnly(True)
-        self.txt_log.setText("> Platform initialized. Clean Bayesian Routing Active.")
-        layout.addWidget(self.txt_log)
+        # 说明：原先这里还有一个只写不改的 QTextEdit（"Platform initialized"），
+        # 从未被任何代码写入；真实日志统一走 log_ready 信号显示在左侧平台日志。
         
     def _connect_signals(self):
         self.cb_gcv.toggled.connect(lambda checked: self.spin_lam.setEnabled(not checked))
@@ -419,11 +418,6 @@ class ControlPanel(QWidget):
     def _emit_params(self):
         self.run_inversion_requested.emit(self.get_config())
 
-
-    def log(self, msg: str):
-        self.txt_log.append(f"> {msg}")
-        scrollbar = self.txt_log.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
 
     def enable_processing(self, state: bool):
         self.btn_run_inv.setEnabled(state)

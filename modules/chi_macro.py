@@ -667,6 +667,3 @@ class ModChiMacro(QWidget):
                 fid, {'x': x2, 'y': y2, 'is_charge': c2}, params, e_idx, c_idx, False
             )
             fid.write("end\n")
-
-
-generate_chi_macro_from_gcd = ModChiMacro.generate_macro

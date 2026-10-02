@@ -12,6 +12,8 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 
+from core.io import read_gcd
+
 def parse_sort_key(filename: str):
     """提取充放电标识 (p/n) 与序号，确保物理测试时序对齐"""
     fname = os.path.basename(filename).strip()
@@ -70,11 +72,6 @@ def _lookup_segment(index, filename):
 class ModInSituGcd(QWidget):
     """批量原位中枢：负责原位分段GCD重构与批量DRT动力学阻抗演变曲线关联生成"""
     log_ready = pyqtSignal(str)
-
-    _CURRENT_PATTERN = re.compile(
-        r'current\s*(?:\(a\))?\s*[=:]\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)',
-        re.IGNORECASE,
-    )
 
     def __init__(self):
         super().__init__()
@@ -315,34 +312,14 @@ class ModInSituGcd(QWidget):
         """读取 (Time/sec, Potential/V)，并解析文件头里的电流。
 
         返回 `(data, metadata)`；`metadata['current']` 单位为安培。
-        这是容量轴的数据来源——用户文档承诺"Manual Current 为 0 时自动从文件头解析"。
+        解析本身交给 core.io.read_gcd（统一分隔符/编码处理）。
         """
-        data_lines = []
+        gcd = read_gcd(filepath)
+        data = np.column_stack([gcd.time, gcd.voltage])
         metadata = {}
-        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-            for line in f:
-                line_str = line.strip()
-                if not line_str or line_str.startswith(('#', '%')):
-                    continue
-                if 'current' not in metadata:
-                    match = self._CURRENT_PATTERN.search(line_str)
-                    if match:
-                        try:
-                            metadata['current'] = abs(float(match.group(1)))
-                        except ValueError:
-                            pass
-                if "time" in line_str.lower() or "potential" in line_str.lower() or "volt" in line_str.lower():
-                    continue
-                # 兼容无表头的纯数值文件
-                parts = line_str.replace(',', ' ').split()
-                try:
-                    if len(parts) >= 2:
-                        t_val = float(parts[0])
-                        v_val = float(parts[1])
-                        data_lines.append((t_val, v_val))
-                except ValueError:
-                    continue
-        return np.array(data_lines), metadata
+        if gcd.current is not None:
+            metadata['current'] = gcd.current
+        return data, metadata
 
     def _reconstruct_gcd(self):
         if not self.raw_files:
