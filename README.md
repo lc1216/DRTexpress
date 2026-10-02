@@ -128,6 +128,19 @@ python drtcli.py invert --config <模板.txt> --input <文件或目录>... --out
 
 * 点击 **`🏔️ 3. Run Peak Deconvolution`**，系统采用多重伪 Voigt（Pseudo-Voigt）函数执行非线性拟合，并对各峰面积积分提炼极化阻抗。
 
+#### 分峰模型与峰数选择（可选）
+
+* **Peak Shape**：默认 `Pseudo-Voigt`（经验峰形，行为与此前一致）；
+  可选 **`ZARC (Cole-Cole)`** 物理核——对应 `Z = R/(1+(jωτ₀)^α)` 的解析 DRT 峰形
+  `γ(lnτ) = (R/2π)·sin(απ)/(cosh(α·(lnτ−lnτ₀)) + cos(απ))`。
+  它的好处是**峰面积直接就是该支路电阻 R**（`∫γ dlnτ = R`），且会给出物理上有意义的
+  Cole-Cole 指数 α；代价是峰形受限，若真实分布偏离 ZARC 形态，拟合优度可能低于经验峰形。
+  选择会写进 `*_Parameters.txt`（`Peak_Model`）并被批量模块继承。
+* **Peak Count**：`Manual` 用你指定的峰数；`Auto (BIC)` 会在 1~N 之间按 BIC 自动选择峰数，
+  并在平台日志里打印每个候选的 R²、AIC、BIC 对照表，方便你判断"到底几个峰"。
+* 无论选哪种，界面交互（拖拽峰高/峰位、滚轮改宽度）与 ECM 看板都照常可用：
+  峰参数矩阵前三列在两种模型下语义一致（峰高、ln τ₀、等效宽度）。
+
 
 7. **查看等效电路看板**：在右侧下拉菜单中选择 **`Equivalent Circuit (ECM Parameters)`**，直观查看当前谱图的电路拓扑形式（如 $L_0 + R_s + (R_1 \parallel C_1) + \dots + C_0$）及欧姆阻抗、各支路阻抗 $R_k$、特征电容 $C_k$ 与特征频率 $f_0$。
 8. **模块化独立文件导出**：点击绿色的 **`📦 Select & Export Result Files...`**，在弹出的复选对话框中勾选需要生成的文件（支持 `.txt` 与 `.csv`）：

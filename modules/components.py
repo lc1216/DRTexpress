@@ -8,7 +8,7 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from core.config import DRTConfig
-from core.workers import pseudo_voigt_func
+from core.peaks import PEAK_MODELS, pseudo_voigt_func
 
 PANEL_QSS = """
 QCheckBox {
@@ -277,6 +277,19 @@ class ControlPanel(QWidget):
         
         self.spin_peaks = QSpinBox(); self.spin_peaks.setRange(1, 20); self.spin_peaks.setValue(3); self.spin_peaks.setMaximumWidth(45)
         peak_layout.addWidget(self.spin_peaks, 0, 3)
+
+        # 峰形模型：默认沿用经验伪 Voigt，ZARC（Cole-Cole）为可选的物理核
+        peak_layout.addWidget(QLabel("Peak Shape:"), 1, 0)
+        self.dd_peak_model = QComboBox(); self.dd_peak_model.addItems(list(PEAK_MODELS))
+        self.dd_peak_model.setToolTip(
+            "Pseudo-Voigt：经验峰形（默认）；ZARC (Cole-Cole)：物理核，峰面积即该支路电阻 R"
+        )
+        peak_layout.addWidget(self.dd_peak_model, 1, 1)
+
+        peak_layout.addWidget(QLabel("Peak Count:"), 1, 2)
+        self.dd_peak_count = QComboBox(); self.dd_peak_count.addItems(['Manual', 'Auto (BIC)'])
+        self.dd_peak_count.setToolTip("Auto (BIC) 会按 BIC 在 1~N 之间自动选择峰数，并在日志给出对照表")
+        peak_layout.addWidget(self.dd_peak_count, 1, 3)
         
         self.lbl_manual_tau = QLabel("Init Taus:"); self.lbl_manual_tau.setVisible(False)
         peak_layout.addWidget(self.lbl_manual_tau, 1, 0)
@@ -412,6 +425,8 @@ class ControlPanel(QWidget):
             f_min=self.spin_f_min.value(),
             f_max=self.spin_f_max.value(),
             ci_method=self.dd_ci.currentText(),
+            peak_model=self.dd_peak_model.currentText(),
+            peak_n_selection=self.dd_peak_count.currentText(),
         )
 
     def _emit_params(self):

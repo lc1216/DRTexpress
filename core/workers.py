@@ -1,32 +1,17 @@
 # core/workers.py
 import numpy as np
 from scipy.signal import find_peaks
-from scipy.optimize import curve_fit
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from core.inversion import invert
 from core.kk import lin_kk
-
-def pseudo_voigt_func(x, amp, mu, sigma, eta=0.25):
-    """
-    Pseudo-Voigt 峰形模型：
-    高斯核 (弥散过程) 与 洛伦兹核 (纯弛豫过程) 的线性凸组合
-    eta: 洛伦兹比例因子 (0 <= eta <= 1)
-    """
-    sigma = max(sigma, 1e-4)
-    gauss = np.exp(-((x - mu)**2) / (2.0 * sigma**2))
-    lorentz = 1.0 / (1.0 + ((x - mu) / sigma)**2)
-    return amp * ((1.0 - eta) * gauss + eta * lorentz)
-
-def multi_pseudo_voigt(x, *params):
-    """
-    多峰解卷积混合模型：每个峰 4 个自由度 [amp, mu, sigma, eta]
-    """
-    y = np.zeros_like(x)
-    for i in range(0, len(params), 4):
-        amp, mu, sigma, eta = params[i:i+4]
-        y += pseudo_voigt_func(x, amp, mu, sigma, eta)
-    return y
+from core.peaks import (
+    DEFAULT_PEAK_MODEL,
+    fit_peaks,
+    multi_pseudo_voigt,
+    pseudo_voigt_func,
+    select_peak_count,
+)
 
 class BaseWorker(QThread):
     # 注意：绝不要声明名为 finished 的信号。那会遮蔽 QThread.finished，
@@ -78,15 +63,55 @@ class GlobalInversionWorker(BaseWorker):
             self.work_done.emit()
 
 class PeakDeconvWorker(BaseWorker):
-    """支持 Pseudo-Voigt 峰形的高精度分峰解卷积工作器"""
+    """分峰解卷积：默认沿用经验伪 Voigt，可切换为 ZARC（Cole-Cole）物理核。
+
+    峰形、初值策略、面积与误差都交给 core.peaks 统一处理；本类只负责线程与信号，
+    并保持既有的输出契约（gamma_peaks / gamma_peak_sum / peak_params）。
+    """
+
     result_ready = pyqtSignal(dict)
 
-    def __init__(self, data_state, num_peaks: int, mode: str, manual_taus_str: str = ""):
+    def __init__(self, data_state, num_peaks: int, mode: str, manual_taus_str: str = "", config=None):
         super().__init__()
         self.data = data_state
         self.num_peaks = max(1, int(num_peaks))
         self.mode = mode
         self.manual_taus_str = manual_taus_str
+        self.config = config
+        self.model = getattr(config, "peak_model", None) or DEFAULT_PEAK_MODEL
+        self.n_selection = getattr(config, "peak_n_selection", None) or "Manual"
+
+    # ---------------------------------------------------------------- 初值
+    def _seed_taus(self) -> list:
+        tau = self.data.tau_vec
+        gamma = self.data.gamma
+        ln_tau = np.log(tau)
+        max_gamma = float(np.max(gamma)) if len(gamma) > 0 else 1.0
+
+        manual = []
+        if self.mode == 'Manual Init' and self.manual_taus_str.strip():
+            try:
+                raw = [float(x.strip()) for x in self.manual_taus_str.replace(';', ',').split(',') if x.strip()]
+                manual = [t for t in raw if t > 0][:self.num_peaks]
+            except Exception:
+                manual = []
+        if manual:
+            return manual
+
+        min_dist = max(1, len(gamma) // (self.num_peaks * 3))
+        peaks, _ = find_peaks(gamma, height=max_gamma * 0.02, distance=min_dist,
+                              prominence=max_gamma * 0.01)
+        if len(peaks) >= self.num_peaks:
+            top = sorted(peaks, key=lambda p: gamma[p], reverse=True)[:self.num_peaks]
+            return sorted(float(np.exp(ln_tau[p])) for p in top)
+
+        active = gamma > (max_gamma * 0.03)
+        ln_min = ln_tau[active].min() if np.any(active) else (ln_tau.min() + 0.5)
+        ln_max = ln_tau[active].max() if np.any(active) else (ln_tau.max() - 0.5)
+        existing = [ln_tau[p] for p in peaks]
+        needed = self.num_peaks - len(existing)
+        extra = np.linspace(ln_min, ln_max, needed + 2)[1:-1].tolist()
+        return [float(np.exp(mu)) for mu in sorted(existing + extra)]
 
     def run(self):
         try:
@@ -95,93 +120,58 @@ class PeakDeconvWorker(BaseWorker):
             if tau is None or gamma is None:
                 raise ValueError("缺失 DRT 数据，无法进行分峰解卷积。")
 
-            self.log_msg.emit(f"执行多重 Pseudo-Voigt 峰形解卷积 ({self.num_peaks} 峰, 模式: {self.mode})...")
             ln_tau = np.log(tau)
-            max_gamma = float(np.max(gamma)) if len(gamma) > 0 else 1.0
-            
-            p0 = []
-            bounds_lower = []
-            bounds_upper = []
+            seeds = self._seed_taus()
+            if not seeds:
+                raise ValueError("未能确定峰位初值。")
 
-            init_mus = []
-            if self.mode == 'Manual Init' and self.manual_taus_str.strip():
-                try:
-                    raw_taus = [float(x.strip()) for x in self.manual_taus_str.replace(';', ',').split(',') if x.strip()]
-                    raw_taus = [t for t in raw_taus if t > 0]
-                    if len(raw_taus) > 0:
-                        init_mus = [np.log(t) for t in raw_taus[:self.num_peaks]]
-                        self.num_peaks = len(init_mus)
-                except Exception as e:
-                    init_mus = []
-
-            if not init_mus:
-                min_dist = max(1, len(gamma) // (self.num_peaks * 3))
-                peaks, _ = find_peaks(gamma, height=max_gamma * 0.02, distance=min_dist, prominence=max_gamma * 0.01)
-                
-                if len(peaks) >= self.num_peaks:
-                    sorted_peaks = sorted(peaks, key=lambda p: gamma[p], reverse=True)[:self.num_peaks]
-                    init_mus = sorted([ln_tau[p] for p in sorted_peaks])
-                else:
-                    active_mask = gamma > (max_gamma * 0.03)
-                    ln_min = ln_tau[active_mask].min() if np.any(active_mask) else (ln_tau.min() + 0.5)
-                    ln_max = ln_tau[active_mask].max() if np.any(active_mask) else (ln_tau.max() - 0.5)
-
-                    existing_mus = [ln_tau[p] for p in peaks]
-                    needed = self.num_peaks - len(existing_mus)
-                    supplementary_mus = np.linspace(ln_min, ln_max, needed + 2)[1:-1].tolist()
-                    init_mus = sorted(existing_mus + supplementary_mus)
-
-            ln_span = ln_tau.max() - ln_tau.min()
-            d_ln = (ln_tau[1] - ln_tau[0]) if len(ln_tau) > 1 else 0.1
-
-            for mu in init_mus:
-                closest_idx = np.argmin(np.abs(ln_tau - mu))
-                amp_est = float(gamma[closest_idx])
-                
-                amp_init = max(amp_est, max_gamma * 0.1)
-                sigma_init = max(0.5, d_ln * 3.0)
-                eta_init = 0.25
-                
-                p0.extend([amp_init, float(mu), sigma_init, eta_init])
-                bounds_lower.extend([0.0, ln_tau.min() - 0.5, 0.05, 0.0])
-                bounds_upper.extend([max(max_gamma * 2.5, amp_init * 2.0, 10.0), ln_tau.max() + 0.5, max(ln_span * 0.5, 3.0), 1.0])
-
-            p0 = np.array(p0)
-            bounds = (np.array(bounds_lower), np.array(bounds_upper))
-
-            try:
-                popt, _ = curve_fit(
-                    multi_pseudo_voigt, ln_tau, gamma, 
-                    p0=p0, bounds=bounds, 
-                    method='trf', maxfev=6000, 
-                    ftol=1e-5, xtol=1e-5
+            if self.n_selection == "Auto (BIC)":
+                upper = max(self.num_peaks, 5)
+                candidates = tuple(range(1, upper + 1))
+                self.log_msg.emit(
+                    f"按 BIC 选择峰数（候选 1~{upper}，峰形: {self.model}）..."
                 )
-            except Exception as fit_err:
-                self.log_msg.emit(f"⚠️ 拟合未完全收敛 ({fit_err})，采用初始估计输出。")
-                popt = p0
+                fit, table = select_peak_count(ln_tau, gamma, model=self.model,
+                                               counts=candidates, criterion="BIC", init_taus=seeds)
+                for row in table:
+                    self.log_msg.emit(
+                        f"   n={row['n_peaks']}: R2={row['r2']:.6f}  AIC={row['aic']:.1f}  BIC={row['bic']:.1f}"
+                    )
+                self.num_peaks = fit.n_peaks
+            else:
+                self.log_msg.emit(f"执行 {self.num_peaks} 峰 {self.model} 解卷积（模式: {self.mode}）...")
+                fit = fit_peaks(ln_tau, gamma, model=self.model, init_taus=seeds)
 
-            peak_params = popt.reshape(-1, 4)
-            peak_params = peak_params[np.argsort(peak_params[:, 1])]
+            if not fit.success:
+                self.log_msg.emit(f"⚠️ {fit.message}，采用初值输出。")
 
-            gamma_peaks = np.zeros((len(tau), len(peak_params)))
-            for i in range(len(peak_params)):
-                amp, mu, sigma, eta = peak_params[i]
-                gamma_peaks[:, i] = pseudo_voigt_func(ln_tau, amp, mu, sigma, eta)
-
+            peak_params = fit.as_peak_param_matrix()
+            gamma_peaks = np.column_stack([component.curve for component in fit.components])
             gamma_peak_sum = np.sum(gamma_peaks, axis=1)
 
-            self.log_msg.emit(f"✅ 成功完成 {len(peak_params)} 峰 Pseudo-Voigt 拟合。各峰时间常数 τ (s): " + 
-                              ", ".join([f"{np.exp(p[1]):.2e}" for p in peak_params]))
+            self.log_msg.emit(
+                f"✅ {fit.n_peaks} 峰 {self.model} 拟合完成（R2={fit.r2:.6f}，BIC={fit.bic:.1f}）。"
+                f"各峰 τ (s): " + ", ".join(f"{np.exp(p[1]):.2e}" for p in peak_params)
+            )
+            if self.model != DEFAULT_PEAK_MODEL and fit.components:
+                alphas = ", ".join(f"{c.params.get('alpha', float('nan')):.3f}" for c in fit.components)
+                self.log_msg.emit(f"   ZARC 指数 α: {alphas}（面积即各峰 R，∫γ dlnτ = R）")
 
             self.result_ready.emit({
                 'gamma_peaks': gamma_peaks,
                 'gamma_peak_sum': gamma_peak_sum,
-                'peak_params': peak_params
+                'peak_params': peak_params,
+                'model': fit.model,
+                'r2': fit.r2,
+                'bic': fit.bic,
+                'aic': fit.aic,
+                'areas': [component.area for component in fit.components],
             })
         except Exception as e:
             self.error.emit(f"分峰解卷积失败: {str(e)}")
         finally:
             self.work_done.emit()
+
 
 
 class KKWorker(BaseWorker):

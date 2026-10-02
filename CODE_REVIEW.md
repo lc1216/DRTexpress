@@ -953,7 +953,73 @@ drtcli invert --config TEMPLATE.txt --input <file|dir>... --output DIR [--prefix
 
 ---
 
-*阶段四（第一切片）报告完。*
+# 14. 阶段四执行记录（续）：可选物理核 + AIC/BIC 选峰
+
+> 需求澄清（用户）：物理核**不替换**经验伪 Voigt，而是作为**可选项**并存。
+> 实现严格照此：默认仍是 `Pseudo-Voigt`，`ZARC (Cole-Cole)` 由用户显式选择。
+
+## 14.1 新增 `core/peaks.py`：一个模型表驱动的分峰模块
+
+```python
+PEAK_MODELS = ("Pseudo-Voigt", "ZARC (Cole-Cole)")
+fit_peaks(x, y, model=..., init_taus=[...])        -> PeakFit
+select_peak_count(x, y, model, counts, criterion)  -> (best_fit, 对照表)
+```
+
+* 两种峰形共用同一套初值策略、拟合、面积、误差与信息准则计算，调用方只换模型名；
+* `PeakFit` 提供 `components`（每峰的参数、曲线、面积、95% 误差）、`r2 / aic / bic`、
+  `as_peak_param_matrix()`（给界面用的 4 列矩阵）；
+* 界面契约保持不变：矩阵前三列在两种模型下语义一致（峰高、ln τ₀、等效宽度），
+  第 4 列伪 Voigt 为 η、ZARC 为 α —— 因此交互拖拽与 ECM 看板无需区分模型；
+* 峰形函数（`pseudo_voigt_func` / `multi_pseudo_voigt`）从 `workers.py` 迁到此处，
+  **全仓只剩一份实现**。
+
+## 14.2 物理核的正确性用两条独立判据钉死（不凭记忆写公式）
+
+ZARC（Cole-Cole）元素 `Z(ω) = R/(1+(jωτ₀)^α)` 的解析 DRT：
+
+```
+γ(ln τ) = (R / 2π) · sin(απ) / ( cosh(α·(ln τ − ln τ₀)) + cos(απ) )
+```
+
+我不是凭记忆采用的——先用 DRT 积分反算阻抗做了判定，候选公式 A（我更有把握的那个）**是错的**：
+
+| 候选公式 | ∫γ dlnτ（应为 R=1） | 反算阻抗最大相对偏差 |
+|---|---|---|
+| A：`sin((1−α)π)/(cosh((1−α)u) − cos((1−α)π))` | 8.90（α=0.9） | 7.1e+00（700%） |
+| **B：`sin(απ)/(cosh(αu) + cos(απ))`** | **1.000000** | **4.6e-12** |
+
+两条判据（面积 = R、阻抗一致）都写成了参数化测试（α = 0.5/0.6/0.7/0.8/0.85/0.9/0.95）。
+α → 1 时公式退化为 Debye 的 δ 峰（0/0），故把 α 钳到 0.999 并单独测试。
+
+## 14.3 AIC/BIC 峰数选择
+
+* `select_peak_count` 在候选峰数上逐个拟合，按 AIC（含小样本修正）或 BIC 取最小；
+  返回最优拟合与完整对照表；
+* 界面新增 `Peak Count: Manual / Auto (BIC)`；选 `Auto (BIC)` 时 worker 会在日志里
+  打印每个候选的 R²/AIC/BIC，再采用最优峰数——用户能看见"为什么是 2 个峰"；
+* 测试：合成双峰数据下 BIC 必须选中 2 峰；且 BIC 对多参数的惩罚强于 AIC。
+
+## 14.4 配置与界面接线
+
+* `DRTConfig` 新增 `peak_model` 与 `peak_n_selection`，随模板导出/继承；
+  `SCHEMA_VERSION` 由 2 升到 **3**（旧模板缺这两个字段会被明确拒绝，而不是静默取默认值）；
+* 单谱面板新增 `Peak Shape` 与 `Peak Count` 两个下拉，`get_config()` 一并读出；
+* `PeakDeconvWorker` 改为调用 `core.peaks`，保持既有输出契约
+  （`gamma_peaks / gamma_peak_sum / peak_params`），并新增 `model / r2 / aic / bic / areas`；
+* 分峰窗口的 `config` 是可选参数，因此既有调用方式与测试不受影响。
+
+## 14.5 验收
+
+测试：`tests/test_peaks.py`（21 项），覆盖物理判据、两模型拟合还原、等效宽度、
+峰数选择、默认仍为伪 Voigt、worker 接线、Auto (BIC) 生效、模板往返与非法值拦截。
+
+全量测试：**165 → 182 项**通过；`compileall` 通过。
+
+---
+
+*阶段四（续）报告完。*
+
 
 
 

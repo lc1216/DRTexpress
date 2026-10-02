@@ -18,7 +18,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, replace
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3  # v3: 新增 Peak_Model / Peak_N_Selection
 
 
 class ConfigError(ValueError):
@@ -53,6 +53,8 @@ _FIELDS = (
     ("ci_method", "CI_Method", str),
     ("peak_deconv_enabled", "Peak_Deconv_Enabled", bool),
     ("peak_tau_positions", "Peak_Tau_Positions", tuple),
+    ("peak_model", "Peak_Model", str),
+    ("peak_n_selection", "Peak_N_Selection", str),
 )
 
 _KEY_BY_FIELD = {name: key for name, key, _ in _FIELDS}
@@ -66,6 +68,8 @@ _DERIV_ORDERS = ("1st-order", "2nd-order")
 _BASIS_TYPES = ("Gaussian", "C4 Matern", "C2 Matern", "B-Splines", "Piecewise Linear")
 _RBF_SHAPES = ("FWHM Coefficient", "Shape Factor")
 _MODES = ("Standard DRT", "Bayesian DRT")
+_PEAK_MODELS = ("Pseudo-Voigt", "ZARC (Cole-Cole)")
+_PEAK_N_SELECTION = ("Manual", "Auto (BIC)")
 _BAYES_METHODS = ("Analytical (MAP)", "ARD Regression (Sklearn)")
 _CI_METHODS = {
     "Standard DRT": ("None", "KKT Active Set", "Bootstrap Residuals", "Bayesian Covariance"),
@@ -114,6 +118,8 @@ class DRTConfig:
 
     peak_deconv_enabled: bool = False
     peak_tau_positions: tuple = ()
+    peak_model: str = "Pseudo-Voigt"   # 可选物理核: Pseudo-Voigt / ZARC (Cole-Cole)
+    peak_n_selection: str = "Manual"   # Manual / Auto (BIC)
 
     # ------------------------------------------------------------------ 校验
     def validate(self) -> list:
@@ -165,6 +171,11 @@ class DRTConfig:
             problem("f_min", f"不能为负，当前 {self.f_min}")
         if float(self.f_max) <= float(self.f_min):
             problem("f_min", f"频段无效：f_min={self.f_min:g} Hz 不小于 f_max={self.f_max:g} Hz")
+
+        if self.peak_model not in _PEAK_MODELS:
+            problem("peak_model", f"未知峰形模型 {self.peak_model!r}，可选 {_PEAK_MODELS}")
+        if self.peak_n_selection not in _PEAK_N_SELECTION:
+            problem("peak_n_selection", f"未知峰数选择方式 {self.peak_n_selection!r}，可选 {_PEAK_N_SELECTION}")
 
         if self.peak_deconv_enabled:
             taus = tuple(self.peak_tau_positions or ())

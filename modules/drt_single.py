@@ -298,7 +298,8 @@ class ModDrtSingle(QWidget):
         manual_str = self.ctrl_panel.edit_manual_tau.text().strip() if hasattr(self.ctrl_panel, 'edit_manual_tau') else ""
         
         self.ctrl_panel.enable_post_processing(False)
-        self.peak_worker = PeakDeconvWorker(self.data_state, num_peaks, mode, manual_str)
+        self.peak_worker = PeakDeconvWorker(self.data_state, num_peaks, mode, manual_str,
+                                            config=self.ctrl_panel.get_config())
         self.peak_worker.log_msg.connect(self.log_ready.emit)
         self.peak_worker.error.connect(self.log_ready.emit)
         self.peak_worker.result_ready.connect(self._handle_peak_result)
