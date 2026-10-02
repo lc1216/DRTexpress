@@ -18,7 +18,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, replace
 
-SCHEMA_VERSION = 3  # v3: 新增 Peak_Model / Peak_N_Selection
+SCHEMA_VERSION = 4  # v4: 新增 Area_cm2（面积归一化，0 = 关闭）
 
 
 class ConfigError(ValueError):
@@ -55,6 +55,7 @@ _FIELDS = (
     ("peak_tau_positions", "Peak_Tau_Positions", tuple),
     ("peak_model", "Peak_Model", str),
     ("peak_n_selection", "Peak_N_Selection", str),
+    ("area_cm2", "Area_cm2", float),
 )
 
 _KEY_BY_FIELD = {name: key for name, key, _ in _FIELDS}
@@ -70,10 +71,17 @@ _RBF_SHAPES = ("FWHM Coefficient", "Shape Factor")
 _MODES = ("Standard DRT", "Bayesian DRT")
 _PEAK_MODELS = ("Pseudo-Voigt", "ZARC (Cole-Cole)")
 _PEAK_N_SELECTION = ("Manual", "Auto (BIC)")
+
+
+def available_ci_methods(mode: str) -> tuple:
+    """该模式下可用的置信区间方法（界面与校验共用这一份定义，避免两处漂移）。"""
+    return tuple(_CI_METHODS.get(mode, ()))
 _BAYES_METHODS = ("Analytical (MAP)", "ARD Regression (Sklearn)")
 _CI_METHODS = {
-    "Standard DRT": ("None", "KKT Active Set", "Bootstrap Residuals", "Bayesian Covariance"),
-    "Bayesian DRT": ("None", "Bayesian Posterior", "Bayesian Covariance"),
+    "Standard DRT": ("None", "KKT Active Set", "Bootstrap Residuals", "Bootstrap Wild",
+                     "Bayesian Covariance", "Bayesian Posterior Sampling"),
+    "Bayesian DRT": ("None", "Bayesian Posterior", "Bayesian Covariance",
+                     "Bayesian Posterior Sampling"),
 }
 
 _BOOL_TRUE = ("true", "1", "yes", "on")
@@ -120,6 +128,7 @@ class DRTConfig:
     peak_tau_positions: tuple = ()
     peak_model: str = "Pseudo-Voigt"   # 可选物理核: Pseudo-Voigt / ZARC (Cole-Cole)
     peak_n_selection: str = "Manual"   # Manual / Auto (BIC)
+    area_cm2: float = 0.0              # >0 时在报告中额外给出 Ω·cm² 归一化列（拟合本身不变）
 
     # ------------------------------------------------------------------ 校验
     def validate(self) -> list:
@@ -172,6 +181,8 @@ class DRTConfig:
         if float(self.f_max) <= float(self.f_min):
             problem("f_min", f"频段无效：f_min={self.f_min:g} Hz 不小于 f_max={self.f_max:g} Hz")
 
+        if float(self.area_cm2) < 0:
+            problem("area_cm2", f"电极面积不能为负，当前 {self.area_cm2}")
         if self.peak_model not in _PEAK_MODELS:
             problem("peak_model", f"未知峰形模型 {self.peak_model!r}，可选 {_PEAK_MODELS}")
         if self.peak_n_selection not in _PEAK_N_SELECTION:

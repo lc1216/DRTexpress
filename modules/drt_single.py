@@ -196,6 +196,7 @@ class ModDrtSingle(QWidget):
         self.ctrl_panel.run_peak_requested.connect(self._start_peak_deconv)
         self.ctrl_panel.run_kk_requested.connect(self._start_kk_check)
         self.ctrl_panel.export_custom_requested.connect(self._open_export_dialog)
+        self.ctrl_panel.export_figure_requested.connect(self._export_current_figure)
         self.ctrl_panel.axis_update_requested.connect(self._refresh_plot)
         self.plot_panel.dd_view.currentTextChanged.connect(self._refresh_plot)
         self.plot_panel.peaks_interacted.connect(self._handle_peaks_interacted)
@@ -334,6 +335,27 @@ class ModDrtSingle(QWidget):
         self.data_state.kk_fit_residual = payload.get('fit_residual')
         self.plot_panel.dd_view.setCurrentText('K-K Validation Residuals')
         self._refresh_plot()
+
+    def _export_current_figure(self):
+        """把当前画布导出为矢量图（SVG/PDF）或高分辨率位图（PNG）。
+
+        投稿与报告通常要矢量图；matplotlib 直接 savefig 即可，不需要重新绘图。
+        """
+        default_name = f"{self.current_filename or 'DRT'}_figure.png"
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export Current Figure",
+            os.path.join(os.getcwd(), default_name),
+            "Vector SVG (*.svg);;Vector PDF (*.pdf);;PNG 600dpi (*.png);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            dpi = 600 if path.lower().endswith(".png") else 300
+            self.plot_panel.canvas.figure.savefig(path, dpi=dpi, bbox_inches="tight")
+            self.log_ready.emit(f"✅ 当前图像已导出: {os.path.basename(path)}（{selected_filter}）")
+        except Exception as exc:
+            self.log_ready.emit(f"❌ 图像导出失败: {type(exc).__name__}: {exc}")
 
     def _open_export_dialog(self):
         """打开多文件选择导出对话框，独立输出各模块数据并保存分峰配置"""

@@ -1018,7 +1018,120 @@ ZARC（Cole-Cole）元素 `Z(ω) = R/(1+(jωτ₀)^α)` 的解析 DRT：
 
 ---
 
-*阶段四（续）报告完。*
+# 15. 阶段四执行记录（收尾）：不确定度、复现、单位、并行与矢量导出
+
+本节完成第 4 节里剩余的全部条目。
+
+## 15.1 T4.7 后验抽样与 wild bootstrap（两条新的不确定度路径）
+
+原有 `Bayesian Covariance` 给的是**对称**的 ±1.96σ 带宽。实际上 DRT 的 γ 有非负约束，
+靠近 0 的位置真实分布是**偏斜**的，对称带并不合适。新增两条路径：
+
+| 方法 | 做法 | 适用 |
+|---|---|---|
+| `Bayesian Posterior Sampling` | 从后验 `N(μ, σ²H⁻¹)` 抽 2000 个样本（Cholesky），截断到非负后取 2.5%/97.5% 分位数 | 需要非对称区间；顺带得到分位数 |
+| `Bootstrap Wild` | 残差乘 Rademacher 权重（±1）后重解，15 轮 | 噪声随 \|Z\| 变化的异方差数据（EIS 常见） |
+
+* 两者都用**固定随机种子**（`_CI_SEED`），可信区间属于报告级结果，必须可复现；
+* 抽样在系数空间进行、再经 Φ 变换，因此基函数框架下的相关性也被正确传播；
+* 一致性测试：抽样分位数与解析协方差在未被截断处一致（峰值带宽比值落在 0.85~1.15），
+  这是两条**独立实现**的交叉验证；
+* 截断点上的非对称性有专门测试（下界恒为 0、上界明显大于 0）。
+
+## 15.2 T4.5 会话记录与可复现性
+
+批量结果过一阵子就没人记得当初用的什么参数。输出目录现在固定写两份文件：
+
+* `Session_Info.txt`：UTC 时间、**git 提交号**、python/numpy/scipy/pandas/sklearn/qpsolvers 版本、
+  本次生效的配置全文、产物清单；
+* `Session_Parameters.txt`：**能被 `DRTConfig.from_file` 直接读回**的配置模板
+  （有测试保证往返相等，而不只是"写了点文字"）。
+
+git 提交号是纯文件读取（解析 `.git/HEAD`），不调用子进程——受限环境里 `subprocess` 容易踩坑。
+GUI 批量模块与 `drtcli` 都会写这两份文件。
+
+## 15.3 T4.6 Ω·cm² 面积归一化
+
+`DRTConfig.area_cm2`（默认 0 = 关闭，负数被校验拦下）。关键设计：**归一化只发生在报告层**。
+
+* 拟合、DRT 曲线、`R_inf_Ohm` 等既有列名全部保持实测单位不变
+  （下游原位模块按这些列名读取，改单位会静默破坏它）；
+* `area_cm2 > 0` 时汇总表**追加** `R_inf_Ohm_cm2`、`R_diff_phys_Ohm_cm2`、
+  `R_Peak_i_Ohm_cm2`、`R_Total_Pol_Ohm_cm2` 与 `Area_cm2` 列，DRT CSV 追加 `Gamma_Ohm_cm2`；
+* 回归钉子：同一份数据在开/关归一化下，**原始列与质量标记必须逐值不变**
+  （实现时确实踩到了——质量评分的总阻抗求和把 `_cm2` 列也算了进去，
+  导致同一份数据在归一化前后给出不同的质量标记；已修并有测试钉住）。
+
+## 15.4 T4.8 并行批处理
+
+`drtcli invert --jobs N`：**纯性能开关**，结果必须与串行逐值一致（有测试逐列比对汇总表、
+并用 `check_exact=True` 比对每个谱的 DRT 曲线 CSV）。
+
+并发实现优先用进程池；**受限环境自动退回线程池**并如实告知（本沙箱禁止命名管道，
+`ProcessPoolExecutor` 报 `PermissionError [WinError 5]`，正是走通了这条退回路径）。
+实测 6 谱：
+
+| 并发 | 用时 | 加速比 |
+|---|---|---|
+| `--jobs 1` | 28.1 s | 1.00× |
+| `--jobs 2` | 17.1 s | 1.64× |
+| `--jobs 4` | 11.5 s | **2.44×** |
+
+上表是**线程池**退回路线的成绩（进程池可用的机器上会更好，但本环境无法验证，故不声称）。
+
+## 15.5 T4.9 矢量图导出
+
+单谱面板新增 `🖼️ Export Current Figure (SVG/PDF/PNG)`：SVG/PDF 走矢量（300 dpi 参数对矢量无影响）、
+PNG 按 600 dpi 导出，取消对话框不产生文件。投稿与报告通常要矢量图，此前只能截图。
+
+## 15.6 执行中发现的真实缺口：配置有了、界面选不到
+
+GUI 冒烟（`QT_QPA_PLATFORM=offscreen` 起真机入口）暴露了一个测试没覆盖的问题：
+
+```
+Standard DRT -> ['None', 'KKT Active Set', 'Bootstrap Residuals', 'Bayesian Covariance']
+                 ↑ 少了 Bootstrap Wild 与 Bayesian Posterior Sampling
+```
+
+即 `core/config.py` 已接受、`inversion.py` 已实现这两条新路径，但**界面下拉里选不到**
+（下拉是硬编码列表）。测试此前只验证"配置接受 + 引擎能算"，没验证"用户能选到"。
+
+修法不是补两个字符串，而是**消除这份重复定义**：新增 `core.config.available_ci_methods(mode)`，
+界面下拉由它生成；并加了两条防漂移测试（两种模式下界面选项必须等于配置的选项列表；
+峰形/峰数下拉同理必须等于配置的枚举）。修好后界面确认为：
+
+```
+Standard DRT -> None / KKT Active Set / Bootstrap Residuals / Bootstrap Wild / Bayesian Covariance /
+                Bayesian Posterior Sampling
+Bayesian DRT -> None / Bayesian Posterior / Bayesian Covariance / Bayesian Posterior Sampling
+```
+
+这正是"端到端跑一遍真机入口"能抓到、而单元测试抓不到的问题。
+
+## 15.7 仍未做（明确记录，避免"看起来都做完了"）
+
+| 项 | 说明 |
+|---|---|
+| 真正的 MCMC（NUTS） | 本环境 `pymc`/`emcee` 均不可用；引入重型可选依赖需要你确认。当前用解析高斯后验抽样给出非对称分位数 |
+| GUI 端批量并行 | 并行只接在 `drtcli`（无 Qt 依赖、风险低）；GUI 批量仍是单线程 worker |
+| 参数预设、分峰撤销、原位多循环长表导出 | 交互与数据格式增强，未做 |
+
+## 15.8 本节验收
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| T4.7 后验抽样 / wild bootstrap | ✅ | `tests/test_uncertainty.py`（15 项，含两条独立实现的交叉验证） |
+| T4.5 会话记录 | ✅ | `tests/test_session_units.py`（8 项）+ 配置往返相等 |
+| T4.6 面积归一化 | ✅ | 同上（含"归一化不影响原始列与质量标记"的回归钉子） |
+| T4.8 并行 | ✅ | `tests/test_parallel_export.py` + 实测加速比 |
+| T4.9 矢量导出 | ✅ | 同上（真实 SVG 内容校验） |
+
+全量测试：**186 → 210 项**通过。
+
+---
+
+*阶段四收尾报告完。第 4 节列出的阶段性目标至此除 15.7 的三项外均已完成。*
+
 
 
 

@@ -32,6 +32,9 @@ _GCV_LOWER_BOUND = {
     "Im Data": -5,
 }
 _CI_BOOTSTRAP_ROUNDS = 15
+_POSTERIOR_DRAWS = 2000
+# 固定随机种子：可信区间属于报告级结果，必须可复现（不随运行次数变化）
+_CI_SEED = 20240501
 # TV 正则化用 IRLS 迭代：把 |D1·γ| 的 L1 罚逐次线性化为加权二次罚
 _TV_IRLS_ITERATIONS = 8
 
@@ -323,6 +326,32 @@ def _assemble_system(A_re_full, A_im_full, n_base_full, base_cols, z_exp, data_u
     return A, b, 2 * M, _GCV_LOWER_BOUND["Combined Re-Im Data"]
 
 
+def _posterior_covariance(H_full, sigma_sq):
+    """后验协方差 Sigma = sigma^2 * H^-1（对称化；奇异时退化为伪逆）。"""
+    try:
+        cov = sigma_sq * np.linalg.inv(H_full)
+    except np.linalg.LinAlgError:
+        cov = sigma_sq * np.linalg.pinv(H_full)
+    return (cov + cov.T) / 2.0
+
+
+def _posterior_percentiles(mu, cov, n_base, phi, gamma):
+    """从后验抽样并返回 2.5% / 97.5% 分位数（截断到非负）。"""
+    size = len(mu)
+    try:
+        chol = np.linalg.cholesky(cov + 1e-12 * np.eye(size))
+    except np.linalg.LinAlgError:
+        eigenvalues, eigenvectors = np.linalg.eigh(cov)
+        chol = eigenvectors @ np.diag(np.sqrt(np.maximum(eigenvalues, 0.0)))
+
+    rng = np.random.default_rng(_CI_SEED)
+    draws = mu[:, None] + chol @ rng.standard_normal((size, _POSTERIOR_DRAWS))
+    draws = np.clip(draws, 0.0, None)
+    gamma_draws = draws[n_base:] if phi is None else phi @ draws[n_base:]
+    return (np.percentile(gamma_draws, 2.5, axis=1),
+            np.percentile(gamma_draws, 97.5, axis=1))
+
+
 def _bounds_from_std(gamma, std):
     return np.clip(gamma - 1.96 * std, 0, None), gamma + 1.96 * std
 
@@ -378,15 +407,11 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
     if n_base > 0:
         H_full[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
 
-    if config.ci_method == "Bayesian Covariance":
+    if config.ci_method in ("Bayesian Covariance", "Bayesian Posterior Sampling"):
         # 线性高斯模型 + 高斯先验 N(0, (lambda*L)^-1) 下的后验协方差 Sigma = sigma^2 * H^-1。
         # 诚实边界：这是**无约束**后验（未考虑非负截断），属于标准工程近似；
         # 但它有明确的统计含义，且比"激活集子块求逆"对阈值不敏感。
-        try:
-            cov = sigma_sq * np.linalg.inv(H_full)
-        except np.linalg.LinAlgError:
-            cov = sigma_sq * np.linalg.pinv(H_full)
-        cov = (cov + cov.T) / 2.0
+        cov = _posterior_covariance(H_full, sigma_sq)
         std_theta = np.sqrt(np.maximum(np.diag(cov)[n_base:], 0.0))
         std_gamma = _propagate_std(phi, std_theta, cov[n_base:, n_base:])
 
@@ -396,12 +421,21 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
         except np.linalg.LinAlgError:
             trace_term = float(np.trace(np.linalg.pinv(H_full) @ penalty))
         n_parameters = int(A.shape[1])
-        lower, upper = _bounds_from_std(gamma, std_gamma)
-        return lower, upper, {
+        info = {
             "effective_dof": float(n_parameters - lam_opt * trace_term),
             "noise_sigma_sq": float(sigma_sq),
-            "ci_source": "Bayesian posterior covariance",
         }
+
+        if config.ci_method == "Bayesian Posterior Sampling":
+            # 从后验直接抽样再取分位数：不需要假设对称性，且非负截断后天然给出**非对称**区间。
+            lower, upper = _posterior_percentiles(mu, cov, n_base, phi, gamma)
+            info["ci_source"] = "posterior sampling (Gaussian, clipped at 0)"
+            info["posterior_draws"] = _POSTERIOR_DRAWS
+            return lower, upper, info
+
+        lower, upper = _bounds_from_std(gamma, std_gamma)
+        info["ci_source"] = "Bayesian posterior covariance"
+        return lower, upper, info
 
     if config.ci_method == "KKT Active Set":
         # 激活集必须在**系数**空间判定（非负约束加在 θ 上）；用 γ 的量级去筛 θ 是错的：
@@ -431,6 +465,24 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
         cov_theta[np.ix_(drt_positions, drt_positions)] = cov_active[n_active_base:, n_active_base:]
         lower, upper = _bounds_from_std(gamma, _propagate_std(phi, std_theta, cov_theta))
         return lower, upper, {"ci_source": "KKT active set"}
+
+    if config.ci_method == "Bootstrap Wild":
+        # wild bootstrap：残差乘 Rademacher 权重 (±1)，而不是有放回重抽。
+        # 电化学数据的噪声通常随 |Z| 变化（异方差），符号扰动比重抽更贴合这种结构。
+        rng = np.random.default_rng(_CI_SEED)
+        samples = []
+        fallback = np.asarray(gamma, dtype=float)
+        for _ in range(_CI_BOOTSTRAP_ROUNDS):
+            signs = rng.choice(np.array([-1.0, 1.0]), size=len(b))
+            b_boot = A @ mu + signs * residual
+            try:
+                mu_boot = eng.solve_nonneg_qp(A, b_boot, penalty, lam_opt, n_base, l1_shift)
+                samples.append(_gamma_of(mu_boot[n_base:], phi))
+            except Exception:
+                samples.append(fallback)
+        lower, upper = _bounds_from_std(gamma, np.std(np.array(samples), axis=0))
+        return lower, upper, {"bootstrap_rounds": _CI_BOOTSTRAP_ROUNDS,
+                              "ci_source": "wild bootstrap (Rademacher weights)"}
 
     if config.ci_method == "Bootstrap Residuals":
         samples = []

@@ -8,6 +8,7 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from core.config import DRTConfig
+from core.config import available_ci_methods
 from core.peaks import PEAK_MODELS, pseudo_voigt_func
 
 PANEL_QSS = """
@@ -61,7 +62,8 @@ class ControlPanel(QWidget):
     run_kk_requested = pyqtSignal()
     run_peak_requested = pyqtSignal()
     axis_update_requested = pyqtSignal()
-    export_custom_requested = pyqtSignal()  # 触发自定义多文件选择导出
+    export_custom_requested = pyqtSignal()
+    export_figure_requested = pyqtSignal()  # 触发自定义多文件选择导出
 
     def __init__(self):
         super().__init__()
@@ -310,6 +312,12 @@ class ControlPanel(QWidget):
         self.btn_export_custom.setEnabled(False)
         layout.addWidget(self.btn_export_custom)
 
+        # 矢量图导出：投稿/报告通常需要 SVG/PDF 或高分辨率 PNG
+        self.btn_export_figure = QPushButton("🖼️ Export Current Figure (SVG/PDF/PNG)")
+        self.btn_export_figure.setStyleSheet("background-color: #455A64; color: white; font-weight: bold; padding: 6px; font-size: 12px;")
+        self.btn_export_figure.setEnabled(False)
+        layout.addWidget(self.btn_export_figure)
+
         # 说明：原先这里还有一个只写不改的 QTextEdit（"Platform initialized"），
         # 从未被任何代码写入；真实日志统一走 log_ready 信号显示在左侧平台日志。
         
@@ -333,6 +341,7 @@ class ControlPanel(QWidget):
         self.btn_run_kk.clicked.connect(self.run_kk_requested.emit)
         self.btn_run_peak.clicked.connect(self.run_peak_requested.emit)
         self.btn_export_custom.clicked.connect(self.export_custom_requested.emit)
+        self.btn_export_figure.clicked.connect(self.export_figure_requested.emit)
 
     def _toggle_dynamic_ui(self):
         mode = self.dd_mode.currentText()
@@ -366,10 +375,9 @@ class ControlPanel(QWidget):
         self.dd_ci.blockSignals(True)
         current_ci = self.dd_ci.currentText()
         self.dd_ci.clear()
-        if is_standard:
-            options = ['None', 'KKT Active Set', 'Bootstrap Residuals', 'Bayesian Covariance']
-        else:
-            options = ['None', 'Bayesian Posterior', 'Bayesian Covariance']
+        # 下拉项由 core.config 生成：此前是硬编码列表，结果新增方法后
+        # 配置接受、引擎实现，但界面里选不到（冒烟测试发现的真实缺口）。
+        options = list(available_ci_methods(mode))
         self.dd_ci.addItems(options)
         if current_ci in options:
             self.dd_ci.setCurrentText(current_ci)
@@ -435,11 +443,14 @@ class ControlPanel(QWidget):
 
     def enable_processing(self, state: bool):
         self.btn_run_inv.setEnabled(state)
+        # 加载数据后画布上已有 EIS 图，允许直接导出图像
+        self.btn_export_figure.setEnabled(state)
 
     def enable_post_processing(self, state: bool):
         self.btn_run_kk.setEnabled(state)
         self.btn_run_peak.setEnabled(state)
         self.btn_export_custom.setEnabled(state)
+        self.btn_export_figure.setEnabled(state)
 
 
 class PlotPanel(QWidget):

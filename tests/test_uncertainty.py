@@ -141,3 +141,89 @@ def test_covariance_bounds_are_deterministic():
     second = invert(f, Z, config)
     assert np.array_equal(first.gamma_lower, second.gamma_lower)
     assert np.array_equal(first.gamma_upper, second.gamma_upper)
+
+
+# ------------------------------------------------ 后验抽样与 wild bootstrap
+def test_posterior_sampling_gives_valid_and_reproducible_intervals():
+    f, Z = _spectrum()
+    config = DRTConfig(ci_method="Bayesian Posterior Sampling")
+
+    first = invert(f, Z, config)
+    second = invert(f, Z, config)
+
+    assert first.gamma_lower is not None
+    assert (first.gamma_lower >= 0).all() and (first.gamma_upper >= first.gamma_lower).all()
+    peak = int(np.argmax(first.gamma))
+    assert first.gamma_lower[peak] <= first.gamma[peak] <= first.gamma_upper[peak]
+    # 固定种子 → 必须逐位可复现
+    assert np.array_equal(first.gamma_lower, second.gamma_lower)
+    assert np.array_equal(first.gamma_upper, second.gamma_upper)
+    assert first.diagnostics.get("posterior_draws"), first.diagnostics
+
+
+def test_posterior_sampling_intervals_are_asymmetric_where_clipping_bites():
+    """截断到非负之后，区间不应再是关于解对称的——这正是抽样相对 ±1.96σ 的价值。"""
+    f, Z = _spectrum()
+    result = invert(f, Z, DRTConfig(ci_method="Bayesian Posterior Sampling"))
+
+    width_up = result.gamma_upper - result.gamma
+    width_down = result.gamma - result.gamma_lower
+    # 找到解本身接近 0、但上界明显大于 0 的点：这些点必然非对称
+    clamped = (result.gamma < 1e-9) & (result.gamma_upper > 1e-6)
+    assert clamped.any(), "没有出现被截断的点，无法检验非对称性"
+    assert (width_up[clamped] > width_down[clamped]).all(), "截断点的区间仍是对称的"
+    assert (result.gamma_lower[clamped] == 0).all()
+
+
+def test_posterior_sampling_agrees_with_the_analytic_covariance():
+    """两条独立实现（解析协方差 vs 抽样分位数）在未被截断处应当一致。"""
+    f, Z = _spectrum()
+    analytic = invert(f, Z, DRTConfig(ci_method="Bayesian Covariance"))
+    sampled = invert(f, Z, DRTConfig(ci_method="Bayesian Posterior Sampling"))
+
+    analytic_width = analytic.gamma_upper - analytic.gamma_lower
+    sampled_width = sampled.gamma_upper - sampled.gamma_lower
+    peak = int(np.argmax(analytic.gamma))
+
+    ratio = sampled_width[peak] / analytic_width[peak]
+    assert 0.85 < ratio < 1.15, f"抽样与解析带宽不一致: 比值 {ratio:.3f}"
+
+
+def test_posterior_sampling_narrows_with_a_stronger_prior():
+    f, Z = _spectrum()
+    weak = invert(f, Z, DRTConfig(ci_method="Bayesian Posterior Sampling",
+                                  use_gcv=False, lam_manual=1e-6))
+    strong = invert(f, Z, DRTConfig(ci_method="Bayesian Posterior Sampling",
+                                    use_gcv=False, lam_manual=1e-2))
+    assert np.median(_widths(strong)) < np.median(_widths(weak))
+
+
+def test_wild_bootstrap_produces_valid_bounds_and_widens_with_noise():
+    f_clean, Z_clean = _spectrum(noise=0.0005)
+    f_noisy, Z_noisy = _spectrum(noise=0.01, seed=11)
+    config = DRTConfig(ci_method="Bootstrap Wild", use_gcv=False, lam_manual=1e-4)
+
+    clean = invert(f_clean, Z_clean, config)
+    noisy = invert(f_noisy, Z_noisy, config)
+
+    assert (clean.gamma_lower >= 0).all() and (clean.gamma_upper >= clean.gamma_lower).all()
+    peak = int(np.argmax(clean.gamma))
+    assert clean.gamma_lower[peak] <= clean.gamma[peak] <= clean.gamma_upper[peak]
+    assert np.median(_widths(noisy)) > np.median(_widths(clean))
+    assert clean.diagnostics.get("bootstrap_rounds"), clean.diagnostics
+
+
+def test_wild_bootstrap_is_deterministic():
+    f, Z = _spectrum()
+    config = DRTConfig(ci_method="Bootstrap Wild")
+    first = invert(f, Z, config)
+    second = invert(f, Z, config)
+    assert np.array_equal(first.gamma_lower, second.gamma_lower)
+    assert np.array_equal(first.gamma_upper, second.gamma_upper)
+
+
+def test_new_ci_methods_are_accepted_by_the_config_schema():
+    assert DRTConfig(ci_method="Bootstrap Wild").validate() == []
+    assert DRTConfig(ci_method="Bayesian Posterior Sampling").validate() == []
+    # 贝叶斯模式下不应提供 wild bootstrap（它的解算路径不同）
+    assert DRTConfig(mode="Bayesian DRT", ci_method="Bootstrap Wild").validate()

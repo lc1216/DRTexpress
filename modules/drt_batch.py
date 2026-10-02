@@ -17,7 +17,7 @@ import core.math_engine as eng
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.inversion import invert
 from core.io import read_eis
-from core.reporting import summary_row, write_summary_workbook
+from core.reporting import summary_row, write_session_files, write_summary_workbook
 
 def parse_sort_key(filename: str):
     """
@@ -184,7 +184,8 @@ class BatchDRTWorker(QThread):
                     }).to_csv(save_path, index=False, float_format='%.8e')
 
                     # 汇总行由 core.reporting 统一构造：GUI 与命令行输出逐列一致
-                    summary_records.append(summary_row(result, filename, i + 1))
+                    summary_records.append(summary_row(result, filename, i + 1,
+                                               area_cm2=self.config.area_cm2))
                     if summary_records[-1].get("Quality_Flags"):
                         self.error.emit(
                             f"⚠️ {filename} 质量提示: {summary_records[-1]['Quality_Flags']}"
@@ -201,6 +202,11 @@ class BatchDRTWorker(QThread):
             written = write_summary_workbook(summary_records, skipped, summary_path)
             if not written:
                 summary_path = ""
+            # 会话记录：时间 / git 提交 / 环境 / 本次生效的配置（可被程序读回）
+            write_session_files(
+                self.out_dir, self.config,
+                outputs=[summary_path] if summary_path else [],
+            )
 
         except Exception as e:
             self.error.emit(f"流水线终止错误: {str(e)}")

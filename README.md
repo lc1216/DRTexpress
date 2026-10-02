@@ -21,17 +21,39 @@ python -m pytest
 
 # 4) 无头命令行（不需要 Qt，适合脚本化批处理与回归）
 python drtcli.py inspect <file>...            # 只读文件，打印解析判断（编码/列映射/Z'' 符号）
-python drtcli.py invert --config <模板.txt> --input <文件或目录>... --output <目录> [--prefix P]
+python drtcli.py invert --config <模板.txt> --input <文件或目录>... --output <目录> [--prefix P] [--jobs N]
 #    退出码：0 全部成功 / 1 有文件被跳过 / 2 致命错误（模板非法或没有可处理文件）
+#    --jobs N：并发处理文件（优先进程池，受限环境自动退回线程池）。结果与串行逐值一致。
+#    实测 6 谱：--jobs 1 = 28.1 s，--jobs 4 = 11.5 s（2.44×，线程池退回路线）
 ```
+
+每次批量输出目录里都会写两份**复现记录**：
+
+* `Session_Info.txt`：UTC 时间、git 提交号、python/numpy/scipy 等版本、本次生效的配置、产物清单；
+* `Session_Parameters.txt`：可直接被程序读回的配置模板（下次 `--config` 直接用它即可复现）。
+
+面积归一化：在模板里设置 `Area_cm2`（电极面积，0 = 关闭）后，汇总表会**追加**
+`R_inf_Ohm_cm2` / `R_Peak_i_Ohm_cm2` / `R_Total_Pol_Ohm_cm2` 等列，DRT 曲线文件追加
+`Gamma_Ohm_cm2`。原始列始终是实测单位（下游与既有习惯不受影响）。
 
 不确定度：
 
-* 单谱模块的 `Confidence Interval` 下拉新增 **`Bayesian Covariance`**：
-  在线性高斯模型 + 高斯先验下由后验协方差 `Σ = σ²(AᵀA + λL)⁻¹` 给出 ±1.96σ 可信带
-  （基函数框架下经 `ΦΣΦᵀ` 传播到 γ），并在诊断里报告**有效自由度**与噪声方差估计。
-* 该区间来自**无约束**高斯后验（未考虑非负截断），是标准工程近似；
+* 单谱模块的 `Confidence Interval` 下拉提供的选项：
+  * **`Bayesian Covariance`**：线性高斯模型 + 高斯先验下由后验协方差 `Σ = σ²(AᵀA + λL)⁻¹`
+    给出 ±1.96σ 可信带（基函数框架下经 `ΦΣΦᵀ` 传播到 γ），并报告**有效自由度**与噪声方差；
+  * **`Bayesian Posterior Sampling`**：从同一后验抽 2000 个样本、截断到非负后取 2.5%/97.5%
+    分位数——γ 有非负约束，靠近 0 的位置真实分布是偏斜的，这条路径给出的区间**非对称**，
+    比 ±1.96σ 更贴合实际；
+  * **`Bootstrap Wild`**：残差乘 ±1 随机权重后重解（异方差数据比残差重抽更合适）；
+  * `KKT Active Set` / `Bootstrap Residuals` 为早期实现，保留以便对比。
+* 所有区间路径都用**固定随机种子**，同一数据同一配置每次运行结果逐位一致；
+  诊断里会写明区间来源（`ci_source`）。
+* 诚实边界：解析路径来自**无约束**高斯后验（未考虑非负截断），是标准工程近似；
   它最大的价值是如实显示"哪些频段没有数据支撑"——那些位置的可信带会明显变宽。
+* 说明：真正的 MCMC（NUTS）需要 `pymc`/`emcee` 这类可选依赖，当前未引入。
+
+矢量图导出：单谱面板的 `🖼️ Export Current Figure` 可导出 SVG / PDF（矢量）或 600 dpi PNG，
+投稿与报告通常需要矢量图。
 
 开发说明：
 

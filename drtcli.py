@@ -24,7 +24,7 @@ from core.config import ConfigError, DRTConfig
 from core.inversion import invert
 from core.io import read_eis
 from core.math_engine import MIN_FREQ_POINTS
-from core.reporting import summary_row, write_summary_workbook
+from core.reporting import summary_row, write_session_files, write_summary_workbook
 
 EXIT_OK = 0
 EXIT_PARTIAL = 1
@@ -46,6 +46,8 @@ def build_parser() -> argparse.ArgumentParser:
     invert_cmd.add_argument("--output", required=True, help="输出目录")
     invert_cmd.add_argument("--prefix", default="", help="输出文件名前缀")
     invert_cmd.add_argument("--quiet", action="store_true", help="只输出错误与汇总")
+    invert_cmd.add_argument("--jobs", type=int, default=1,
+                            help="并发文件数（>1 时优先用进程池，环境不允许则自动退回线程池）")
     return parser
 
 
@@ -77,6 +79,64 @@ def _cmd_inspect(args) -> int:
     return EXIT_PARTIAL if failed else EXIT_OK
 
 
+def _write_drt_csv(result, filename, out_dir, prefix) -> str:
+    import pandas as pd
+
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    out_name = f"{prefix}-{stem}.csv" if prefix else f"{stem}_DRT.csv"
+    path = os.path.join(out_dir, out_name)
+    frame = {
+        "Freq_Hz": 1.0 / (2.0 * np.pi * result.tau),
+        "Tau_s": result.tau,
+        "Log_Tau": np.log10(result.tau),
+        "Gamma_Ohm": result.gamma,
+    }
+    if result.diagnostics.get("area_cm2"):
+        frame["Gamma_Ohm_cm2"] = result.gamma * result.diagnostics["area_cm2"]
+    pd.DataFrame(frame).to_csv(path, index=False, float_format="%.8e")
+    return path
+
+
+def _process_one(job):
+    """单个文件的完整处理（顶层函数，便于进程池 pickle）。
+
+    返回 `(序号, 文件名, 汇总行或 None, 跳过原因或 None, 备注列表)`。
+    """
+    index, path, out_dir, prefix, config = job
+    name = os.path.basename(path)
+    try:
+        eis = read_eis(path)
+    except Exception as exc:
+        return index, name, None, f"解析失败: {exc}", []
+    if len(eis) < MIN_FREQ_POINTS:
+        return index, name, None, f"有效数据行不足 {MIN_FREQ_POINTS} 行（仅 {len(eis)} 行）", []
+    try:
+        result = invert(eis.freq, eis.z_exp, config)
+    except Exception as exc:
+        return index, name, None, f"反演失败: {exc}", []
+    try:
+        _write_drt_csv(result, name, out_dir, prefix)
+    except Exception as exc:
+        return index, name, None, f"写出 CSV 失败: {exc}", []
+    return index, name, summary_row(result, name, index, area_cm2=config.area_cm2), None, list(eis.notes)
+
+
+def _run_jobs(jobs, worker_count, warn):
+    """并行执行；进程池不可用时自动退回线程池（受限环境很常见）。"""
+    if worker_count <= 1 or len(jobs) <= 1:
+        return [_process_one(job) for job in jobs]
+
+    from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+
+    try:
+        with ProcessPoolExecutor(max_workers=worker_count) as pool:
+            return list(pool.map(_process_one, jobs))
+    except Exception as exc:
+        warn(f"[WARN] 进程池不可用（{type(exc).__name__}: {exc}），退回线程池并发")
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            return list(pool.map(_process_one, jobs))
+
+
 def _cmd_invert(args) -> int:
     try:
         config = DRTConfig.from_file(args.config)
@@ -95,51 +155,32 @@ def _cmd_invert(args) -> int:
     os.makedirs(args.output, exist_ok=True)
     rows, skipped = [], []
 
-    for index, path in enumerate(files, start=1):
-        name = os.path.basename(path)
-        try:
-            eis = read_eis(path)
-        except Exception as exc:
-            skipped.append((name, f"解析失败: {exc}"))
-            print(f"[SKIP] {name}: 解析失败: {exc}", file=sys.stderr)
+    jobs = [(index, path, args.output, args.prefix, config)
+            for index, path in enumerate(files, start=1)]
+    results = _run_jobs(
+        jobs,
+        max(1, int(args.jobs)),
+        warn=lambda message: print(message, file=sys.stderr),
+    )
+
+    for index, name, row, reason, notes in sorted(results, key=lambda item: item[0]):
+        if reason is not None:
+            skipped.append((name, reason))
+            print(f"[SKIP] {name}: {reason}", file=sys.stderr)
             continue
-        if len(eis) < MIN_FREQ_POINTS:
-            skipped.append((name, f"有效数据行不足 {MIN_FREQ_POINTS} 行（仅 {len(eis)} 行）"))
-            print(f"[SKIP] {name}: 有效数据行不足 {MIN_FREQ_POINTS} 行", file=sys.stderr)
-            continue
-
-        try:
-            result = invert(eis.freq, eis.z_exp, config)
-        except Exception as exc:
-            skipped.append((name, f"反演失败: {exc}"))
-            print(f"[SKIP] {name}: 反演失败: {exc}", file=sys.stderr)
-            continue
-
-        stem = os.path.splitext(name)[0]
-        out_name = f"{args.prefix}-{stem}.csv" if args.prefix else f"{stem}_DRT.csv"
-        import pandas as pd  # 仅在需要落盘时导入，保持本模块的轻量
-
-        pd.DataFrame({
-            "Freq_Hz": 1.0 / (2.0 * np.pi * result.tau),
-            "Tau_s": result.tau,
-            "Log_Tau": np.log10(result.tau),
-            "Gamma_Ohm": result.gamma,
-        }).to_csv(os.path.join(args.output, out_name), index=False, float_format="%.8e")
-
-        row = summary_row(result, name, index)
         rows.append(row)
         if not args.quiet:
             # 控制台输出刻意用 ASCII 单位：GBK 控制台无法编码 Ω / λ，
             # 降级成 '?' 既难看也影响日志解析（见 _make_streams_robust）。
             flags = row.get("Quality_Flags") or "none"
-            print(f"[OK]   {name}: R_inf={result.R_inf:.4g} ohm, lambda={result.lam:.3g}, "
-                  f"R2={result.diagnostics.get('r2', float('nan')):.6f}, quality={flags}")
-        for note in eis.notes:
-            if not args.quiet:
+            print(f"[OK]   {name}: R_inf={row['R_inf_Ohm']:.4g} ohm, "
+                  f"lambda={row['Lambda']:.3g}, R2={row['R2']:.6f}, quality={flags}")
+            for note in notes:
                 print(f"       · {note}")
 
     summary_path = os.path.join(args.output, "Batch_DRT_Summary_Report.xlsx")
     written = write_summary_workbook(rows, skipped, summary_path)
+    write_session_files(args.output, config, outputs=[written] if written else [])
     print(f"[DONE] 成功 {len(rows)} / 跳过 {len(skipped)}；汇总表: {written or '未生成'}")
     return EXIT_PARTIAL if skipped else EXIT_OK
 

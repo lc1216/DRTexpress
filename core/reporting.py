@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import os
+import pathlib
 import re
 
 import pandas as pd
@@ -40,8 +41,12 @@ def parse_stage_key(filename) -> tuple:
     return 2, None
 
 
-def summary_row(result, filename, sequence: int) -> dict:
-    """把一次反演结果整理成汇总表的一行（列名与顺序即契约）。"""
+def summary_row(result, filename, sequence: int, area_cm2: float = 0.0) -> dict:
+    """把一次反演结果整理成汇总表的一行（列名与顺序即契约）。
+
+    `area_cm2 > 0` 时额外给出按面积归一化的列（`*_Ohm_cm2`）：**拟合本身始终在实测单位下进行**，
+    归一化只是报告层的换算，避免改变任何数值结果，也避免与下游列名（原位模块读 `R_inf_Ohm` 等）冲突。
+    """
     stage, stage_index = parse_stage_key(filename)
     row = {
         "Sequence": int(sequence),
@@ -60,6 +65,18 @@ def summary_row(result, filename, sequence: int) -> dict:
     }
     if result.peaks:
         row.update(result.peaks)
+
+    row["Area_cm2"] = float(area_cm2 or 0.0)
+    if area_cm2 and area_cm2 > 0:
+        row["R_inf_Ohm_cm2"] = row["R_inf_Ohm"] * area_cm2
+        row["R_diff_phys_Ohm_cm2"] = row["R_diff_phys_Ohm"] * area_cm2
+        for key in list(row):
+            if key.startswith("R_Peak_") and not key.endswith("_Err"):
+                row[f"{key}_Ohm_cm2"] = row[key] * area_cm2
+        peak_keys = [k for k in row if k.startswith("R_Peak_") and not k.endswith("_Err")
+                     and not k.endswith("_cm2")]
+        row["R_Total_Pol_Ohm_cm2"] = sum(row[key] for key in peak_keys) * area_cm2
+
     row["Quality_Flags"] = "; ".join(quality_flags(row))
     return row
 
@@ -75,8 +92,11 @@ def quality_flags(row: dict, r2_warn: float = 0.99, rms_fraction_warn: float = 0
     flags = []
     r2 = row.get("R2")
     rms = row.get("Residual_RMS_Ohm")
+    # 求和只统计**实测单位**的峰阻抗：必须排除 _cm2 归一化列，否则同一份数据在
+    # 有/无面积归一化时会得到不同的质量标记（这是实测踩到的）。
     total = (row.get("R_inf_Ohm") or 0.0) + sum(
-        row[key] for key in row if key.startswith("R_Peak_") and not key.endswith("_Err")
+        row[key] for key in row
+        if key.startswith("R_Peak_") and not key.endswith("_Err") and "_cm2" not in key
     )
     if r2 is not None and r2 == r2 and r2 < r2_warn:
         flags.append(f"拟合优度低(R2={r2:.4f})")
@@ -100,3 +120,89 @@ def write_summary_workbook(rows, skipped, path) -> str:
                 writer, sheet_name="Skipped", index=False
             )
     return str(path)
+
+
+# ------------------------------------------------------------ 会话与可复现性
+def git_revision(start=None) -> str:
+    """尽力读取当前 git 提交号（纯文件读取，不调用子进程）。"""
+    root = pathlib.Path(start or __file__).resolve()
+    for parent in [root] + list(root.parents):
+        head = parent / ".git" / "HEAD"
+        if not head.is_file():
+            continue
+        try:
+            text = head.read_text(encoding="utf-8").strip()
+        except OSError:
+            return "unknown"
+        if text.startswith("ref:"):
+            ref = parent / ".git" / text.split(" ", 1)[1].strip()
+            try:
+                return ref.read_text(encoding="utf-8").strip()[:12]
+            except OSError:
+                return "unknown"
+        return text[:12]
+    return "unknown"
+
+
+def environment_lines() -> list:
+    """运行环境快照：解释器与关键依赖版本（复现结果时需要）。"""
+    import platform
+    import sys
+
+    import numpy
+    import scipy
+
+    lines = [
+        f"python: {sys.version.split()[0]} ({platform.platform()})",
+        f"numpy: {numpy.__version__}",
+        f"scipy: {scipy.__version__}",
+        f"pandas: {pd.__version__}",
+    ]
+    try:
+        import sklearn
+        lines.append(f"scikit-learn: {sklearn.__version__}")
+    except Exception:
+        pass
+    try:
+        import qpsolvers
+        lines.append(f"qpsolvers: {qpsolvers.__version__} (solvers: {qpsolvers.available_solvers})")
+    except Exception:
+        pass
+    return lines
+
+
+def session_info_text(config, outputs=None) -> str:
+    """本次运行的完整溯源信息：时间、版本、git 提交、环境、配置与产物清单。"""
+    from datetime import datetime, timezone
+
+    lines = [
+        "# DRTexpress session record",
+        f"# generated (UTC): {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
+        f"# git revision  : {git_revision()}",
+        "#",
+        "# environment",
+    ]
+    lines += [f"#   {line}" for line in environment_lines()]
+    lines += ["#", "# configuration (same content as Session_Parameters.txt)"]
+    lines += [f"#   {line}" for line in config.to_text().splitlines()]
+    if outputs:
+        lines += ["#", "# outputs"]
+        lines += [f"#   {os.path.basename(str(path))}" for path in outputs]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_session_files(out_dir, config, outputs=None) -> list:
+    """把会话记录与**这次真正生效的配置**写进输出目录。
+
+    批量结果过一段时间就没人记得当初用的什么参数了；写两份文件（人类可读记录 + 可直接
+    被 `DRTConfig.from_file` 读回的模板）是成本最低的复现手段。
+    """
+    out_dir = str(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    info_path = os.path.join(out_dir, "Session_Info.txt")
+    params_path = os.path.join(out_dir, "Session_Parameters.txt")
+    with open(info_path, "w", encoding="utf-8") as handle:
+        handle.write(session_info_text(config, outputs))
+    config.to_file(params_path)
+    return [info_path, params_path]
