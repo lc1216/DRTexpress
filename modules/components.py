@@ -354,13 +354,12 @@ class ControlPanel(QWidget):
         current_ci = self.dd_ci.currentText()
         self.dd_ci.clear()
         if is_standard:
-            self.dd_ci.addItems(['None', 'KKT Active Set', 'Bootstrap Residuals'])
-            if current_ci in ['None', 'KKT Active Set', 'Bootstrap Residuals']:
-                self.dd_ci.setCurrentText(current_ci)
-        elif is_bayesian:
-            self.dd_ci.addItems(['None', 'Bayesian Posterior'])
-            if current_ci in ['None', 'Bayesian Posterior']:
-                self.dd_ci.setCurrentText(current_ci)
+            options = ['None', 'KKT Active Set', 'Bootstrap Residuals', 'Bayesian Covariance']
+        else:
+            options = ['None', 'Bayesian Posterior', 'Bayesian Covariance']
+        self.dd_ci.addItems(options)
+        if current_ci in options:
+            self.dd_ci.setCurrentText(current_ci)
         self.dd_ci.blockSignals(False)
 
     def _toggle_peak_mode(self, mode: str):

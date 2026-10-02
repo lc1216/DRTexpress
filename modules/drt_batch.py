@@ -17,6 +17,7 @@ import core.math_engine as eng
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.inversion import invert
 from core.io import read_eis
+from core.reporting import summary_row, write_summary_workbook
 
 def parse_sort_key(filename: str):
     """
@@ -182,30 +183,12 @@ class BatchDRTWorker(QThread):
                         'Gamma_Ohm': result.gamma
                     }).to_csv(save_path, index=False, float_format='%.8e')
 
-                    sort_key = parse_sort_key(filename)
-                    stage_label = "Charge (p)" if sort_key[1] == 0 else ("Discharge (n)" if sort_key[1] == 1 else "Unknown")
-                    seq_idx = sort_key[2] if sort_key[0] == 0 else (i + 1)
-
-                    row_info = {
-                        'Sequence': i + 1,
-                        'Stage': stage_label,
-                        'Stage_Index': seq_idx,
-                        'Filename': filename,
-                        'R_inf_Ohm': result.R_inf,
-                        'L0_uH': result.L_0 * 1e6,
-                        'C0_F': result.C_0,
-                        'R_diff_phys_Ohm': result.R_diff,
-                        'Lambda': result.lam,
-                        'Points_Used': result.n_points_used,
-                        'Points_Dropped': result.n_points_dropped,
-                        'Residual_RMS_Ohm': result.diagnostics.get('residual_rms'),
-                        'R2': result.diagnostics.get('r2')
-                    }
-
-                    if result.peaks:
-                        row_info.update(result.peaks)
-
-                    summary_records.append(row_info)
+                    # 汇总行由 core.reporting 统一构造：GUI 与命令行输出逐列一致
+                    summary_records.append(summary_row(result, filename, i + 1))
+                    if summary_records[-1].get("Quality_Flags"):
+                        self.error.emit(
+                            f"⚠️ {filename} 质量提示: {summary_records[-1]['Quality_Flags']}"
+                        )
                     self.results.append(result)
                     success_count += 1
 
@@ -215,13 +198,9 @@ class BatchDRTWorker(QThread):
                     continue
 
             summary_path = os.path.join(self.out_dir, "Batch_DRT_Summary_Report.xlsx")
-            if summary_records or skipped:
-                with pd.ExcelWriter(summary_path) as writer:
-                    # DRT_Summary 必须始终是首页：原位模块用 read_excel 默认读首页。
-                    pd.DataFrame(summary_records).to_excel(writer, sheet_name='DRT_Summary', index=False)
-                    if skipped:
-                        pd.DataFrame(skipped, columns=['Filename', 'Reason']).to_excel(
-                            writer, sheet_name='Skipped', index=False)
+            written = write_summary_workbook(summary_records, skipped, summary_path)
+            if not written:
+                summary_path = ""
 
         except Exception as e:
             self.error.emit(f"流水线终止错误: {str(e)}")

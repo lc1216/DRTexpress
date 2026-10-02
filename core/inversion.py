@@ -205,7 +205,7 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
         expanded[0] = R_inf
     z_fit = (A_re_full @ expanded) + 1j * (A_im_full @ expanded)
 
-    gamma_lower, gamma_upper = _confidence_bounds(
+    gamma_lower, gamma_upper, ci_info = _confidence_bounds(
         config, A, b, mu, n_base, N_tau, gamma, L_penalty_final, lam_opt, reg, scale_z, l1_shift, phi
     )
     peaks = _track_peaks(config, tau_vec, gamma, d_ln_tau)
@@ -219,6 +219,7 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
         "elastic_net_l1_applied": config.reg_kernel == "Elastic Net" and phi is None,
         "tv_irls_iterations": _TV_IRLS_ITERATIONS if config.reg_kernel == "TV Regularization" else 0,
     }
+    diagnostics.update(ci_info)
 
     return DRTResult(
         freq=freq, tau=tau_vec, gamma=gamma, z_fit=z_fit,
@@ -340,9 +341,14 @@ def _propagate_std(phi, std_theta, cov_theta=None):
 
 def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt, reg, scale_z,
                        l1_shift=None, phi=None):
-    """95% 置信上下界；基函数框架下把系数空间的不确定度传播到 γ。"""
+    """95% 置信上下界与对应的诊断信息。
+
+    返回 `(lower, upper, info)`；`info` 会被并入 `DRTResult.diagnostics`，
+    便于用户判断这条曲线的不确定度是怎么来的（方法、有效自由度、噪声方差）。
+    基函数框架下，系数空间的不确定度会经 Φ 传播到 γ。
+    """
     if config.ci_method == "None":
-        return None, None
+        return None, None, {}
 
     residual = b - A @ mu
     sigma_sq = float(np.sum(residual ** 2) / max(len(b) - len(mu), 1))
@@ -363,12 +369,39 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
                 cov_w[np.ix_(active, active)] = reg.sigma_ * (scale_z ** 2)
         std_theta = std_w[n_base:]
         if phi is None:
-            return _bounds_from_std(gamma, std_theta)
-        return _bounds_from_std(gamma, _propagate_std(phi, std_theta, cov_w[n_base:, n_base:]))
+            lower, upper = _bounds_from_std(gamma, std_theta)
+        else:
+            lower, upper = _bounds_from_std(gamma, _propagate_std(phi, std_theta, cov_w[n_base:, n_base:]))
+        return lower, upper, {"ci_source": "ARD posterior"}
 
     H_full = A.T @ A + lam_opt * penalty
     if n_base > 0:
         H_full[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
+
+    if config.ci_method == "Bayesian Covariance":
+        # 线性高斯模型 + 高斯先验 N(0, (lambda*L)^-1) 下的后验协方差 Sigma = sigma^2 * H^-1。
+        # 诚实边界：这是**无约束**后验（未考虑非负截断），属于标准工程近似；
+        # 但它有明确的统计含义，且比"激活集子块求逆"对阈值不敏感。
+        try:
+            cov = sigma_sq * np.linalg.inv(H_full)
+        except np.linalg.LinAlgError:
+            cov = sigma_sq * np.linalg.pinv(H_full)
+        cov = (cov + cov.T) / 2.0
+        std_theta = np.sqrt(np.maximum(np.diag(cov)[n_base:], 0.0))
+        std_gamma = _propagate_std(phi, std_theta, cov[n_base:, n_base:])
+
+        # 有效自由度 gamma_eff = n_params - lambda * tr(H^-1 L)：数据究竟约束了多少参数
+        try:
+            trace_term = float(np.trace(np.linalg.solve(H_full, penalty)))
+        except np.linalg.LinAlgError:
+            trace_term = float(np.trace(np.linalg.pinv(H_full) @ penalty))
+        n_parameters = int(A.shape[1])
+        lower, upper = _bounds_from_std(gamma, std_gamma)
+        return lower, upper, {
+            "effective_dof": float(n_parameters - lam_opt * trace_term),
+            "noise_sigma_sq": float(sigma_sq),
+            "ci_source": "Bayesian posterior covariance",
+        }
 
     if config.ci_method == "KKT Active Set":
         # 激活集必须在**系数**空间判定（非负约束加在 θ 上）；用 γ 的量级去筛 θ 是错的：
@@ -378,24 +411,26 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
         drt_active = mu[n_base:] > (max_coef * 0.01)
         active_idx = np.concatenate([base_active, drt_active]) if n_base > 0 else drt_active
         if not np.any(active_idx):
-            return None, None
+            return None, None, {}
         H_active = H_full[np.ix_(active_idx, active_idx)]
         try:
             cov_active = sigma_sq * np.linalg.inv(H_active + 1e-5 * np.eye(H_active.shape[0]))
         except np.linalg.LinAlgError:
-            return None, None
+            return None, None, {}
 
         std_coef = np.zeros_like(mu)
         std_coef[active_idx] = np.sqrt(np.maximum(np.diag(cov_active), 0))
         std_theta = std_coef[n_base:]
         if phi is None:
-            return _bounds_from_std(gamma, std_theta)
+            lower, upper = _bounds_from_std(gamma, std_theta)
+            return lower, upper, {"ci_source": "KKT active set"}
 
         n_active_base = int(np.sum(base_active)) if n_base > 0 else 0
         drt_positions = np.nonzero(np.asarray(active_idx)[n_base:])[0]
         cov_theta = np.zeros((N_tau, N_tau))
         cov_theta[np.ix_(drt_positions, drt_positions)] = cov_active[n_active_base:, n_active_base:]
-        return _bounds_from_std(gamma, _propagate_std(phi, std_theta, cov_theta))
+        lower, upper = _bounds_from_std(gamma, _propagate_std(phi, std_theta, cov_theta))
+        return lower, upper, {"ci_source": "KKT active set"}
 
     if config.ci_method == "Bootstrap Residuals":
         samples = []
@@ -407,9 +442,10 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
                 samples.append(_gamma_of(mu_boot[n_base:], phi))
             except Exception:
                 samples.append(fallback)
-        return _bounds_from_std(gamma, np.std(np.array(samples), axis=0))
+        lower, upper = _bounds_from_std(gamma, np.std(np.array(samples), axis=0))
+        return lower, upper, {"bootstrap_rounds": _CI_BOOTSTRAP_ROUNDS}
 
-    return None, None
+    return None, None, {}
 
 
 def _track_peaks(config: DRTConfig, tau_vec, gamma, d_ln_tau) -> dict:

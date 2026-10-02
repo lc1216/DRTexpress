@@ -68,8 +68,8 @@ _RBF_SHAPES = ("FWHM Coefficient", "Shape Factor")
 _MODES = ("Standard DRT", "Bayesian DRT")
 _BAYES_METHODS = ("Analytical (MAP)", "ARD Regression (Sklearn)")
 _CI_METHODS = {
-    "Standard DRT": ("None", "KKT Active Set", "Bootstrap Residuals"),
-    "Bayesian DRT": ("None", "Bayesian Posterior"),
+    "Standard DRT": ("None", "KKT Active Set", "Bootstrap Residuals", "Bayesian Covariance"),
+    "Bayesian DRT": ("None", "Bayesian Posterior", "Bayesian Covariance"),
 }
 
 _BOOL_TRUE = ("true", "1", "yes", "on")

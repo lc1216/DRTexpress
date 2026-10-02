@@ -27,7 +27,8 @@ dev = [
 
 [project.scripts]
 drtexpress = "main:main"
+drtcli = "drtcli:main"
 
 [tool.setuptools]
-py-modules = ["main"]
+py-modules = ["main", "drtcli"]
 packages = ["core", "modules"]
