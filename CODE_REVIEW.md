@@ -1230,34 +1230,51 @@ warmup/chains/walkers：
 
 ## 17.3 实测（同一合成谱，45 点，默认离散框架）
 
-| 方法 | 用时 | 带宽中位数 | σ² |
-|---|---|---|---|
-| `None` | 0.39 s | — | — |
-| `Bayesian Covariance` | 0.35 s | 673.4 | 12.23 |
-| `Bayesian Posterior Sampling` | 0.36 s | 671.2 | 12.23 |
-| `Bootstrap Wild` | 17.61 s | 14.0 | 不依赖 σ² |
-| **`Marginalized Lambda (Evidence)`** | **0.50 s** | **59.9** | 0.195 |
+| 方法 | 用时 | 带宽中位数（σ² 校正前 → 后） |
+|---|---|---|
+| `None` | 0.39 s | — |
+| `Bayesian Covariance` | 0.35 s | 673.4 → **132.5** |
+| `Bayesian Posterior Sampling` | 0.36 s | 671.2 → **132.6** |
+| `Bootstrap Wild` | 17.61 s | 14.0（完全不依赖 σ²） |
+| **`Marginalized Lambda (Evidence)`** | **0.50 s** | **59.9**（自带校正，未变） |
 
 * 本片的目标收益：**同一参数化**下边缘化 / 条件 = **1.40×**（把 λ 的不确定性算进去）。
 * 代价比预期小得多：**+0.11 s**（此前估"1~2 秒"是错的，已更正 —— 260×260 的分解在这个规模上很快）。
 * 另记：`Bootstrap Wild` 需要 15 次重解，实测 **17.6 s**，比其它路径慢两个数量级
   （此前文档没写清楚这一点）。
 
-## 17.4 交叉检验发现的既有缺陷（重要，未擅自修改）
+## 17.4 交叉检验发现的既有缺陷（已确认并修复）
 
-三个**独立**方法给出的带宽差了近 48 倍：`Covariance` 673 / 边缘化 60 / `wild bootstrap` 14。
-
-根因可以定位：`Bayesian Covariance` 与 `Bayesian Posterior Sampling` 都用调用方传入的
-`σ² = RSS/max(N−n_params,1) = 12.23`，而有效自由度校正是 `0.195`（方差差 63 倍 ⇒ 带宽差 √63 ≈ 7.9×）。
+三个**独立**方法给出的带宽曾差近 48 倍：`Covariance` 673 / 边缘化 60 / `wild bootstrap` 14。
 `wild bootstrap` 完全不依赖 σ²，因此它的 14.0 是**独立旁证**。
 
-结论：这两个**已提交**路径的区间宽度被 σ² 放大约一个数量级。修法与 17.2-2 完全相同（同一行改动）。
-由于它们已被提交、宽度是用户可见行为，**这里没有擅自改**，待确认后再动。
+根因：`Bayesian Covariance` 与 `Bayesian Posterior Sampling` 都用朴素估计
+`σ² = RSS/max(N−n_params,1) = 12.23`，而有效自由度校正是 `0.195`（方差差 63 倍）。
+
+**修复**（用户确认后执行）：把校正抽成共用函数 `_corrected_noise_variance`
+（`σ² = RSS/max(N − tr(AᵀA·H⁻¹), 1)`，其中有效自由度正是 GCV 已在算的 `trace_val`），
+三条以 σ² 为尺度的路径统一使用；诊断新增 `noise_sigma_sq_raw` 与 `noise_effective_dof`，
+用户能看出"用了哪个 σ²、差多少"。
+
+实测效果：
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| `Bayesian Covariance` 带宽中位数 | 673.4 | **132.5**（×1/5.08） |
+| `Bayesian Posterior Sampling` 带宽中位数 | 671.2 | **132.6** |
+| 三方法带宽极差 | ~48× | ~9.5× |
+
+* 缩小倍数看起来是 5.08 而不是 `√62.8 = 7.9`，原因是带宽下界被 `max(·, 0)` 截断，
+  截断使宽度不随 σ 线性变化 —— 机制明确，不是估计错误。
+* 剩余差异（Covariance 132 vs 边缘化 60 vs bootstrap 14）属**模型选择**而非数值缺陷：
+  `Covariance` 的 `σ²(AᵀA+λL)⁻¹` 等价于一个弱 σ² 倍的先验；bootstrap 是完全不同的频率派尺度。
+* 回归钉子两条（`tests/test_uncertainty.py`）：①校正后的 σ² 必须比朴素值更接近**已知注入噪声**的真值；
+  ②`Covariance` 与边缘化带宽之比必须 < 5（修复前为 11.2，会被挡住）。
 
 ## 17.5 验收
 
-`tests/test_evidence.py` 17 项通过；全量 **210 → 227 项**通过；
-**默认路径逐位不变**（有测试钉住 `gamma`、`R_inf`、`lam` 完全相等）。
+`tests/test_evidence.py` 17 项 + `tests/test_uncertainty.py` 新增 2 项回归钉子；
+全量 **210 → 229 项**通过；**默认路径逐位不变**（有测试钉住 `gamma`、`R_inf`、`lam` 完全相等）。
 
 ---
 

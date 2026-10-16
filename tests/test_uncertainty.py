@@ -227,3 +227,61 @@ def test_new_ci_methods_are_accepted_by_the_config_schema():
     assert DRTConfig(ci_method="Bayesian Posterior Sampling").validate() == []
     # 贝叶斯模式下不应提供 wild bootstrap（它的解算路径不同）
     assert DRTConfig(mode="Bayesian DRT", ci_method="Bootstrap Wild").validate()
+
+
+# ------------------------------------------------ σ² 有效自由度校正（回归钉子）
+def _spectrum_plain(n=45):
+    f = np.logspace(5, -2, n)
+    w = 2.0 * np.pi * f
+    Z = (10.0 + 1.0 / (1.0 / 60.0 + 1j * w * 1e-5)
+         + 1.0 / (1.0 / 200.0 + 1j * w * 1e-4) + 1j * w * 5e-7)
+    rng = np.random.default_rng(7)
+    return f, Z * (1.0 + 0.002 * rng.standard_normal(Z.shape))
+
+
+def _spectrum_with_known_noise(noise_std=0.2, seed=5, n=45):
+    """在 Z 的实部与虚部上叠加**已知标准差**的噪声，用于检验噪声方差估计。"""
+    f = np.logspace(5, -2, n)
+    w = 2.0 * np.pi * f
+    Z = 10.0 + 1.0 / (1.0 / 60.0 + 1j * w * 1e-5) + 1.0 / (1.0 / 200.0 + 1j * w * 1e-4)
+    rng = np.random.default_rng(seed)
+    Z = Z + noise_std * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    return f, Z, noise_std ** 2
+
+
+def test_noise_variance_uses_effective_degrees_of_freedom():
+    """朴素估计 RSS/max(N−n_params,1) 在欠定系统上会把分母钳到 1（实测偏大 60 倍）。
+
+    这里用**已知噪声**的数据检验：校正后的 σ² 必须比朴素值更接近真值。
+    """
+    f, Z, sigma_true = _spectrum_with_known_noise()
+    result = invert(f, Z, DRTConfig(ci_method="Bayesian Covariance"))
+
+    raw = result.diagnostics["noise_sigma_sq_raw"]
+    corrected = result.diagnostics["noise_sigma_sq"]
+
+    assert corrected < raw, f"校正后应更小: {corrected} vs {raw}"
+    assert raw / corrected > 5.0, f"欠定系统的朴素估计应明显偏大: 比值 {raw / corrected:.1f}"
+    assert abs(corrected - sigma_true) < abs(raw - sigma_true), (
+        f"校正值未更接近真值 σ²={sigma_true}: 校正 {corrected:.4g} / 朴素 {raw:.4g}"
+    )
+    assert result.diagnostics["noise_effective_dof"] > 0
+
+
+def test_interval_paths_agree_within_an_order_of_magnitude():
+    """曾经三条路径的带宽差到 48 倍（σ² 未校正）。
+
+    现在要求 Covariance 与边缘化路径的带宽在同一量级内（实测约 2.2 倍）；
+    修复前是 11.2 倍，会被这条测试挡住。
+    """
+    f, Z = _spectrum_plain()
+
+    def median_width(result):
+        index = np.argsort(result.gamma)[-20:]
+        return float(np.median((result.gamma_upper - result.gamma_lower)[index]))
+
+    covariance = invert(f, Z, DRTConfig(ci_method="Bayesian Covariance"))
+    marginal = invert(f, Z, DRTConfig(ci_method="Marginalized Lambda (Evidence)"))
+
+    ratio = median_width(covariance) / median_width(marginal)
+    assert 1.0 <= ratio < 5.0, f"Covariance 与边缘化带宽量级不一致: {ratio:.2f}x"

@@ -361,7 +361,39 @@ def _median_band(lower, upper, gamma, top=20):
     return float(np.median(width[index]))
 
 
-def _marginalized_lambda_bounds(A, b, penalty, n_base, gamma, phi, sigma_sq_raw, lam_opt, mu):
+def corrected_noise_variance(A, b, penalty, n_base, lam_opt, residual):
+    """带**有效自由度**校正的噪声方差估计（所有以 σ² 为尺度的区间路径共用）。
+
+    朴素估计 `RSS/max(N − n_params, 1)` 在 DRT 这种**欠定**系统上会失效：本平台典型情况
+    N≈90 而 n_params≈260，分母被钳到 1，实测给出 `σ²=12.23` 而真实噪声方差约 `0.25`。
+    任何宽度 ∝ √σ² 的区间都会被放大约 `√63 ≈ 7.9` 倍 —— 实测 `Bayesian Covariance`
+    中位带宽 673，而 wild bootstrap（完全不依赖 σ²）只有 14，差 48 倍就是由此而来。
+
+    校正做法是标准形式 `σ² = RSS / max(N − tr(AᵀA·H⁻¹), 1)`，其中有效自由度
+    `tr(AᵀA·H⁻¹)` 正是 GCV 里已经在算的那个量（`calc_gcv` 的 `trace_val`）。
+    返回 `(sigma_sq, effective_dof)`；无法估计时 sigma_sq 返回 nan 由调用方处理。
+    """
+    H = A.T @ A + float(lam_opt) * penalty
+    if n_base > 0:
+        H[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
+    H = (H + H.T) / 2.0
+    try:
+        iH = np.linalg.solve(H, A.T)
+        effective_dof = float(np.sum(A * iH.T))
+    except np.linalg.LinAlgError:
+        effective_dof = float(A.shape[0])
+
+    dof = max(float(len(b)) - effective_dof, 1.0)
+    residual_rss = float(np.sum(np.asarray(residual, dtype=float) ** 2))
+    scale = float(np.mean(np.asarray(b, dtype=float) ** 2)) if len(b) else 1.0
+    sigma_sq = max(residual_rss / dof, 1e-12 * max(scale, 1e-300))
+    if not np.isfinite(sigma_sq) or sigma_sq <= 0:
+        sigma_sq = float("nan")
+    return sigma_sq, effective_dof
+
+
+def _marginalized_lambda_bounds(A, b, penalty, n_base, gamma, phi, lam_opt, mu,
+                                sigma_sq, sigma_sq_raw, effective_dof):
     """λ 边缘化可信区间：把"λ 也是估出来的"算进去。
 
     做法：在 λ 网格上算证据 → 得到 λ 的后验权重 → 把各 λ 的条件高斯后验按权重混合 → 取分位数。
@@ -369,31 +401,13 @@ def _marginalized_lambda_bounds(A, b, penalty, n_base, gamma, phi, sigma_sq_raw,
     参数化：本函数用标准贝叶斯形式 `H(λ) = AᵀA/σ² + λL`，所以网格中心是 `lam_opt/σ²`
     （求解器与 GCV 用的是 `AᵀA + λL`）。诊断里回报的 λ 已换算回求解器单位，便于与 `result.lam` 对比。
 
-    **噪声方差必须自己重算**：调用方传进来的 `sigma_sq_raw` 用的是 `RSS/max(N−n_params, 1)`，
-    而 DRT 系统通常**欠定**（N < n_params），分母被钳到 1，估计值可以离谱到把证据整体推向
-    过度正则（实测 σ²=12.2 而真实约 0.25，导致 MAP λ 比 GCV 大 1000 倍、区间包不住解）。
-    这里改用有效自由度校正：`σ² = RSS / max(N − tr(AᵀA·H⁻¹), 1)`。
+    噪声方差由 `corrected_noise_variance` 统一提供 —— 这一点必须先做对，
+    否则证据会整体偏向过度正则、区间包不住解（实测踩过）。
 
-    代价：需要 K 次（默认 25）260×260 的后验分解，比其它区间方法慢约 1~2 秒 —— 因此是 opt-in。
+    代价：需要 K 次（默认 25）260×260 的后验分解，实测约 +0.1 秒。
     """
-    sigma_sq_raw = float(sigma_sq_raw)
     if not np.isfinite(lam_opt) or lam_opt <= 0:
         return None, None, {"ci_source": "marginalized lambda (skipped: invalid lambda)"}
-
-    # 有效自由度校正的噪声方差（在 GCV λ 处评估）
-    H_gcv = A.T @ A + float(lam_opt) * penalty
-    if n_base > 0:
-        H_gcv[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
-    H_gcv = (H_gcv + H_gcv.T) / 2.0
-    try:
-        iH = np.linalg.solve(H_gcv, A.T)
-        effective_dof = float(np.sum(A * iH.T))
-    except np.linalg.LinAlgError:
-        effective_dof = float(A.shape[0])
-    dof = max(float(len(b)) - effective_dof, 1.0)
-    residual_rss = float(np.sum((b - A @ mu) ** 2))
-    scale = float(np.mean(b ** 2)) if b.size else 1.0
-    sigma_sq = max(residual_rss / dof, 1e-12 * max(scale, 1e-300))
     if not np.isfinite(sigma_sq) or sigma_sq <= 0:
         return None, None, {"ci_source": "marginalized lambda (skipped: invalid noise)"}
 
@@ -478,11 +492,13 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
         return None, None, {}
 
     residual = b - A @ mu
-    sigma_sq = float(np.sum(residual ** 2) / max(len(b) - len(mu), 1))
+    sigma_sq_raw = float(np.sum(residual ** 2) / max(len(b) - len(mu), 1))
+    # 三条以 σ² 为尺度的路径统一使用有效自由度校正（朴素估计在欠定系统上会差一个数量级）
+    sigma_sq, effective_dof = corrected_noise_variance(A, b, penalty, n_base, lam_opt, residual)
 
     if config.ci_method == "Marginalized Lambda (Evidence)":
-        # 放在 sigma_sq 之后：证据函数会自己重算带有效自由度校正的噪声方差（见该函数文档）
-        return _marginalized_lambda_bounds(A, b, penalty, n_base, gamma, phi, sigma_sq, lam_opt, mu)
+        return _marginalized_lambda_bounds(A, b, penalty, n_base, gamma, phi, lam_opt, mu,
+                                          sigma_sq, sigma_sq_raw, effective_dof)
 
     if config.ci_method == "Bayesian Posterior" and reg is not None and hasattr(reg, "sigma_"):
         n_features = A.shape[1]
@@ -526,6 +542,8 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
         info = {
             "effective_dof": float(n_parameters - lam_opt * trace_term),
             "noise_sigma_sq": float(sigma_sq),
+            "noise_sigma_sq_raw": float(sigma_sq_raw),
+            "noise_effective_dof": float(effective_dof),
         }
 
         if config.ci_method == "Bayesian Posterior Sampling":
