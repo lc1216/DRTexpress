@@ -6,7 +6,7 @@ import re
 import traceback
 import numpy as np
 import pandas as pd
-from PyQt6.QtWidgets import (QWidget, QSpinBox, QVBoxLayout, QHBoxLayout, QPushButton, 
+from PyQt6.QtWidgets import (QWidget, QCheckBox, QSpinBox, QVBoxLayout, QHBoxLayout, QPushButton, 
                              QLabel, QFileDialog, QMessageBox, QGroupBox, 
                              QComboBox, QLineEdit, QDoubleSpinBox, QGridLayout)
 from PyQt6.QtCore import pyqtSignal, Qt, QThread
@@ -20,6 +20,7 @@ from core.inversion import invert
 from core.io import read_eis
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.reporting import summary_row, write_session_files, write_summary_workbook
+from core.resume import load_progress, merge_rows, merge_skipped
 
 def parse_sort_key(filename: str):
     """
@@ -135,7 +136,7 @@ class BatchDRTWorker(QThread):
     work_done = pyqtSignal(int, str, list)
     error = pyqtSignal(str)
 
-    def __init__(self, files, out_dir, prefix, config, workers: int = 1):
+    def __init__(self, files, out_dir, prefix, config, workers: int = 1, resume: bool = False):
         super().__init__()
         self.files = files
         self.out_dir = out_dir
@@ -143,6 +144,7 @@ class BatchDRTWorker(QThread):
         self.config = config
         self.workers = int(workers)   # 1 = 串行（保持既有行为）；>1 = 并发（见 core.parallel）
         self.results = []   # 每条谱的 DRTResult（内存态，供校验与下游复用）
+        self.resume = bool(resume)    # True = 跳过已有汇总表里已完成的谱，只补做剩下的
         self._cancel_event = threading.Event()
 
     def cancel(self):
@@ -163,15 +165,42 @@ class BatchDRTWorker(QThread):
 
             total = len(self.files)
             summary_records = []
+            resumed_rows, resumed_skipped = [], []
 
-            jobs = [InversionJob(index=i + 1, path=path, config=self.config)
-                    for i, path in enumerate(self.files)]
+            if self.resume:
+                def _csv_path(filename):
+                    stem = os.path.splitext(filename)[0]
+                    name = (f"{self.prefix}-{stem}.csv" if self.prefix else f"{stem}_DRT.csv")
+                    return os.path.join(self.out_dir, name)
+
+                state = load_progress(self.out_dir, self.config, csv_resolver=_csv_path)
+                if state.usable:
+                    resumed_rows = list(state.done_files.values())
+                    resumed_skipped = list(state.skipped)
+                    done_names = set(state.done_files)
+                    pending = [(position, path) for position, path in enumerate(self.files, start=1)
+                               if os.path.basename(path) not in done_names]
+                    skipped.extend(resumed_skipped)
+                    self.error.emit(
+                        f"⏩ 断点续跑：{state.reason}；本次处理 {len(pending)} 个"
+                    )
+                    if not pending:
+                        self.error.emit("⏩ 没有需要补做的谱，直接重建汇总表")
+                else:
+                    self.error.emit(f"⏩ 无法续跑（{state.reason}），按整批处理")
+                    pending = list(enumerate(self.files, start=1))
+            else:
+                pending = list(enumerate(self.files, start=1))
+
+            jobs = [InversionJob(index=position, path=path, config=self.config)
+                    for position, path in pending]
             if self.workers > 1:
                 self.error.emit(f"🚀 并发批处理：{self.workers} 路（进程池优先，受限环境自动退回线程池）")
 
             def _report_progress(done, count):
                 position = min(max(done, 1), count) - 1
-                self.progress.emit(done, count, os.path.basename(self.files[position]))
+                path = pending[position][1] if position < len(pending) else None
+                self.progress.emit(done, count, os.path.basename(path) if path else "")
 
             outcomes = run_jobs(
                 jobs, invert_file, workers=self.workers,
@@ -225,6 +254,8 @@ class BatchDRTWorker(QThread):
                     continue
 
             summary_path = os.path.join(self.out_dir, "Batch_DRT_Summary_Report.xlsx")
+            summary_records = merge_rows(resumed_rows, summary_records)
+            skipped = merge_skipped(resumed_skipped, skipped)
             written = write_summary_workbook(summary_records, skipped, summary_path)
             if not written:
                 summary_path = ""
@@ -346,6 +377,13 @@ class ModDrtBatch(QWidget):
             "并发处理文件数。1 = 串行（默认）；>1 结果完全一致、只是更快。\n"
             "进程池优先，受限环境自动退回线程池（实测 6 谱 jobs=4 约 2.4×）"
         )
+        self.cb_resume = QCheckBox("Resume")
+        self.cb_resume.setChecked(False)
+        self.cb_resume.setToolTip(
+            "断点续跑：跳过汇总表里已完成的谱，只补做剩下的；\n"
+            "配置与上次不同时会自动整批重跑（避免把不同参数的结果混在一起）"
+        )
+
         self.btn_cancel_drt = QPushButton("⏹ Cancel")
         self.btn_cancel_drt.setEnabled(False)
         self.btn_cancel_drt.setMaximumWidth(90)
@@ -353,6 +391,7 @@ class ModDrtBatch(QWidget):
             "取消批处理：已提交的文件会跑完，未开始的不再处理；已完成的谱仍会写出汇总表"
         )
         self.btn_cancel_drt.clicked.connect(self._cancel_batch)
+        hb_drt_opt.addWidget(self.cb_resume)
         hb_drt_opt.addWidget(self.lbl_jobs)
         hb_drt_opt.addWidget(self.spin_jobs)
         hb_drt_opt.addWidget(self.btn_cancel_drt)
@@ -812,7 +851,9 @@ class ModDrtBatch(QWidget):
             f"扩散模型={'开' if active_config.use_diff else '关'}）..."
         )
 
-        self.worker = BatchDRTWorker(target_files, out_dir, prefix, active_config, workers=self.spin_jobs.value())
+        self.worker = BatchDRTWorker(target_files, out_dir, prefix, active_config,
+                                    workers=self.spin_jobs.value(),
+                                    resume=self.cb_resume.isChecked())
         self.worker.progress.connect(lambda c, t, f: self.log_ready.emit(f"[{c}/{t}] 求解并评估置信区间: {f}"))
         self.worker.error.connect(lambda e: self.log_ready.emit(f"Error: {e}"))
         self.worker.work_done.connect(self._on_batch_drt_finished)

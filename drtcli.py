@@ -26,6 +26,7 @@ from core.inversion import invert
 from core.io import read_eis
 from core.kk import lin_kk, suggest_point_drops
 from core.parallel import InversionJob, invert_file, run_jobs
+from core.resume import load_progress, merge_rows, merge_skipped
 from core.robustness import assess_peak_stability
 from core.math_engine import MIN_FREQ_POINTS
 from core.reporting import summary_row, write_session_files, write_summary_workbook
@@ -51,6 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
     invert_cmd.add_argument("--output", required=True, help="输出目录")
     invert_cmd.add_argument("--prefix", default="", help="输出文件名前缀")
     invert_cmd.add_argument("--quiet", action="store_true", help="只输出错误与汇总")
+    invert_cmd.add_argument("--resume", action="store_true",
+                            help="断点续跑：跳过汇总表里已完成的谱，只补做剩下的（配置变化时自动整批重跑）")
     invert_cmd.add_argument("--robustness", action="store_true",
                             help="额外评估峰稳健性（每谱约 9 次反演，约 3~5 秒）")
     invert_cmd.add_argument("--jobs", type=int, default=1,
@@ -166,6 +169,24 @@ def _cmd_invert(args) -> int:
     os.makedirs(args.output, exist_ok=True)
     rows, skipped = [], []
 
+    resumed_rows, resumed_skipped = [], []
+    if args.resume:
+        def _csv_path(filename):
+            stem = os.path.splitext(filename)[0]
+            return os.path.join(args.output,
+                                f"{args.prefix}-{stem}.csv" if args.prefix else f"{stem}_DRT.csv")
+
+        state = load_progress(args.output, config, csv_resolver=_csv_path)
+        if state.usable:
+            resumed_rows = list(state.done_files.values())
+            resumed_skipped = list(state.skipped)
+            done = set(state.done_files)
+            files = [path for path in files if os.path.basename(path) not in done]
+            print(f"[RESUME] {state.reason}；本次处理 {len(files)} 个")
+        else:
+            print(f"[RESUME] 无法续跑（{state.reason}），按整批处理", file=sys.stderr)
+    skipped.extend(resumed_skipped)
+
     jobs = [(index, path, args.output, args.prefix, config, bool(args.robustness))
             for index, path in enumerate(files, start=1)]
     stop_flag = threading.Event()
@@ -193,6 +214,8 @@ def _cmd_invert(args) -> int:
                 print(f"       · {note}")
 
     summary_path = os.path.join(args.output, "Batch_DRT_Summary_Report.xlsx")
+    rows = merge_rows(resumed_rows, rows)
+    skipped = merge_skipped(resumed_skipped, skipped)
     written = write_summary_workbook(rows, skipped, summary_path)
     write_session_files(args.output, config, outputs=[written] if written else [])
     if stop_flag.is_set():
