@@ -1452,3 +1452,62 @@ Nyquist / Bode 幅值 / DRT / 分峰 / K-K 残差，文件名 `{谱名}_{序号}
 ---
 
 *D 组可视化（第一片）报告完。按计划下一项是 B 组的 GUI 端并行。*
+
+---
+
+# 21. 阶段五（B 组第一片）：GUI 端批处理并发
+
+## 21.1 交付内容
+
+新增 `core/parallel.py`（**GUI 与 drtcli 共用同一份并发实现**，避免两套逻辑各自漂移）：
+
+* `effective_workers(requested, cpu_count)`：钳到 `[1, CPU 数]`；`0/None` = 自动（上限 4）。
+* `run_jobs(items, worker, workers, progress, warn)`：**保持输入顺序**返回结果；
+  优先**进程池**，不可用时退回**线程池**并如实告知，再不行退回串行；
+  `progress(done, total)` 在**调用方线程**里回调（GUI 可直接发 Qt 信号）。
+* `invert_file(job)`：顶层函数（进程池要求可 pickle），自己捕获异常 →
+  单个坏文件只变成一条 `JobOutcome(reason=...)`，不会拖垮整批。
+
+接线：
+
+* `BatchDRTWorker(files, out_dir, prefix, config, workers=1)` 改用 `run_jobs`；
+  GUI 批处理面板新增 `Jobs` 微调框（**默认 1 = 串行，行为与既有版本一致**）。
+* `drtcli._process_one` 改为复用 `invert_file` —— 于是"读文件 + 校验点数 + 反演"
+  这段逻辑**全仓只剩一份实现**（此前 GUI 与 CLI 各有一份）。
+* `jobs` **不进 `DRTConfig`**：它是运行参数而非科学参数，没必要为它升 schema。
+
+## 21.2 核心契约与验证
+
+**并发只是性能开关**：`workers=1` 与 `workers>1` 必须逐值一致。测试直接比对
+GUI 批量两次运行（1 路 vs 3 路）的汇总表每一列、以及每条谱的 `gamma` 与 `R_inf`
+（`np.array_equal`）。另外覆盖：单条作业抛异常不影响其它作业、
+`workers=1` 不创建任何池、进程池不可用时退回线程池并给出提示、坏文件带原因计入跳过清单。
+
+实测加速（早前在 drtcli 上量的，同一实现）：6 谱 `jobs=1` 28.1 s → `jobs=2` 17.1 s（1.64×）
+→ `jobs=4` 11.5 s（**2.44×**）；那是**线程池退回路线**的成绩。
+
+## 21.3 接线时我自己犯的两个错（都被测试挡住）
+
+1. **只插进了引用、没插进创建**：我的补丁按 `btn_run_drt = QPushButton("▶ 3. Run Batch DRT
+   & Peak Tracking")` 匹配，而 drt_batch.py 里根本没有这行文案（按钮实际叫
+   `🚀 Execute Batch DRT Pipeline`）→ 控件从未被创建，却出现了两处 `self.spin_jobs` 引用，
+   运行到那段就是 `AttributeError`。被"面板必须有 Jobs 控件"的测试挡住。
+   更阴的是我当时用 `"spin_jobs" in s` 做自检，**引用也能让这个检查通过** ——
+   自检应该检查**赋值**（`self.spin_jobs = QSpinBox()`），这是本次学到的教训。
+2. **`QSpinBox` 没导入**：drt_batch.py 的 PyQt 导入里只有 `QWidget/QVBoxLayout/QHBoxLayout/
+   QPushButton/...`。这次因为脚本在写盘前断言失败，**没有产生半成品状态**（好在先检查了导入）。
+
+## 21.4 未做与本环境的限制
+
+* **取消/中断**（T3.4）仍未做：并发跑起来后没有"停止"按钮，这是下一项。
+* 诚实说明：本沙箱禁止命名管道，`ProcessPoolExecutor` 会抛 `PermissionError [WinError 5]`，
+  因此**这里只能验证线程池退回路线**；进程池路径在你自己机器上才会真正生效
+  （与 drtcli `--jobs` 的限制相同）。
+
+## 21.5 验收
+
+`tests/test_gui_parallel.py` 10 项；全量 **272 → 282 项**通过。
+
+---
+
+*B 组第一片报告完。*

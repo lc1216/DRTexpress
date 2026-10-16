@@ -5,7 +5,7 @@ import re
 import traceback
 import numpy as np
 import pandas as pd
-from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, 
+from PyQt6.QtWidgets import (QWidget, QSpinBox, QVBoxLayout, QHBoxLayout, QPushButton, 
                              QLabel, QFileDialog, QMessageBox, QGroupBox, 
                              QComboBox, QLineEdit, QDoubleSpinBox, QGridLayout)
 from PyQt6.QtCore import pyqtSignal, Qt, QThread
@@ -17,6 +17,7 @@ import core.math_engine as eng
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.inversion import invert
 from core.io import read_eis
+from core.parallel import InversionJob, invert_file, run_jobs
 from core.reporting import summary_row, write_session_files, write_summary_workbook
 
 def parse_sort_key(filename: str):
@@ -133,12 +134,13 @@ class BatchDRTWorker(QThread):
     work_done = pyqtSignal(int, str, list)
     error = pyqtSignal(str)
 
-    def __init__(self, files, out_dir, prefix, config):
+    def __init__(self, files, out_dir, prefix, config, workers: int = 1):
         super().__init__()
         self.files = files
         self.out_dir = out_dir
         self.prefix = prefix
         self.config = config
+        self.workers = int(workers)   # 1 = 串行（保持既有行为）；>1 = 并发（见 core.parallel）
         self.results = []   # 每条谱的 DRTResult（内存态，供校验与下游复用）
 
     def run(self):
@@ -152,25 +154,32 @@ class BatchDRTWorker(QThread):
             total = len(self.files)
             summary_records = []
 
-            for i, filepath in enumerate(self.files):
-                filename = os.path.basename(filepath)
-                self.progress.emit(i + 1, total, filename)
-                
-                try:
-                    eis = read_eis(filepath)
-                except Exception as parse_error:
-                    skipped.append((filename, f"解析失败: {parse_error}"))
-                    self.error.emit(f"文件 {filename} 跳过: {parse_error}")
+            jobs = [InversionJob(index=i + 1, path=path, config=self.config)
+                    for i, path in enumerate(self.files)]
+            if self.workers > 1:
+                self.error.emit(f"🚀 并发批处理：{self.workers} 路（进程池优先，受限环境自动退回线程池）")
+
+            def _report_progress(done, count):
+                position = min(max(done, 1), count) - 1
+                self.progress.emit(done, count, os.path.basename(self.files[position]))
+
+            outcomes = run_jobs(
+                jobs, invert_file, workers=self.workers,
+                progress=_report_progress, warn=self.error.emit,
+            )
+
+            for outcome in outcomes:
+                filename = outcome.filename
+                for note in outcome.notes:
+                    self.error.emit(f"ℹ️ {filename}: {note}")
+                if not outcome.ok:
+                    skipped.append((filename, outcome.reason))
+                    self.error.emit(f"文件 {filename} 跳过: {outcome.reason}")
                     continue
 
-                if len(eis) < eng.MIN_FREQ_POINTS:
-                    skipped.append((filename, f"有效数据行不足 {eng.MIN_FREQ_POINTS} 行（仅 {len(eis)} 行）"))
-                    self.error.emit(f"文件 {filename} 跳过: 有效数据行不足 {eng.MIN_FREQ_POINTS} 行")
-                    continue
-
                 try:
-                    # 与单谱模块完全相同的唯一引擎
-                    result = invert(eis.freq, eis.z_exp, self.config)
+                    # 与单谱模块完全相同的唯一引擎（此处只做落盘与汇总）
+                    result = outcome.result
 
                     name_no_ext = os.path.splitext(filename)[0]
                     save_name = f"{self.prefix}-{name_no_ext}.csv" if self.prefix else f"{name_no_ext}_DRT.csv"
@@ -184,7 +193,7 @@ class BatchDRTWorker(QThread):
                     }).to_csv(save_path, index=False, float_format='%.8e')
 
                     # 汇总行由 core.reporting 统一构造：GUI 与命令行输出逐列一致
-                    summary_records.append(summary_row(result, filename, i + 1,
+                    summary_records.append(summary_row(result, filename, outcome.index,
                                                area_cm2=self.config.area_cm2))
                     if summary_records[-1].get("Quality_Flags"):
                         self.error.emit(
@@ -308,6 +317,21 @@ class ModDrtBatch(QWidget):
         hb_drt_opt.addWidget(QLabel("Prefix:"))
         hb_drt_opt.addWidget(self.edit_drt_prefix)
         hb_drt_opt.addWidget(self.btn_load_params)
+
+        # 并发处理文件数：1 = 串行（默认，行为与既有版本一致）；>1 时结果完全一致、只是更快。
+        # 实现见 core.parallel（进程池优先，受限环境自动退回线程池），GUI 与 drtcli 共用。
+        self.lbl_jobs = QLabel("Jobs:")
+        self.spin_jobs = QSpinBox()
+        self.spin_jobs.setRange(1, max(2, os.cpu_count() or 2))
+        self.spin_jobs.setValue(1)
+        self.spin_jobs.setMaximumWidth(60)
+        self.spin_jobs.setToolTip(
+            "并发处理文件数。1 = 串行（默认）；>1 结果完全一致、只是更快。\n"
+            "进程池优先，受限环境自动退回线程池（实测 6 谱 jobs=4 约 2.4×）"
+        )
+        hb_drt_opt.addWidget(self.lbl_jobs)
+        hb_drt_opt.addWidget(self.spin_jobs)
+
         lay_drt.addLayout(hb_drt_opt)
         
         self.lbl_param_status = QLabel("Parameter Status: Auto-syncing with Single DRT Panel")
@@ -757,7 +781,7 @@ class ModDrtBatch(QWidget):
             f"扩散模型={'开' if active_config.use_diff else '关'}）..."
         )
 
-        self.worker = BatchDRTWorker(target_files, out_dir, prefix, active_config)
+        self.worker = BatchDRTWorker(target_files, out_dir, prefix, active_config, workers=self.spin_jobs.value())
         self.worker.progress.connect(lambda c, t, f: self.log_ready.emit(f"[{c}/{t}] 求解并评估置信区间: {f}"))
         self.worker.error.connect(lambda e: self.log_ready.emit(f"Error: {e}"))
         self.worker.work_done.connect(self._on_batch_drt_finished)

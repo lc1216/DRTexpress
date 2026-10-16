@@ -24,6 +24,7 @@ python drtcli.py inspect <file>...            # 数据体检：解析判断 + Li
 python drtcli.py invert --config <模板.txt> --input <文件或目录>... --output <目录> [--prefix P] [--jobs N] [--robustness]
 #    退出码：0 全部成功 / 1 有文件被跳过 / 2 致命错误（模板非法或没有可处理文件）
 #    --jobs N：并发处理文件（优先进程池，受限环境自动退回线程池）。结果与串行逐值一致。
+#    （GUI 批量模块的 Jobs 微调框与此走同一份实现 core/parallel，默认 1 = 串行）
 #    --robustness：额外评估峰稳健性（每谱约 9 次反演，约 3~5 秒）
 #    实测 6 谱：--jobs 1 = 28.1 s，--jobs 4 = 11.5 s（2.44×，线程池退回路线）
 ```

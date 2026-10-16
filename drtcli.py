@@ -24,6 +24,7 @@ from core.config import ConfigError, DRTConfig
 from core.inversion import invert
 from core.io import read_eis
 from core.kk import lin_kk, suggest_point_drops
+from core.parallel import InversionJob, invert_file, run_jobs
 from core.robustness import assess_peak_stability
 from core.math_engine import MIN_FREQ_POINTS
 from core.reporting import summary_row, write_session_files, write_summary_workbook
@@ -123,20 +124,15 @@ def _process_one(job):
     """
     index, path, out_dir, prefix, config, with_robustness = job
     name = os.path.basename(path)
-    try:
-        eis = read_eis(path)
-    except Exception as exc:
-        return index, name, None, f"解析失败: {exc}", []
-    if len(eis) < MIN_FREQ_POINTS:
-        return index, name, None, f"有效数据行不足 {MIN_FREQ_POINTS} 行（仅 {len(eis)} 行）", []
-    try:
-        result = invert(eis.freq, eis.z_exp, config)
-    except Exception as exc:
-        return index, name, None, f"反演失败: {exc}", []
+    outcome = invert_file(InversionJob(index=index, path=path, config=config))
+    if not outcome.ok:
+        return index, name, None, outcome.reason, []
+    result = outcome.result
     try:
         _write_drt_csv(result, name, out_dir, prefix)
     except Exception as exc:
         return index, name, None, f"写出 CSV 失败: {exc}", []
+    eis = read_eis(path)
     stability, stability_note = None, []
     if with_robustness:
         try:
@@ -148,22 +144,6 @@ def _process_one(job):
 
     row = summary_row(result, name, index, area_cm2=config.area_cm2, stability=stability)
     return index, name, row, None, list(eis.notes) + stability_note
-
-
-def _run_jobs(jobs, worker_count, warn):
-    """并行执行；进程池不可用时自动退回线程池（受限环境很常见）。"""
-    if worker_count <= 1 or len(jobs) <= 1:
-        return [_process_one(job) for job in jobs]
-
-    from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-
-    try:
-        with ProcessPoolExecutor(max_workers=worker_count) as pool:
-            return list(pool.map(_process_one, jobs))
-    except Exception as exc:
-        warn(f"[WARN] 进程池不可用（{type(exc).__name__}: {exc}），退回线程池并发")
-        with ThreadPoolExecutor(max_workers=worker_count) as pool:
-            return list(pool.map(_process_one, jobs))
 
 
 def _cmd_invert(args) -> int:
@@ -186,9 +166,8 @@ def _cmd_invert(args) -> int:
 
     jobs = [(index, path, args.output, args.prefix, config, bool(args.robustness))
             for index, path in enumerate(files, start=1)]
-    results = _run_jobs(
-        jobs,
-        max(1, int(args.jobs)),
+    results = run_jobs(
+        jobs, _process_one, workers=max(1, int(args.jobs)),
         warn=lambda message: print(message, file=sys.stderr),
     )
 

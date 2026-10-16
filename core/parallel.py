@@ -1,0 +1,138 @@
+# core/parallel.py
+"""批处理作业的并发执行（GUI 批量模块与 drtcli 共用这一份实现）。
+
+调用方必须知道的事实：
+
+* `run_jobs(items, worker, workers, ...)` **保持输入顺序**返回结果列表；
+  并发只影响速度，不影响结果 —— 同一输入下 `workers=1` 与 `workers>1` 必须逐值一致（有测试钉住）。
+* 并发优先用**进程池**；若环境不允许（例如沙箱禁止命名管道，`ProcessPoolExecutor` 会抛
+  `PermissionError [WinError 5]`）则自动退回**线程池**并如实告知；再不行退回串行。
+  实测：并发下的重活是 numpy/BLAS 与 QP 求解，线程退回路线仍能拿到约 2.4×（6 谱，jobs=4）。
+* `invert_file()` 是**顶层函数**，因为进程池要求可 pickle；它自己捕获异常，
+  因此单个坏文件只会变成一条 `JobOutcome(reason=...)`，不会让整批崩掉。
+* `JobOutcome.result` 是 `core.inversion.DRTResult`（纯数值容器），可跨进程传回。
+"""
+
+from __future__ import annotations
+
+import os
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+
+from core.config import DRTConfig
+from core.inversion import invert
+from core.io import read_eis
+from core.math_engine import MIN_FREQ_POINTS
+
+_AUTO_WORKER_CAP = 4
+
+
+@dataclass
+class InversionJob:
+    """一个待反演的文件（配置随作业一起传，便于跨进程）。"""
+
+    index: int
+    path: str
+    config: DRTConfig
+    label: str = ""
+
+    @property
+    def display_name(self) -> str:
+        return self.label or os.path.basename(str(self.path))
+
+
+@dataclass
+class JobOutcome:
+    """单个作业的结果或跳过原因（二选一）。"""
+
+    index: int
+    filename: str
+    result: object = None
+    reason: str = ""
+    notes: list = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.result is not None
+
+
+def effective_workers(requested, cpu_count: int = None) -> int:
+    """把请求的并发数钳到 `[1, CPU 数]`；`None`/`0` 表示自动（`min(4, CPU)`）。"""
+    total = int(os.cpu_count() or 1) if cpu_count is None else max(int(cpu_count), 1)
+    if requested is None or int(requested) <= 0:
+        return max(1, min(_AUTO_WORKER_CAP, total))
+    return max(1, min(int(requested), total))
+
+
+def invert_file(job: InversionJob) -> JobOutcome:
+    """读取 + 校验 + 反演一个文件（顶层函数，进程池需要可 pickle）。"""
+    filename = job.display_name
+    try:
+        eis = read_eis(job.path)
+    except Exception as exc:
+        return JobOutcome(job.index, filename, None, f"解析失败: {exc}")
+    if len(eis) < MIN_FREQ_POINTS:
+        return JobOutcome(
+            job.index, filename, None,
+            f"有效数据行不足 {MIN_FREQ_POINTS} 行（仅 {len(eis)} 行）",
+        )
+    try:
+        result = invert(eis.freq, eis.z_exp, job.config)
+    except Exception as exc:
+        return JobOutcome(job.index, filename, None, f"反演失败: {exc}")
+    return JobOutcome(job.index, filename, result, "", list(eis.notes))
+
+
+def run_jobs(items, worker, workers=1, progress=None, warn=None) -> list:
+    """并发执行作业，**按输入顺序**返回结果列表。
+
+    `progress(done, total)` 在调用方线程里被回调（GUI 可直接在这里发信号）；
+    `warn(message)` 用于报告"进程池不可用、已退回线程池"这类环境信息。
+    """
+    items = list(items)
+    if not items:
+        return []
+
+    count = effective_workers(workers)
+    if count <= 1 or len(items) <= 1:
+        results = []
+        for position, item in enumerate(items, start=1):
+            results.append(worker(item))
+            if progress:
+                progress(position, len(items))
+        return results
+
+    def _collect(executor):
+        futures = {executor.submit(worker, item): position for position, item in enumerate(items)}
+        outcomes = [None] * len(items)
+        done = 0
+        for future in as_completed(futures):
+            position = futures[future]
+            try:
+                outcomes[position] = future.result()
+            except Exception as exc:          # worker 自己会捕获业务异常；这里兜住并发层异常
+                item = items[position]
+                name = getattr(item, "display_name", str(item))
+                outcomes[position] = JobOutcome(
+                    getattr(item, "index", position), name, None,
+                    f"并发执行失败: {type(exc).__name__}: {exc}",
+                )
+            done += 1
+            if progress:
+                progress(done, len(items))
+        return outcomes
+
+    try:
+        with ProcessPoolExecutor(max_workers=count) as pool:
+            return _collect(pool)
+    except Exception as exc:
+        if warn:
+            warn(f"⚠️ 进程池不可用（{type(exc).__name__}: {exc}），已退回线程池并发")
+
+    try:
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            return _collect(pool)
+    except Exception as exc:
+        if warn:
+            warn(f"⚠️ 线程池也不可用（{type(exc).__name__}: {exc}），改为串行执行")
+        return run_jobs(items, worker, workers=1, progress=progress)
