@@ -64,6 +64,7 @@ class ControlPanel(QWidget):
     axis_update_requested = pyqtSignal()
     export_custom_requested = pyqtSignal()
     export_figure_requested = pyqtSignal()
+    export_all_requested = pyqtSignal()
     assess_robustness_requested = pyqtSignal()  # 触发自定义多文件选择导出
 
     def __init__(self):
@@ -339,6 +340,12 @@ class ControlPanel(QWidget):
         layout.addWidget(self.btn_assess_robustness)
 
         # 矢量图导出：投稿/报告通常需要 SVG/PDF 或高分辨率 PNG
+        self.btn_export_all = QPushButton("🗂️ Export All Views (SVG)")
+        self.btn_export_all.setStyleSheet("background-color: #37474F; color: white; font-weight: bold; padding: 6px; font-size: 12px;")
+        self.btn_export_all.setToolTip("把 Nyquist / DRT / 分峰 / K-K 各视图导出为一套矢量图（缺数据的视图会跳过）")
+        self.btn_export_all.setEnabled(False)
+        layout.addWidget(self.btn_export_all)
+
         self.btn_export_figure = QPushButton("🖼️ Export Current Figure (SVG/PDF/PNG)")
         self.btn_export_figure.setStyleSheet("background-color: #455A64; color: white; font-weight: bold; padding: 6px; font-size: 12px;")
         self.btn_export_figure.setEnabled(False)
@@ -369,6 +376,7 @@ class ControlPanel(QWidget):
         self.btn_assess_robustness.clicked.connect(self.assess_robustness_requested.emit)
         self.btn_export_custom.clicked.connect(self.export_custom_requested.emit)
         self.btn_export_figure.clicked.connect(self.export_figure_requested.emit)
+        self.btn_export_all.clicked.connect(self.export_all_requested.emit)
 
     def _toggle_dynamic_ui(self):
         mode = self.dd_mode.currentText()
@@ -480,6 +488,7 @@ class ControlPanel(QWidget):
         self.btn_run_peak.setEnabled(state)
         self.btn_export_custom.setEnabled(state)
         self.btn_export_figure.setEnabled(state)
+        self.btn_export_all.setEnabled(state)
         self.btn_assess_robustness.setEnabled(state)
 
 
@@ -653,6 +662,34 @@ class PlotPanel(QWidget):
         self._render_peak_deconv_view()
         self.canvas.draw()
 
+    def _mark_fragile_peaks(self, data_state):
+        """把峰稳健性评估判为"非稳健"的峰标在 DRT 图上。
+
+        报告来自 core.robustness（单谱面板的 Assess Peak Robustness）。图上标注是必要的：
+        否则用户看不到"这个峰其实经不起扰动"，只能去翻日志。
+        """
+        report = getattr(data_state, "robustness", None)
+        if report is None:
+            return
+        fragile = [peak for peak in getattr(report, "peaks", []) if not peak.robust]
+        if not fragile:
+            return
+        tau = np.asarray(data_state.tau_vec, dtype=float)
+        gamma = np.asarray(data_state.gamma, dtype=float)
+        low, high = float(np.min(tau)), float(np.max(tau))
+        plotted = 0
+        for peak in fragile:
+            if not (low <= peak.tau <= high):
+                continue                      # 网格外的峰不画，避免把坐标轴拉爆
+            line = self.ax.axvline(peak.tau, color='#D95319', linestyle='--',
+                                   linewidth=1.4, alpha=0.85)
+            index = int(np.argmin(np.abs(tau - peak.tau)))
+            marker, = self.ax.plot([peak.tau], [gamma[index]], marker='x', markersize=8,
+                                   markeredgewidth=2.0, color='#D95319')
+            if plotted == 0:
+                line.set_label(f"Non-robust peak ({len(fragile)})")   # 只在图例里出现一次
+            plotted += 1
+
     def update_plot(self, data_state, view_mode: str, axis_cfg: dict = None):
         self.current_data_state = data_state
         self.current_view_mode = view_mode
@@ -698,6 +735,7 @@ class PlotPanel(QWidget):
                     self.ax.fill_between(data_state.tau_vec, data_state.gamma_lower, data_state.gamma_upper, 
                                          color='#D9D9FA', alpha=0.6, label='Confidence Interval')
                 self.ax.semilogx(data_state.tau_vec, gamma, 'k-', linewidth=2.0, label='DRT Profile')
+                self._mark_fragile_peaks(data_state)
                 self.ax.set_xlabel("$\\tau$ (s)", fontweight='bold')
                 self.ax.set_ylabel("$\\gamma(\\ln \\tau)$ ($\\Omega$)", fontweight='bold')
                 self.ax.set_ylim(bottom=0)

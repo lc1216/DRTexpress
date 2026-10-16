@@ -1,5 +1,6 @@
 # modules/drt_single.py
 import os
+import pathlib
 import numpy as np
 import pandas as pd
 from PyQt6.QtWidgets import (QWidget, QFileDialog, QHBoxLayout, QVBoxLayout, 
@@ -198,6 +199,7 @@ class ModDrtSingle(QWidget):
         self.ctrl_panel.export_custom_requested.connect(self._open_export_dialog)
         self.ctrl_panel.export_figure_requested.connect(self._export_current_figure)
         self.ctrl_panel.assess_robustness_requested.connect(self._assess_robustness)
+        self.ctrl_panel.export_all_requested.connect(self._export_all_figures)
         self.ctrl_panel.axis_update_requested.connect(self._refresh_plot)
         self.plot_panel.dd_view.currentTextChanged.connect(self._refresh_plot)
         self.plot_panel.peaks_interacted.connect(self._handle_peaks_interacted)
@@ -341,6 +343,54 @@ class ModDrtSingle(QWidget):
             self.log_ready.emit(f"K-K 结论: {conclusion}")
         self.plot_panel.dd_view.setCurrentText('K-K Validation Residuals')
         self._refresh_plot()
+
+    def _available_figure_views(self):
+        """当前数据能画出哪些视图（缺数据的跳过，避免导出空图）。"""
+        state = self.data_state
+        views = []
+        if state.freq is not None and state.Z_exp is not None:
+            views.append(("1_nyquist", 'Nyquist Plot (EIS Data)'))
+            views.append(("2_bode_mag", 'Bode Plot (Mag)'))
+        if state.gamma is not None and state.tau_vec is not None:
+            views.append(("3_drt", 'Relaxation Time (DRT)'))
+        if state.gamma_peaks is not None and len(state.gamma_peaks) > 0:
+            views.append(("4_peaks", 'Peak Deconvolution'))
+        if state.kk_result is not None:
+            views.append(("5_kk_residuals", 'K-K Validation Residuals'))
+        return views
+
+    def _export_all_figures(self):
+        """把各视图导出为一套矢量图（SVG），用于投稿/报告附图。"""
+        views = self._available_figure_views()
+        if not views:
+            self.log_ready.emit("⚠️ 没有可导出的图：请先加载数据并执行反演。")
+            return []
+
+        target_dir = QFileDialog.getExistingDirectory(self, "Select Export Directory", os.getcwd())
+        if not target_dir:
+            return []
+
+        original_view = self.plot_panel.dd_view.currentText()
+        base = self.current_filename or "DRT"
+        written, skipped = [], []
+
+        for suffix, view in views:
+            try:
+                self.plot_panel.dd_view.setCurrentText(view)
+                self._refresh_plot()
+                path = os.path.join(target_dir, f"{base}_{suffix}.svg")
+                self.plot_panel.canvas.figure.savefig(path, bbox_inches="tight")
+                written.append(pathlib.Path(path))
+            except Exception as exc:
+                skipped.append(f"{view}({type(exc).__name__})")
+
+        self.plot_panel.dd_view.setCurrentText(original_view)
+        self._refresh_plot()
+
+        if skipped:
+            self.log_ready.emit("⚠️ 跳过 " + "、".join(skipped))
+        self.log_ready.emit(f"✅ 已导出 {len(written)} 张矢量图到 {target_dir}")
+        return written
 
     def _assess_robustness(self):
         """启动峰稳健性评估（在 worker 线程里跑，界面不冻结）。"""

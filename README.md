@@ -70,8 +70,14 @@ python drtcli.py invert --config <模板.txt> --input <文件或目录>... --out
   **不是 MCMC**。本项目不含任何 MCMC / 采样链实现，也不计划引入。
 
 
-矢量图导出：单谱面板的 `🖼️ Export Current Figure` 可导出 SVG / PDF（矢量）或 600 dpi PNG，
-投稿与报告通常需要矢量图。
+矢量图导出：
+* `🖼️ Export Current Figure`：导出当前视图为 SVG / PDF（矢量）或 600 dpi PNG；
+* `🗂️ Export All Views`：一次导出**一整套**（Nyquist / Bode 幅值 / DRT / 分峰 / K-K 残差），
+  文件名形如 `EIS-p-1_3_drt.svg`；**没有数据的视图直接不参与**（不会导出空图），
+  某个视图渲染失败会跳过它、继续导出其余并提示；导出结束自动恢复你原来在看的视图。
+
+图上标注：做过**峰稳健性评估**之后，被判为非稳健的峰会在 DRT 图上用橙色虚线 + ✕ 标出
+（图例里合并成一条 `Non-robust peak (N)`，网格范围外的峰不画以免拉爆坐标轴）。
 
 开发说明：
 
