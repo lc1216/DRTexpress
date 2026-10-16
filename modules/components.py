@@ -8,7 +8,7 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from core.config import DRTConfig
-from core.config import available_ci_methods
+from core.config import available_ci_methods, available_noise_models
 from core.peaks import PEAK_MODELS, pseudo_voigt_func
 
 PANEL_QSS = """
@@ -281,6 +281,22 @@ class ControlPanel(QWidget):
         self.spin_peaks = QSpinBox(); self.spin_peaks.setRange(1, 20); self.spin_peaks.setValue(3); self.spin_peaks.setMaximumWidth(45)
         peak_layout.addWidget(self.spin_peaks, 0, 3)
 
+        # 噪声模型：默认等方差高斯；Huber 对坏频点降权（EIS 里常有一两个跳点）
+        peak_layout.addWidget(QLabel("Noise Model:"), 2, 0)
+        self.dd_noise_model = QComboBox(); self.dd_noise_model.addItems(list(available_noise_models()))
+        self.dd_noise_model.setToolTip(
+            "Gaussian：等方差假设（默认）；Huber (robust)：对残差大的频点降权，抑制坏点影响"
+        )
+        peak_layout.addWidget(self.dd_noise_model, 2, 1)
+
+        peak_layout.addWidget(QLabel("Huber k:"), 2, 2)
+        self.spin_huber_k = QDoubleSpinBox()
+        self.spin_huber_k.setRange(0.5, 5.0); self.spin_huber_k.setSingleStep(0.05)
+        self.spin_huber_k.setDecimals(3); self.spin_huber_k.setValue(1.345)
+        self.spin_huber_k.setMaximumWidth(70)
+        self.spin_huber_k.setToolTip("Huber 阈值（以 MAD 尺度为单位）；1.345 对应高斯下 95% 效率")
+        peak_layout.addWidget(self.spin_huber_k, 2, 3)
+
         # 峰形模型：默认沿用经验伪 Voigt，ZARC（Cole-Cole）为可选的物理核
         peak_layout.addWidget(QLabel("Peak Shape:"), 1, 0)
         self.dd_peak_model = QComboBox(); self.dd_peak_model.addItems(list(PEAK_MODELS))
@@ -446,6 +462,8 @@ class ControlPanel(QWidget):
             ci_method=self.dd_ci.currentText(),
             peak_model=self.dd_peak_model.currentText(),
             peak_n_selection=self.dd_peak_count.currentText(),
+            noise_model=self.dd_noise_model.currentText(),
+            huber_k=float(self.spin_huber_k.value()),
         )
 
     def _emit_params(self):

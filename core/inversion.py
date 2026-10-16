@@ -34,6 +34,7 @@ _GCV_LOWER_BOUND = {
 }
 _CI_BOOTSTRAP_ROUNDS = 15
 _POSTERIOR_DRAWS = 2000
+_HUBER_ITERATIONS = 5
 # 固定随机种子：可信区间属于报告级结果，必须可复现（不随运行次数变化）
 _CI_SEED = 20240501
 # TV 正则化用 IRLS 迭代：把 |D1·γ| 的 L1 罚逐次线性化为加权二次罚
@@ -185,6 +186,15 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
                 break
             weights = _tv_weights(_gamma_of(mu[n_base:], phi))
 
+    # 稳健加权：对坏频点降权后重解（opt-in；λ 与罚矩阵沿用上面的结果）
+    robust_weights = None
+    robust_iterations = 0
+    if getattr(config, "noise_model", "Gaussian") == "Huber (robust)":
+        mu, robust_weights, robust_iterations = huber_irls(
+            A, b, L_penalty_final, lam_opt, n_base, mu, config.huber_k, l1_shift
+        )
+        gamma = _gamma_of(mu[n_base:], phi)
+
     gamma = _gamma_of(mu[n_base:], phi)
 
     # --------------------------------------------------- 物理量与置信区间
@@ -222,7 +232,13 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
         # 基函数框架下 γ = Φθ，弹性网的 L1 项无法在 θ 空间等价表示，这里如实记录
         "elastic_net_l1_applied": config.reg_kernel == "Elastic Net" and phi is None,
         "tv_irls_iterations": _TV_IRLS_ITERATIONS if config.reg_kernel == "TV Regularization" else 0,
+        "noise_model": getattr(config, "noise_model", "Gaussian"),
     }
+    if robust_weights is not None:
+        diagnostics["robust_weights"] = robust_weights
+        diagnostics["robust_iterations"] = int(robust_iterations)
+        diagnostics["robust_weights_min"] = float(np.min(robust_weights))
+        diagnostics["n_downweighted"] = int(np.sum(robust_weights < 0.5))
     diagnostics.update(ci_info)
 
     return DRTResult(
@@ -359,6 +375,38 @@ def _median_band(lower, upper, gamma, top=20):
     gamma = np.asarray(gamma, dtype=float)
     index = np.argsort(gamma)[-min(int(top), gamma.size):]
     return float(np.median(width[index]))
+
+
+def huber_irls(A, b, penalty, lam, n_base, mu_initial, k=1.345, l1_shift=None,
+               iterations=_HUBER_ITERATIONS):
+    """Huber 稳健加权（IRLS）：给残差大的数据点降权后重解。
+
+    权重 `w_i = 1（|r_i| ≤ k·s）` 否则 `k·s/|r_i|`，尺度 `s = 1.4826·MAD(r)`
+    （中位绝对偏差，对离群点稳健）。λ 仍取初始 GCV 的结果，不每轮重算 —— 与 TV-IRLS 的处理一致。
+
+    返回 `(mu, weights, iterations_used)`，权重形状与数据行数一致（Re/Im 拼接后）。
+    """
+    mu = np.asarray(mu_initial, dtype=float)
+    weights = np.ones(len(b), dtype=float)
+    used = 0
+    for _ in range(int(iterations)):
+        residual = b - A @ mu
+        scale = 1.4826 * float(np.median(np.abs(residual - np.median(residual))))
+        if not np.isfinite(scale) or scale <= 0:
+            break
+        ratio = np.abs(residual) / (float(k) * scale)
+        new_weights = np.where(ratio <= 1.0, 1.0, 1.0 / np.maximum(ratio, 1e-12))
+        used += 1
+        converged = np.allclose(new_weights, weights, rtol=1e-6, atol=1e-9)
+        weights = new_weights
+        if converged:
+            break
+        root = np.sqrt(weights)
+        try:
+            mu = eng.solve_nonneg_qp(A * root[:, None], b * root, penalty, lam, n_base, l1_shift)
+        except Exception:
+            break
+    return mu, weights, used
 
 
 def corrected_noise_variance(A, b, penalty, n_base, lam_opt, residual):

@@ -63,6 +63,9 @@ def summary_row(result, filename, sequence: int, area_cm2: float = 0.0, stabilit
         "Residual_RMS_Ohm": result.diagnostics.get("residual_rms"),
         "R2": result.diagnostics.get("r2"),
     }
+    if "n_downweighted" in result.diagnostics:
+        # 稳健加权模式：记录有多少个频点被判为坏点（便于批量筛"哪些谱有坏点"）
+        row["Downweighted_Points"] = int(result.diagnostics["n_downweighted"])
     if result.peaks:
         row.update(result.peaks)
 
@@ -115,6 +118,9 @@ def quality_flags(row: dict, r2_warn: float = 0.99, rms_fraction_warn: float = 0
         flags.append(f"残差偏大(RMS={rms:.3g}Ω)")
     if row.get("Points_Dropped"):
         flags.append(f"裁剪丢点({row['Points_Dropped']})")
+    downweighted = row.get("Downweighted_Points")
+    if downweighted:
+        flags.append(f"降权频点({downweighted})")
     fragile = row.get("Fragile_Peaks")
     if fragile:
         flags.append(f"存在非稳健峰({fragile})")

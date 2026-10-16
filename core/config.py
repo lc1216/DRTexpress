@@ -18,7 +18,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, replace
 
-SCHEMA_VERSION = 4  # v4: 新增 Area_cm2（面积归一化，0 = 关闭）
+SCHEMA_VERSION = 5  # v5: 新增 Noise_Model / Huber_K（稳健加权）
 
 
 class ConfigError(ValueError):
@@ -56,6 +56,8 @@ _FIELDS = (
     ("peak_model", "Peak_Model", str),
     ("peak_n_selection", "Peak_N_Selection", str),
     ("area_cm2", "Area_cm2", float),
+    ("noise_model", "Noise_Model", str),
+    ("huber_k", "Huber_K", float),
 )
 
 _KEY_BY_FIELD = {name: key for name, key, _ in _FIELDS}
@@ -71,6 +73,12 @@ _RBF_SHAPES = ("FWHM Coefficient", "Shape Factor")
 _MODES = ("Standard DRT", "Bayesian DRT")
 _PEAK_MODELS = ("Pseudo-Voigt", "ZARC (Cole-Cole)")
 _PEAK_N_SELECTION = ("Manual", "Auto (BIC)")
+_NOISE_MODELS = ("Gaussian", "Huber (robust)")
+
+
+def available_noise_models() -> tuple:
+    """可用的噪声模型（界面与校验共用这一份定义，避免两处漂移）。"""
+    return tuple(_NOISE_MODELS)
 
 
 def available_ci_methods(mode: str) -> tuple:
@@ -130,6 +138,8 @@ class DRTConfig:
     peak_model: str = "Pseudo-Voigt"   # 可选物理核: Pseudo-Voigt / ZARC (Cole-Cole)
     peak_n_selection: str = "Manual"   # Manual / Auto (BIC)
     area_cm2: float = 0.0              # >0 时在报告中额外给出 Ω·cm² 归一化列（拟合本身不变）
+    noise_model: str = "Gaussian"      # "Gaussian" / "Huber (robust)"：后者对坏频点降权
+    huber_k: float = 1.345             # Huber 阈值（以 MAD 尺度为单位）；1.345 对应高斯 95% 效率
 
     # ------------------------------------------------------------------ 校验
     def validate(self) -> list:
@@ -182,6 +192,10 @@ class DRTConfig:
         if float(self.f_max) <= float(self.f_min):
             problem("f_min", f"频段无效：f_min={self.f_min:g} Hz 不小于 f_max={self.f_max:g} Hz")
 
+        if self.noise_model not in _NOISE_MODELS:
+            problem("noise_model", f"未知噪声模型 {self.noise_model!r}，可选 {_NOISE_MODELS}")
+        if not (float(self.huber_k) > 0):
+            problem("huber_k", f"Huber 阈值必须为正，当前 {self.huber_k}")
         if float(self.area_cm2) < 0:
             problem("area_cm2", f"电极面积不能为负，当前 {self.area_cm2}")
         if self.peak_model not in _PEAK_MODELS:

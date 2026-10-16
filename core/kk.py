@@ -14,10 +14,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.optimize import nnls
+from scipy.stats import spearmanr
 
 DEFAULT_TOLERANCE = 1.0  # 相对残差 RMS 的百分比阈值
 
@@ -40,6 +41,8 @@ class KKResult:
     R_0: float
     L: float
     n_points: int
+    trend: dict = field(default_factory=dict)
+    recommendation: str = ""
 
     @property
     def verdict(self) -> str:
@@ -117,7 +120,7 @@ def lin_kk(freq, z_exp, *, points_per_decade=10, tau_ext=10.0, use_inductance=Tr
     rms_residual = float(np.sqrt(np.mean(relative_magnitude ** 2)))
     max_residual = float(np.max(relative_magnitude))
 
-    return KKResult(
+    result = KKResult(
         freq=freq, z_kk=z_kk,
         residual_re=residual_re, residual_im=residual_im,
         relative_re=relative_re, relative_im=relative_im,
@@ -127,6 +130,117 @@ def lin_kk(freq, z_exp, *, points_per_decade=10, tau_ext=10.0, use_inductance=Tr
         L=inductance,
         n_points=int(freq.size),
     )
+    result.trend = residual_trend(freq, relative_magnitude)
+    result.recommendation = _recommendation(result)
+    return result
+
+
+# ------------------------------------------------- 趋势检验与处置建议
+def residual_trend(freq, residual_percent, *, rho_threshold: float = 0.4,
+                   p_threshold: float = 0.05) -> dict:
+    """残差是否随频率有**系统性趋势**（而不是随机散布）。
+
+    用 Spearman 秩相关（对非线性单调关系也敏感，且不受量纲影响）。
+    `|ρ| > rho_threshold` 且 `p < p_threshold` 时判为系统性趋势 —— 这通常意味着
+    数据本身有问题（漂移、非稳态、非因果），而不是随机噪声，去点也救不回来。
+
+    阈值取 `|ρ| ≥ 0.4`（而不是 0.5）是刻意的：这里"漏报一个真实问题"的代价
+    （用户拿有问题的数据去反演、还以为只是噪声）比"多提醒一次"更大；
+    同时保留 p 值条件，避免大数据量下把微不足道的趋势也报出来。
+    """
+    freq = np.asarray(freq, dtype=float)
+    residual = np.asarray(residual_percent, dtype=float)
+    if freq.size != residual.size:
+        raise ValueError(f"频率与残差长度不一致：{freq.size} vs {residual.size}")
+    if freq.size < 5:
+        raise ValueError(f"残差趋势检验至少需要 5 个点，收到 {freq.size} 个。")
+
+    finite = np.isfinite(freq) & np.isfinite(residual)
+    if int(np.sum(finite)) < 5 or np.allclose(residual[finite], residual[finite][0]):
+        return {"rho": 0.0, "p_value": 1.0, "is_systematic": False, "note": "残差无变化或点太少"}
+
+    rho, p_value = spearmanr(freq[finite], np.abs(residual[finite]))
+    rho = float(0.0 if np.isnan(rho) else rho)
+    p_value = float(1.0 if np.isnan(p_value) else p_value)
+    systematic = abs(rho) > rho_threshold and p_value < p_threshold
+    note = (
+        f"残差随频率有系统性趋势（Spearman ρ={rho:+.2f}, p={p_value:.3g}）——"
+        "通常说明数据存在漂移/非稳态/非因果，去点难以解决"
+        if systematic else
+        f"残差无系统性趋势（ρ={rho:+.2f}, p={p_value:.3g}），表现为随机散布"
+    )
+    return {"rho": rho, "p_value": p_value, "is_systematic": bool(systematic), "note": note}
+
+
+def _recommendation(result: "KKResult") -> str:
+    """给用户一句可执行的结论：过 / 不过 + 最差点在哪 + 是否有系统性趋势。"""
+    freq = np.asarray(result.freq, dtype=float)
+    worst = int(np.argmax(np.hypot(result.residual_re, result.residual_im)
+                          / np.abs(result.z_kk) * 100.0))
+    head = "PASS" if result.is_compliant else "FAIL"
+    text = (f"{head}: 相对残差 RMS {result.rms_residual:.3f}%（阈值 {result.tolerance:.2f}%），"
+            f"最差点 f={freq[worst]:.4g} Hz")
+    trend = getattr(result, "trend", None)
+    if trend:
+        text += "；" + trend["note"]
+    if not result.is_compliant and not (trend or {}).get("is_systematic"):
+        text += "；建议用 suggest_point_drops() 找出可去掉的坏点"
+    return text
+
+
+def suggest_point_drops(freq, z_exp, *, k_max: int = 5, **lin_kk_kwargs) -> dict:
+    """逐步去掉残差最大的点，找出让 Lin-KK 通过的最小点集。
+
+    贪心策略：每次去掉当前残差最大的一个频点后重新检验，最多试 `k_max` 轮。
+    因此最多调用 `k_max + 1` 次 Lin-KK（成本有上限，不会爆炸）。
+
+    返回 dict：`passed / n_dropped / dropped_freqs / rms_before / rms_after / kk_calls / reason`。
+    """
+    freq = np.asarray(freq, dtype=float)
+    z_exp = np.asarray(z_exp, dtype=complex)
+    if freq.size != z_exp.size:
+        raise ValueError(f"频率与阻抗长度不一致：{freq.size} vs {z_exp.size}")
+
+    baseline = lin_kk(freq, z_exp, **lin_kk_kwargs)
+    calls = 1
+    if baseline.is_compliant:
+        return {
+            "passed": True, "n_dropped": 0, "dropped_freqs": [],
+            "rms_before": baseline.rms_residual, "rms_after": baseline.rms_residual,
+            "kk_calls": calls, "reason": "数据已通过 Lin-KK 检验，无需去点",
+        }
+
+    keep = np.ones(freq.size, dtype=bool)
+    dropped = []
+    last = baseline
+    for _ in range(max(int(k_max), 0)):
+        magnitude = np.hypot(last.residual_re, last.residual_im) / np.abs(last.z_kk) * 100.0
+        worst_local = int(np.argmax(magnitude))
+        worst_freq = float(np.asarray(last.freq, dtype=float)[worst_local])
+        global_index = int(np.argmin(np.abs(freq - worst_freq)))
+        keep[global_index] = False
+        dropped.append(worst_freq)
+
+        if int(np.sum(keep)) < 5:
+            break
+        last = lin_kk(freq[keep], z_exp[keep], **lin_kk_kwargs)
+        calls += 1
+        if last.is_compliant:
+            return {
+                "passed": True, "n_dropped": len(dropped), "dropped_freqs": dropped,
+                "rms_before": baseline.rms_residual, "rms_after": last.rms_residual,
+                "kk_calls": calls,
+                "reason": f"去掉 {len(dropped)} 个频点后通过（RMS {baseline.rms_residual:.3f}% → "
+                          f"{last.rms_residual:.3f}%）",
+            }
+
+    return {
+        "passed": False, "n_dropped": len(dropped), "dropped_freqs": dropped,
+        "rms_before": baseline.rms_residual, "rms_after": last.rms_residual,
+        "kk_calls": calls,
+        "reason": f"去掉最多的 {len(dropped)} 个点仍未通过（RMS {last.rms_residual:.3f}%）；"
+                  "系统性偏差靠去点解决不了，请检查数据本身（漂移/非稳态/接线）",
+    }
 
 
 def _tau_grid(freq, points_per_decade, tau_ext):

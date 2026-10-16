@@ -335,6 +335,10 @@ class ModDrtSingle(QWidget):
     def _handle_kk_result(self, payload):
         self.data_state.kk_result = payload.get('kk')
         self.data_state.kk_fit_residual = payload.get('fit_residual')
+        # 把"过不过、最差点在哪、是否有系统性趋势"直接写进日志，而不是只画一条曲线
+        conclusion = getattr(self.data_state.kk_result, "recommendation", "")
+        if conclusion:
+            self.log_ready.emit(f"K-K 结论: {conclusion}")
         self.plot_panel.dd_view.setCurrentText('K-K Validation Residuals')
         self._refresh_plot()
 

@@ -23,6 +23,7 @@ import numpy as np
 from core.config import ConfigError, DRTConfig
 from core.inversion import invert
 from core.io import read_eis
+from core.kk import lin_kk, suggest_point_drops
 from core.robustness import assess_peak_stability
 from core.math_engine import MIN_FREQ_POINTS
 from core.reporting import summary_row, write_session_files, write_summary_workbook
@@ -79,6 +80,21 @@ def _cmd_inspect(args) -> int:
               f"{eis.freq.max():.4g} ~ {eis.freq.min():.4g} Hz")
         for note in eis.notes:
             print(f"       · {note}")
+
+        # 数据体检：Lin-KK 一致性 + 残余趋势 + 去点建议（不通过时才给建议，避免噪声）
+        try:
+            kk = lin_kk(eis.freq, eis.z_exp)
+            print(f"       · Lin-KK: {kk.verdict}")
+            print(f"       · 结论: {kk.recommendation}")
+            if not kk.is_compliant and not kk.trend.get("is_systematic"):
+                suggestion = suggest_point_drops(eis.freq, eis.z_exp)
+                if suggestion["passed"]:
+                    dropped = ", ".join(f"{value:.4g}" for value in suggestion["dropped_freqs"])
+                    print(f"       · 建议去掉 {suggestion['n_dropped']} 个频点可使其通过: f = {dropped} Hz")
+                else:
+                    print(f"       · {suggestion['reason']}")
+        except Exception as exc:
+            print(f"       · Lin-KK 未能执行: {exc}")
     return EXIT_PARTIAL if failed else EXIT_OK
 
 
