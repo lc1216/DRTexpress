@@ -1,4 +1,6 @@
 # core/workers.py
+import threading
+
 import numpy as np
 from scipy.signal import find_peaks
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -187,6 +189,11 @@ class RobustnessWorker(BaseWorker):
         super().__init__()
         self.data = data_state
         self.config = config
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        """请求取消：在两次扰动运行之间生效，已算完的运行仍会用于统计。"""
+        self._cancel_event.set()
 
     def run(self):
         try:
@@ -195,7 +202,8 @@ class RobustnessWorker(BaseWorker):
             if freq is None or z_exp is None:
                 raise ValueError("缺失实测谱数据，无法评估峰稳健性。")
             self.log_msg.emit("开始峰稳健性评估（λ × 频段 扰动网格，约 3~5 秒）...")
-            report = assess_peak_stability(freq, z_exp, self.config or DRTConfig())
+            report = assess_peak_stability(freq, z_exp, self.config or DRTConfig(),
+                                           should_stop=self._cancel_event)
             for line in report.summary().splitlines():
                 self.log_msg.emit(line)
             self.result_ready.emit(report)

@@ -50,6 +50,7 @@ class JobOutcome:
     result: object = None
     reason: str = ""
     notes: list = field(default_factory=list)
+    cancelled: bool = False
 
     @property
     def ok(self) -> bool:
@@ -83,11 +84,36 @@ def invert_file(job: InversionJob) -> JobOutcome:
     return JobOutcome(job.index, filename, result, "", list(eis.notes))
 
 
-def run_jobs(items, worker, workers=1, progress=None, warn=None) -> list:
+def cancelled_outcome(item, position) -> JobOutcome:
+    """为"未执行/被取消"的作业构造一条如实记录（顺序与序号保持不变）。"""
+    return JobOutcome(
+        index=int(getattr(item, "index", position)),
+        filename=getattr(item, "display_name", None) or str(item),
+        result=None, reason="已取消（未处理）", cancelled=True,
+    )
+
+
+def _is_stopped(should_stop) -> bool:
+    """`should_stop` 既接受 `threading.Event` 也接受普通可调用对象。"""
+    if should_stop is None:
+        return False
+    if hasattr(should_stop, "is_set"):
+        return bool(should_stop.is_set())
+    if callable(should_stop):
+        return bool(should_stop())
+    return bool(should_stop)
+
+
+def run_jobs(items, worker, workers=1, progress=None, warn=None, should_stop=None) -> list:
     """并发执行作业，**按输入顺序**返回结果列表。
 
     `progress(done, total)` 在调用方线程里被回调（GUI 可直接在这里发信号）；
-    `warn(message)` 用于报告"进程池不可用、已退回线程池"这类环境信息。
+    `warn(message)` 用于报告"进程池不可用、已退回线程池"这类环境信息；
+    `should_stop`（`threading.Event` 或回调）请求**协作式取消**：
+
+    * 已经提交的作业会跑完 —— 正在计算的那次反演（0.3~5 秒，C 层求解）**无法中途打断**；
+    * 尚未开始的作业不再提交，返回 `JobOutcome(cancelled=True, reason="已取消（未处理）")`；
+    * 因此取消的"多跑量"上限是并发路数，而不是 1。
     """
     items = list(items)
     if not items:
@@ -97,15 +123,28 @@ def run_jobs(items, worker, workers=1, progress=None, warn=None) -> list:
     if count <= 1 or len(items) <= 1:
         results = []
         for position, item in enumerate(items, start=1):
+            if _is_stopped(should_stop):
+                results.append(cancelled_outcome(item, position))
+                continue
             results.append(worker(item))
             if progress:
                 progress(position, len(items))
         return results
 
+    if _is_stopped(should_stop):
+        return [cancelled_outcome(item, position) for position, item in enumerate(items, start=1)]
+
     def _collect(executor):
-        futures = {executor.submit(worker, item): position for position, item in enumerate(items)}
-        outcomes = [None] * len(items)
+        futures, outcomes = {}, [None] * len(items)
         done = 0
+        for position, item in enumerate(items):
+            if _is_stopped(should_stop):
+                outcomes[position] = cancelled_outcome(item, position)
+                done += 1
+                if progress:
+                    progress(done, len(items))
+                continue
+            futures[executor.submit(worker, item)] = position
         for future in as_completed(futures):
             position = futures[future]
             try:

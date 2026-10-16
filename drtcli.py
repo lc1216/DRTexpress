@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 
 import numpy as np
 
@@ -32,6 +33,7 @@ from core.reporting import summary_row, write_session_files, write_summary_workb
 EXIT_OK = 0
 EXIT_PARTIAL = 1
 EXIT_FATAL = 2
+EXIT_INTERRUPTED = 130   # 128 + SIGINT，符合 shell 惯例
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -166,9 +168,13 @@ def _cmd_invert(args) -> int:
 
     jobs = [(index, path, args.output, args.prefix, config, bool(args.robustness))
             for index, path in enumerate(files, start=1)]
+    stop_flag = threading.Event()
+    _install_stop_handler(stop_flag)
+
     results = run_jobs(
         jobs, _process_one, workers=max(1, int(args.jobs)),
         warn=lambda message: print(message, file=sys.stderr),
+        should_stop=stop_flag,
     )
 
     for index, name, row, reason, notes in sorted(results, key=lambda item: item[0]):
@@ -189,8 +195,27 @@ def _cmd_invert(args) -> int:
     summary_path = os.path.join(args.output, "Batch_DRT_Summary_Report.xlsx")
     written = write_summary_workbook(rows, skipped, summary_path)
     write_session_files(args.output, config, outputs=[written] if written else [])
+    if stop_flag.is_set():
+        print(f"[INTERRUPTED] 已中断：成功 {len(rows)} / 未处理或跳过 {len(skipped)}；"
+              f"汇总表: {written or '未生成'}")
+        return EXIT_INTERRUPTED
     print(f"[DONE] 成功 {len(rows)} / 跳过 {len(skipped)}；汇总表: {written or '未生成'}")
     return EXIT_PARTIAL if skipped else EXIT_OK
+
+
+def _install_stop_handler(flag):
+    """Ctrl+C 时**先收尾**（已完成的谱仍写出汇总表），而不是直接抛栈退出。"""
+    import signal
+
+    def handler(signum, frame):
+        flag.set()
+        print("[WARN] 收到中断信号：正在收尾，已完成的谱仍会写入汇总表；再按一次可强制退出",
+              file=sys.stderr)
+
+    try:
+        signal.signal(signal.SIGINT, handler)
+    except Exception:
+        pass
 
 
 def _make_streams_robust():

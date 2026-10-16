@@ -69,6 +69,7 @@ class StabilityReport:
     dropped_points: int = 0
     survival_threshold: float = DEFAULT_SURVIVAL_THRESHOLD
     shift_tolerance_decades: float = DEFAULT_SHIFT_TOLERANCE_DECADES
+    cancelled: bool = False
 
     def robust_peaks(self) -> list:
         return [peak for peak in self.peaks if peak.robust]
@@ -81,6 +82,8 @@ class StabilityReport:
             f"峰稳健性评估：{self.runs_used}/{self.runs} 次运行可用"
             f"（λ 因子 {self.lambda_factors} × 频段因子 {self.band_factors}）",
         ]
+        if self.cancelled:
+            lines.append("⚠️ 评估被取消：下面是**部分结果**，存活率等统计基于已完成的运行")
         robust = self.robust_peaks()
         fragile = self.fragile_peaks()
         lines.append(f"稳健峰 {len(robust)} 个: " + (
@@ -217,10 +220,14 @@ def assess_peak_stability(freq, z_exp, config: DRTConfig = None, *,
                           band_factors=DEFAULT_BAND_FACTORS,
                           survival_threshold: float = DEFAULT_SURVIVAL_THRESHOLD,
                           shift_tolerance_decades: float = DEFAULT_SHIFT_TOLERANCE_DECADES,
-                          window_decades: float = DEFAULT_WINDOW_DECADES) -> StabilityReport:
+                          window_decades: float = DEFAULT_WINDOW_DECADES,
+                          should_stop=None) -> StabilityReport:
     """在 (λ 因子 × 频段因子) 网格上重跑反演，评估每个峰的稳健性。
 
     参考解是**用户配置下的默认反演**（界面里看到的曲线），各次扰动解用来判断哪些峰经得起扰动。
+
+    `should_stop`（`threading.Event` 或回调）请求**协作式取消**：在两次运行之间检查，
+    已取消时返回**部分结果**并把 `report.cancelled` 置为 True（正在算的那次无法中途打断）。
     """
     config = config or DRTConfig()
     freq = np.asarray(freq, dtype=float)
@@ -230,9 +237,14 @@ def assess_peak_stability(freq, z_exp, config: DRTConfig = None, *,
     lam_reference = float(reference.lam)
     f_min, f_max = float(np.min(freq)), float(np.max(freq))
 
-    runs, dropped = [], 0
+    runs, dropped, stopped = [], 0, False
     for lam_factor in lambda_factors:
         for band_factor in band_factors:
+            if should_stop is not None and (
+                should_stop.is_set() if hasattr(should_stop, "is_set") else should_stop()
+            ):
+                stopped = True
+                break
             perturbed = _perturbed_config(config, lam_reference, lam_factor, band_factor, f_min, f_max)
             try:
                 result = invert(freq, z_exp, perturbed)
@@ -241,6 +253,17 @@ def assess_peak_stability(freq, z_exp, config: DRTConfig = None, *,
                 continue
             runs.append((result.tau, result.gamma))
             dropped += int(result.n_points_dropped)
+        if stopped:
+            break
+
+    if stopped and not runs:
+        # 一上来就被取消：没有可用的扰动解，直接返回空报告（不抛异常）
+        return StabilityReport(
+            runs=len(lambda_factors) * len(band_factors), runs_used=0, runs_failed=0,
+            lambda_factors=tuple(float(v) for v in lambda_factors),
+            band_factors=tuple(float(v) for v in band_factors),
+            peaks=[], dropped_points=0, cancelled=True,
+        )
 
     report = assess_stability_from_runs(
         reference.tau, reference.gamma, runs,
@@ -252,4 +275,5 @@ def assess_peak_stability(freq, z_exp, config: DRTConfig = None, *,
     report.band_factors = tuple(float(value) for value in band_factors)
     report.runs = len(lambda_factors) * len(band_factors)
     report.dropped_points = dropped
+    report.cancelled = bool(stopped)
     return report

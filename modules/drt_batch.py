@@ -1,6 +1,7 @@
 # modules/drt_batch.py
 import os
 import sys
+import threading
 import re
 import traceback
 import numpy as np
@@ -142,6 +143,15 @@ class BatchDRTWorker(QThread):
         self.config = config
         self.workers = int(workers)   # 1 = 串行（保持既有行为）；>1 = 并发（见 core.parallel）
         self.results = []   # 每条谱的 DRTResult（内存态，供校验与下游复用）
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        """请求取消批处理。
+
+        协作式：**已提交的作业会跑完**（正在计算的那次反演无法中途打断），
+        未开始的不再提交，并以"已取消（未处理）"记入跳过清单；已完成的谱照常产出汇总表。
+        """
+        self._cancel_event.set()
 
     def run(self):
         success_count = 0
@@ -166,7 +176,14 @@ class BatchDRTWorker(QThread):
             outcomes = run_jobs(
                 jobs, invert_file, workers=self.workers,
                 progress=_report_progress, warn=self.error.emit,
+                should_stop=self._cancel_event,
             )
+            cancelled_count = sum(1 for outcome in outcomes if getattr(outcome, "cancelled", False))
+            if cancelled_count:
+                self.error.emit(
+                    f"⏹ 已取消：本批共 {len(outcomes)} 个文件，"
+                    f"未处理 {cancelled_count} 个（已完成的谱仍会写入汇总表）"
+                )
 
             for outcome in outcomes:
                 filename = outcome.filename
@@ -329,8 +346,16 @@ class ModDrtBatch(QWidget):
             "并发处理文件数。1 = 串行（默认）；>1 结果完全一致、只是更快。\n"
             "进程池优先，受限环境自动退回线程池（实测 6 谱 jobs=4 约 2.4×）"
         )
+        self.btn_cancel_drt = QPushButton("⏹ Cancel")
+        self.btn_cancel_drt.setEnabled(False)
+        self.btn_cancel_drt.setMaximumWidth(90)
+        self.btn_cancel_drt.setToolTip(
+            "取消批处理：已提交的文件会跑完，未开始的不再处理；已完成的谱仍会写出汇总表"
+        )
+        self.btn_cancel_drt.clicked.connect(self._cancel_batch)
         hb_drt_opt.addWidget(self.lbl_jobs)
         hb_drt_opt.addWidget(self.spin_jobs)
+        hb_drt_opt.addWidget(self.btn_cancel_drt)
 
         lay_drt.addLayout(hb_drt_opt)
         
@@ -757,6 +782,11 @@ class ModDrtBatch(QWidget):
                 
             self.canvas.draw()
 
+    def _cancel_batch(self):
+        if getattr(self, "batch_worker", None) is not None:
+            self.batch_worker.cancel()
+            self.log_ready.emit("⏹ 已请求取消，正在收尾（已完成的谱仍会写入汇总表）...")
+
     def _handle_batch_drt(self):
         pre_dir = self.edit_pre_dir.text()
         target_files = get_valid_input_eis_files(pre_dir)
@@ -766,6 +796,7 @@ class ModDrtBatch(QWidget):
             return
             
         self.btn_run_drt.setEnabled(False)
+        self.btn_cancel_drt.setEnabled(True)
         out_dir = self.edit_drt_dir.text()
         prefix = self.edit_drt_prefix.text()
         
@@ -795,6 +826,7 @@ class ModDrtBatch(QWidget):
     def _on_batch_drt_finished(self, success_count, summary_path, skipped):
         """批次结束（成功或失败）的唯一回调：无论如何都要把按钮交还给用户。"""
         self.btn_run_drt.setEnabled(True)
+        self.btn_cancel_drt.setEnabled(False)
         self.log_ready.emit(f"✅ 批量阻抗解卷积与分峰追踪完毕。成功输出谱图数: {success_count}")
 
         skipped = skipped or []
