@@ -41,7 +41,7 @@ def parse_stage_key(filename) -> tuple:
     return 2, None
 
 
-def summary_row(result, filename, sequence: int, area_cm2: float = 0.0) -> dict:
+def summary_row(result, filename, sequence: int, area_cm2: float = 0.0, stability=None) -> dict:
     """把一次反演结果整理成汇总表的一行（列名与顺序即契约）。
 
     `area_cm2 > 0` 时额外给出按面积归一化的列（`*_Ohm_cm2`）：**拟合本身始终在实测单位下进行**，
@@ -77,6 +77,17 @@ def summary_row(result, filename, sequence: int, area_cm2: float = 0.0) -> dict:
                      and not k.endswith("_cm2")]
         row["R_Total_Pol_Ohm_cm2"] = sum(row[key] for key in peak_keys) * area_cm2
 
+    if stability is not None:
+        # 峰稳健性评估结果（core.robustness）：批量筛选"哪些谱的峰不可信"
+        row["Robust_Peaks"] = len(stability.robust_peaks())
+        row["Fragile_Peaks"] = len(stability.fragile_peaks())
+        survivals = [peak.survival for peak in stability.peaks]
+        row["Min_Peak_Survival"] = float(min(survivals)) if survivals else float("nan")
+        row["Peak_Stability_Note"] = "; ".join(
+            f"tau={peak.tau:.2e}:"
+            + ("robust" if peak.robust else "|".join(peak.reasons))
+            for peak in stability.peaks
+        )
     row["Quality_Flags"] = "; ".join(quality_flags(row))
     return row
 
@@ -104,6 +115,9 @@ def quality_flags(row: dict, r2_warn: float = 0.99, rms_fraction_warn: float = 0
         flags.append(f"残差偏大(RMS={rms:.3g}Ω)")
     if row.get("Points_Dropped"):
         flags.append(f"裁剪丢点({row['Points_Dropped']})")
+    fragile = row.get("Fragile_Peaks")
+    if fragile:
+        flags.append(f"存在非稳健峰({fragile})")
     return flags
 
 

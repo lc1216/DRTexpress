@@ -63,7 +63,8 @@ class ControlPanel(QWidget):
     run_peak_requested = pyqtSignal()
     axis_update_requested = pyqtSignal()
     export_custom_requested = pyqtSignal()
-    export_figure_requested = pyqtSignal()  # 触发自定义多文件选择导出
+    export_figure_requested = pyqtSignal()
+    assess_robustness_requested = pyqtSignal()  # 触发自定义多文件选择导出
 
     def __init__(self):
         super().__init__()
@@ -312,6 +313,15 @@ class ControlPanel(QWidget):
         self.btn_export_custom.setEnabled(False)
         layout.addWidget(self.btn_export_custom)
 
+        # 峰稳健性评估：把 λ 与频段扰动一圈，判断哪些峰经得起扰动（消灭假峰）
+        self.btn_assess_robustness = QPushButton("🔍 Assess Peak Robustness (λ × band)")
+        self.btn_assess_robustness.setStyleSheet("background-color: #00695C; color: white; font-weight: bold; padding: 6px; font-size: 12px;")
+        self.btn_assess_robustness.setToolTip(
+            "在 λ 与频段扰动网格上重跑反演，标出经不起扰动的峰（约 3~5 秒）"
+        )
+        self.btn_assess_robustness.setEnabled(False)
+        layout.addWidget(self.btn_assess_robustness)
+
         # 矢量图导出：投稿/报告通常需要 SVG/PDF 或高分辨率 PNG
         self.btn_export_figure = QPushButton("🖼️ Export Current Figure (SVG/PDF/PNG)")
         self.btn_export_figure.setStyleSheet("background-color: #455A64; color: white; font-weight: bold; padding: 6px; font-size: 12px;")
@@ -340,6 +350,7 @@ class ControlPanel(QWidget):
         self.btn_run_inv.clicked.connect(self._emit_params)
         self.btn_run_kk.clicked.connect(self.run_kk_requested.emit)
         self.btn_run_peak.clicked.connect(self.run_peak_requested.emit)
+        self.btn_assess_robustness.clicked.connect(self.assess_robustness_requested.emit)
         self.btn_export_custom.clicked.connect(self.export_custom_requested.emit)
         self.btn_export_figure.clicked.connect(self.export_figure_requested.emit)
 
@@ -451,6 +462,7 @@ class ControlPanel(QWidget):
         self.btn_run_peak.setEnabled(state)
         self.btn_export_custom.setEnabled(state)
         self.btn_export_figure.setEnabled(state)
+        self.btn_assess_robustness.setEnabled(state)
 
 
 class PlotPanel(QWidget):

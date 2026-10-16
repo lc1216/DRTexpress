@@ -5,6 +5,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from core.inversion import invert
 from core.kk import lin_kk
+from core.robustness import assess_peak_stability
 from core.peaks import (
     DEFAULT_PEAK_MODEL,
     fit_peaks,
@@ -172,6 +173,36 @@ class PeakDeconvWorker(BaseWorker):
         finally:
             self.work_done.emit()
 
+
+
+class RobustnessWorker(BaseWorker):
+    """峰稳健性评估：在 (λ × 频段) 扰动网格上重跑反演，判断哪些峰经得起扰动。
+
+    默认 9 次反演（约 3~5 秒），因此放在线程里跑，界面不冻结。
+    """
+
+    result_ready = pyqtSignal(object)
+
+    def __init__(self, data_state, config=None):
+        super().__init__()
+        self.data = data_state
+        self.config = config
+
+    def run(self):
+        try:
+            freq = self.data.freq
+            z_exp = self.data.Z_exp
+            if freq is None or z_exp is None:
+                raise ValueError("缺失实测谱数据，无法评估峰稳健性。")
+            self.log_msg.emit("开始峰稳健性评估（λ × 频段 扰动网格，约 3~5 秒）...")
+            report = assess_peak_stability(freq, z_exp, self.config or DRTConfig())
+            for line in report.summary().splitlines():
+                self.log_msg.emit(line)
+            self.result_ready.emit(report)
+        except Exception as exc:
+            self.error.emit(f"峰稳健性评估失败: {exc}")
+        finally:
+            self.work_done.emit()
 
 
 class KKWorker(BaseWorker):

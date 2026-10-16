@@ -26,6 +26,7 @@ class DRTDataState:
         self.peak_params = None
         self.quality = {}   # 反演诊断：r2 / residual_rms / lambda
         self.peaks = {}     # 引擎的分峰追踪结果
+        self.robustness = None  # 峰稳健性评估报告（core.robustness.StabilityReport）
 
     def is_loaded(self) -> bool:
         """检查基础 EIS 阻抗谱数据是否已成功加载"""
@@ -47,3 +48,4 @@ class DRTDataState:
         self.peak_params = None
         self.quality = {}
         self.peaks = {}
+        self.robustness = None

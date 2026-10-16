@@ -21,9 +21,10 @@ python -m pytest
 
 # 4) 无头命令行（不需要 Qt，适合脚本化批处理与回归）
 python drtcli.py inspect <file>...            # 只读文件，打印解析判断（编码/列映射/Z'' 符号）
-python drtcli.py invert --config <模板.txt> --input <文件或目录>... --output <目录> [--prefix P] [--jobs N]
+python drtcli.py invert --config <模板.txt> --input <文件或目录>... --output <目录> [--prefix P] [--jobs N] [--robustness]
 #    退出码：0 全部成功 / 1 有文件被跳过 / 2 致命错误（模板非法或没有可处理文件）
 #    --jobs N：并发处理文件（优先进程池，受限环境自动退回线程池）。结果与串行逐值一致。
+#    --robustness：额外评估峰稳健性（每谱约 9 次反演，约 3~5 秒）
 #    实测 6 谱：--jobs 1 = 28.1 s，--jobs 4 = 11.5 s（2.44×，线程池退回路线）
 ```
 
@@ -179,6 +180,25 @@ python drtcli.py invert --config <模板.txt> --input <文件或目录>... --out
   并在平台日志里打印每个候选的 R²、AIC、BIC 对照表，方便你判断"到底几个峰"。
 * 无论选哪种，界面交互（拖拽峰高/峰位、滚轮改宽度）与 ECM 看板都照常可用：
   峰参数矩阵前三列在两种模型下语义一致（峰高、ln τ₀、等效宽度）。
+
+#### 峰稳健性评估（判别假峰）
+
+点击 **`🔍 Assess Peak Robustness (λ × band)`**：在 λ（×0.1 / ×1 / ×10）与频段（原带宽 / 收紧 1.3 / 1.6）
+的 3×3 网格上重跑反演，再对每个峰检查三条判据：
+
+| 判据 | 含义 | 默认阈值 |
+|---|---|---|
+| 存活率 | 有多少次运行里该峰仍达到参考峰高的一半以上 | ≥ 60% |
+| 峰位漂移 | 峰位（十年为单位）在各次运行中的离散度 | ≤ 0.30 十年 |
+| 面积范围 | 峰位窗口内积分的面积区间（用于给出"面积 ± 范围"） | 仅报告 |
+
+任一不满足即判为**非稳健**，日志里直接列出"哪个峰、为什么"。
+默认 9 次反演、约 3~5 秒；评估在 worker 线程里跑，界面不冻结。
+命令行对应 `drtcli invert --robustness`，汇总表会多出
+`Robust_Peaks` / `Fragile_Peaks` / `Min_Peak_Survival` / `Peak_Stability_Note` 四列，
+并给存在非稳健峰的谱打上 `Quality_Flags = 存在非稳健峰(N)`（便于批量筛选）。
+
+注意：命令行带 `--robustness` 时，每谱耗时约 ×10（9 次反演），大批量请配合 `--jobs` 使用。
 
 
 7. **查看等效电路看板**：在右侧下拉菜单中选择 **`Equivalent Circuit (ECM Parameters)`**，直观查看当前谱图的电路拓扑形式（如 $L_0 + R_s + (R_1 \parallel C_1) + \dots + C_0$）及欧姆阻抗、各支路阻抗 $R_k$、特征电容 $C_k$ 与特征频率 $f_0$。

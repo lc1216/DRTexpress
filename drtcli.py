@@ -23,6 +23,7 @@ import numpy as np
 from core.config import ConfigError, DRTConfig
 from core.inversion import invert
 from core.io import read_eis
+from core.robustness import assess_peak_stability
 from core.math_engine import MIN_FREQ_POINTS
 from core.reporting import summary_row, write_session_files, write_summary_workbook
 
@@ -46,6 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
     invert_cmd.add_argument("--output", required=True, help="输出目录")
     invert_cmd.add_argument("--prefix", default="", help="输出文件名前缀")
     invert_cmd.add_argument("--quiet", action="store_true", help="只输出错误与汇总")
+    invert_cmd.add_argument("--robustness", action="store_true",
+                            help="额外评估峰稳健性（每谱约 9 次反演，约 3~5 秒）")
     invert_cmd.add_argument("--jobs", type=int, default=1,
                             help="并发文件数（>1 时优先用进程池，环境不允许则自动退回线程池）")
     return parser
@@ -102,7 +105,7 @@ def _process_one(job):
 
     返回 `(序号, 文件名, 汇总行或 None, 跳过原因或 None, 备注列表)`。
     """
-    index, path, out_dir, prefix, config = job
+    index, path, out_dir, prefix, config, with_robustness = job
     name = os.path.basename(path)
     try:
         eis = read_eis(path)
@@ -118,7 +121,17 @@ def _process_one(job):
         _write_drt_csv(result, name, out_dir, prefix)
     except Exception as exc:
         return index, name, None, f"写出 CSV 失败: {exc}", []
-    return index, name, summary_row(result, name, index, area_cm2=config.area_cm2), None, list(eis.notes)
+    stability, stability_note = None, []
+    if with_robustness:
+        try:
+            stability = assess_peak_stability(eis.freq, eis.z_exp, config)
+            stability_note = [f"峰稳健性：稳健 {len(stability.robust_peaks())} / "
+                              f"非稳健 {len(stability.fragile_peaks())}"]
+        except Exception as exc:
+            stability_note = [f"峰稳健性评估失败（已跳过）: {exc}"]
+
+    row = summary_row(result, name, index, area_cm2=config.area_cm2, stability=stability)
+    return index, name, row, None, list(eis.notes) + stability_note
 
 
 def _run_jobs(jobs, worker_count, warn):
@@ -155,7 +168,7 @@ def _cmd_invert(args) -> int:
     os.makedirs(args.output, exist_ok=True)
     rows, skipped = [], []
 
-    jobs = [(index, path, args.output, args.prefix, config)
+    jobs = [(index, path, args.output, args.prefix, config, bool(args.robustness))
             for index, path in enumerate(files, start=1)]
     results = _run_jobs(
         jobs,

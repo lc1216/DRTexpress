@@ -10,7 +10,7 @@ from core.models import DRTDataState
 from core.config import DRTConfig
 from core.io import read_eis
 from core.math_engine import MIN_FREQ_POINTS
-from core.workers import GlobalInversionWorker, PeakDeconvWorker, KKWorker
+from core.workers import GlobalInversionWorker, PeakDeconvWorker, KKWorker, RobustnessWorker
 from modules.components import ControlPanel, PlotPanel
 
 DIALOG_QSS = """
@@ -197,6 +197,7 @@ class ModDrtSingle(QWidget):
         self.ctrl_panel.run_kk_requested.connect(self._start_kk_check)
         self.ctrl_panel.export_custom_requested.connect(self._open_export_dialog)
         self.ctrl_panel.export_figure_requested.connect(self._export_current_figure)
+        self.ctrl_panel.assess_robustness_requested.connect(self._assess_robustness)
         self.ctrl_panel.axis_update_requested.connect(self._refresh_plot)
         self.plot_panel.dd_view.currentTextChanged.connect(self._refresh_plot)
         self.plot_panel.peaks_interacted.connect(self._handle_peaks_interacted)
@@ -225,6 +226,7 @@ class ModDrtSingle(QWidget):
             self.raw_Z = Z.copy()
 
             self.data_state.clear_results()
+            self.data_state.robustness = None
             self.data_state.freq = f_vec
             self.data_state.Z_exp = Z
             self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
@@ -335,6 +337,28 @@ class ModDrtSingle(QWidget):
         self.data_state.kk_fit_residual = payload.get('fit_residual')
         self.plot_panel.dd_view.setCurrentText('K-K Validation Residuals')
         self._refresh_plot()
+
+    def _assess_robustness(self):
+        """启动峰稳健性评估（在 worker 线程里跑，界面不冻结）。"""
+        if self.data_state.freq is None or self.data_state.Z_exp is None:
+            QMessageBox.warning(self, "Warning", "请先加载实测谱数据！")
+            return
+        self.ctrl_panel.btn_assess_robustness.setEnabled(False)
+        self.robustness_worker = RobustnessWorker(self.data_state, self.ctrl_panel.get_config())
+        self.robustness_worker.log_msg.connect(self.log_ready.emit)
+        self.robustness_worker.error.connect(self.log_ready.emit)
+        self.robustness_worker.result_ready.connect(self._handle_robustness_result)
+        self.robustness_worker.work_done.connect(
+            lambda: self.ctrl_panel.btn_assess_robustness.setEnabled(True)
+        )
+        self.robustness_worker.start()
+
+    def _handle_robustness_result(self, report):
+        self.data_state.robustness = report
+        self.log_ready.emit(
+            f"✅ 峰稳健性评估完成：稳健 {len(report.robust_peaks())} 个 / "
+            f"非稳健 {len(report.fragile_peaks())} 个（见上方日志）"
+        )
 
     def _export_current_figure(self):
         """把当前画布导出为矢量图（SVG/PDF）或高分辨率位图（PNG）。
