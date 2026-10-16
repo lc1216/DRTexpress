@@ -79,9 +79,10 @@ def available_ci_methods(mode: str) -> tuple:
 _BAYES_METHODS = ("Analytical (MAP)", "ARD Regression (Sklearn)")
 _CI_METHODS = {
     "Standard DRT": ("None", "KKT Active Set", "Bootstrap Residuals", "Bootstrap Wild",
-                     "Bayesian Covariance", "Bayesian Posterior Sampling"),
+                     "Bayesian Covariance", "Bayesian Posterior Sampling",
+                     "Marginalized Lambda (Evidence)"),
     "Bayesian DRT": ("None", "Bayesian Posterior", "Bayesian Covariance",
-                     "Bayesian Posterior Sampling"),
+                     "Bayesian Posterior Sampling", "Marginalized Lambda (Evidence)"),
 }
 
 _BOOL_TRUE = ("true", "1", "yes", "on")

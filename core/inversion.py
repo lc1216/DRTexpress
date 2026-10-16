@@ -20,6 +20,7 @@ import numpy as np
 from scipy.optimize import curve_fit
 from sklearn.linear_model import ARDRegression
 
+import core.evidence as ev
 import core.math_engine as eng
 from core.config import DRTConfig
 
@@ -352,6 +353,103 @@ def _posterior_percentiles(mu, cov, n_base, phi, gamma):
             np.percentile(gamma_draws, 97.5, axis=1))
 
 
+def _median_band(lower, upper, gamma, top=20):
+    """显著点上的带宽中位数（用于量化"λ 的不确定性带来多少加宽"）。"""
+    width = np.asarray(upper, dtype=float) - np.asarray(lower, dtype=float)
+    gamma = np.asarray(gamma, dtype=float)
+    index = np.argsort(gamma)[-min(int(top), gamma.size):]
+    return float(np.median(width[index]))
+
+
+def _marginalized_lambda_bounds(A, b, penalty, n_base, gamma, phi, sigma_sq_raw, lam_opt, mu):
+    """λ 边缘化可信区间：把"λ 也是估出来的"算进去。
+
+    做法：在 λ 网格上算证据 → 得到 λ 的后验权重 → 把各 λ 的条件高斯后验按权重混合 → 取分位数。
+
+    参数化：本函数用标准贝叶斯形式 `H(λ) = AᵀA/σ² + λL`，所以网格中心是 `lam_opt/σ²`
+    （求解器与 GCV 用的是 `AᵀA + λL`）。诊断里回报的 λ 已换算回求解器单位，便于与 `result.lam` 对比。
+
+    **噪声方差必须自己重算**：调用方传进来的 `sigma_sq_raw` 用的是 `RSS/max(N−n_params, 1)`，
+    而 DRT 系统通常**欠定**（N < n_params），分母被钳到 1，估计值可以离谱到把证据整体推向
+    过度正则（实测 σ²=12.2 而真实约 0.25，导致 MAP λ 比 GCV 大 1000 倍、区间包不住解）。
+    这里改用有效自由度校正：`σ² = RSS / max(N − tr(AᵀA·H⁻¹), 1)`。
+
+    代价：需要 K 次（默认 25）260×260 的后验分解，比其它区间方法慢约 1~2 秒 —— 因此是 opt-in。
+    """
+    sigma_sq_raw = float(sigma_sq_raw)
+    if not np.isfinite(lam_opt) or lam_opt <= 0:
+        return None, None, {"ci_source": "marginalized lambda (skipped: invalid lambda)"}
+
+    # 有效自由度校正的噪声方差（在 GCV λ 处评估）
+    H_gcv = A.T @ A + float(lam_opt) * penalty
+    if n_base > 0:
+        H_gcv[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
+    H_gcv = (H_gcv + H_gcv.T) / 2.0
+    try:
+        iH = np.linalg.solve(H_gcv, A.T)
+        effective_dof = float(np.sum(A * iH.T))
+    except np.linalg.LinAlgError:
+        effective_dof = float(A.shape[0])
+    dof = max(float(len(b)) - effective_dof, 1.0)
+    residual_rss = float(np.sum((b - A @ mu) ** 2))
+    scale = float(np.mean(b ** 2)) if b.size else 1.0
+    sigma_sq = max(residual_rss / dof, 1e-12 * max(scale, 1e-300))
+    if not np.isfinite(sigma_sq) or sigma_sq <= 0:
+        return None, None, {"ci_source": "marginalized lambda (skipped: invalid noise)"}
+
+    lams = ev.lambda_grid(float(lam_opt) / sigma_sq)
+    try:
+        problem = ev.EvidenceProblem.build(A, b, penalty, sigma_sq)
+    except ValueError as exc:
+        return None, None, {"ci_source": f"marginalized lambda (skipped: {exc})"}
+
+    posterior = ev.lambda_posterior(lams, problem.curve(lams))
+
+    means, stds = [], []
+    for lam_k in lams:
+        mu_k, cov_k = problem.posterior(float(lam_k))
+        means.append(_gamma_of(mu_k[n_base:], phi))
+        std_theta = np.sqrt(np.maximum(np.diag(cov_k)[n_base:], 0.0))
+        stds.append(std_theta if phi is None
+                    else _propagate_std(phi, std_theta, cov_k[n_base:, n_base:]))
+    means = np.asarray(means, dtype=float)
+    stds = np.asarray(stds, dtype=float)
+
+    # 锚定在**实际解**上：无约束高斯后验的峰值低于带非负约束的 QP 解（实测峰值 228 vs 393），
+    # 直接把无约束后验当分布会得到包不住解的区间。这里按"约束解的 Laplace 近似"处理：
+    # 以用户看到的 γ 为中心，形状（宽度与不对称）来自无约束后验；各 λ 之间的系统位移保留。
+    map_index = int(np.argmin(np.abs(np.log10(lams) - np.log10(posterior["map"]))))
+    offsets = means - means[map_index]
+    base = np.asarray(gamma, dtype=float)
+    lower, upper = ev.mixture_quantiles(base[None, :] + offsets, stds, posterior["weights"])
+    lower = np.maximum(np.asarray(lower, dtype=float), 0.0)
+    upper = np.asarray(upper, dtype=float)
+
+    # 区间按定义必须包含解本身；极端情况下钳制一次并如实标记（不偷偷改数）
+    clamped = int(np.sum((lower > base) | (upper < base)))
+    lower = np.minimum(lower, base)
+    upper = np.maximum(upper, base)
+
+    cond_lower, cond_upper = _bounds_from_std(base, stds[map_index])
+    info = {
+        "ci_source": "marginalized lambda (evidence-weighted, Laplace at the constrained solution)",
+        "noise_sigma_sq": sigma_sq,
+        "noise_sigma_sq_raw": sigma_sq_raw,
+        "evidence_effective_dof": effective_dof,
+        "evidence_lambda_map": float(posterior["map"]) * sigma_sq,
+        "lambda_ci_95": (float(posterior["ci_low"]) * sigma_sq,
+                         float(posterior["ci_high"]) * sigma_sq),
+        "lambda_spread_decades": float(posterior["spread_decades"]),
+        "lambda_at_grid_edge": bool(posterior["at_edge"]),
+        "evidence_grid_points": int(lams.size),
+        # 有多少个点因为"λ 引起的系统位移大于后验宽度"被钳到解本身（应为 0；非 0 说明近似吃紧）
+        "intervals_clamped_to_solution": clamped,
+        "evidence_conditional_width_median": _median_band(cond_lower, cond_upper, gamma),
+        "evidence_marginal_width_median": _median_band(lower, upper, gamma),
+    }
+    return lower, upper, info
+
+
 def _bounds_from_std(gamma, std):
     return np.clip(gamma - 1.96 * std, 0, None), gamma + 1.96 * std
 
@@ -381,6 +479,10 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
 
     residual = b - A @ mu
     sigma_sq = float(np.sum(residual ** 2) / max(len(b) - len(mu), 1))
+
+    if config.ci_method == "Marginalized Lambda (Evidence)":
+        # 放在 sigma_sq 之后：证据函数会自己重算带有效自由度校正的噪声方差（见该函数文档）
+        return _marginalized_lambda_bounds(A, b, penalty, n_base, gamma, phi, sigma_sq, lam_opt, mu)
 
     if config.ci_method == "Bayesian Posterior" and reg is not None and hasattr(reg, "sigma_"):
         n_features = A.shape[1]
