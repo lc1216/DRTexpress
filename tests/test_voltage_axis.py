@@ -126,9 +126,11 @@ def test_voltage_mode_gives_a_folded_axis_with_voltage_ticks(qapp, tmp_workdir):
     assert module.ax.get_ylabel() == "Potential (V)"
     labels = [text.get_text() for text in module.ax.get_yticklabels()]
     assert labels, "应当有电压刻度标签"
+    # 用户要求：只显示电压下限与上限（中间电压不显示）—— 因此恰好三处刻度
+    assert len(labels) == 3, labels
     assert labels[0] == "1.5", labels          # 下边沿
+    assert labels[1] == "4.3", labels          # 中间折返点
     assert labels[-1] == "1.5", labels         # 上边沿
-    assert "4.3" in labels, labels             # 中间折返
     assert labels.index("4.3") == len(labels) // 2, labels
 
     module._refresh_axis_button()

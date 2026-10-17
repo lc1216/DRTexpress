@@ -1205,7 +1205,8 @@ class ModDrtBatch(QWidget):
 
                 if v_enabled and n_steps >= 2:
                     # 折叠轴：位置 0 → 电压初；位置中点 → 电压末；位置末 → 电压回
-                    stops = sorted({0, n_steps // 4, n_steps // 2, (3 * n_steps) // 4, n_steps - 1})
+                    # 只标三处：下边沿、折返点、上边沿（用户要求：中间电压不显示）
+                    stops = sorted({0, n_steps // 2, n_steps - 1})
                     voltages = voltage_profile(n_steps, v_start, v_end, v_back)
                     self.ax.set_yticks(stops)
                     self.ax.set_yticklabels([f"{voltages[max(0, min(stop, n_steps - 1))]:g}"
