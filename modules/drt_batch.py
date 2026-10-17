@@ -480,6 +480,22 @@ class ModDrtBatch(QWidget):
         self.dd_cmap.currentIndexChanged.connect(self._render_current_view)
         grid_ctrl.addWidget(self.dd_cmap, 0, 5)
         
+        self.cb_y_offset = QCheckBox("纵向等间隔偏移 (Vertical offset)")
+        self.cb_y_offset.setToolTip(
+            "每条谱在纵轴上上移 i×Δ（2D 瀑布/堆叠式），谱多时比全叠在一起好读；"
+            "开启后自动退出等比例坐标（纵轴不再是纯 -Z''）。"
+        )
+        self.cb_y_offset.stateChanged.connect(self._render_current_view)
+        grid_ctrl.addWidget(self.cb_y_offset, 1, 0)
+
+        self.spin_y_offset = QDoubleSpinBox()
+        self.spin_y_offset.setRange(0.0, 1e6); self.spin_y_offset.setDecimals(1)
+        self.spin_y_offset.setValue(200.0); self.spin_y_offset.setSingleStep(25.0)
+        self.spin_y_offset.setMaximumWidth(90)
+        self.spin_y_offset.setToolTip("相邻谱的纵向间隔 Δ（Ω）")
+        self.spin_y_offset.valueChanged.connect(self._render_current_view)
+        grid_ctrl.addWidget(self.spin_y_offset, 1, 1)
+
         self.cb_equal_aspect = QCheckBox("等比例坐标 (Equal aspect)")
         self.cb_equal_aspect.setChecked(True)
         self.cb_equal_aspect.setToolTip(
@@ -487,9 +503,9 @@ class ModDrtBatch(QWidget):
             "取消勾选则用下面的 Ratio (H:W) 决定画框形状。"
         )
         self.cb_equal_aspect.stateChanged.connect(self._render_current_view)
-        grid_ctrl.addWidget(self.cb_equal_aspect, 1, 1)
+        grid_ctrl.addWidget(self.cb_equal_aspect, 2, 0, 1, 2)
 
-        grid_ctrl.addWidget(QLabel("<b>Ratio (H:W):</b>"), 1, 2)
+        grid_ctrl.addWidget(QLabel("<b>Ratio (H:W):</b>"), 2, 2)
         hb_aspect = QHBoxLayout()
         self.spin_aspect_h = QDoubleSpinBox(); self.spin_aspect_h.setRange(0.1, 10.0); self.spin_aspect_h.setValue(3.0); self.spin_aspect_h.setSingleStep(0.5); self.spin_aspect_h.setDecimals(1)
         self.spin_aspect_w = QDoubleSpinBox(); self.spin_aspect_w.setRange(0.1, 10.0); self.spin_aspect_w.setValue(4.0); self.spin_aspect_w.setSingleStep(0.5); self.spin_aspect_w.setDecimals(1)
@@ -497,7 +513,7 @@ class ModDrtBatch(QWidget):
         self.spin_aspect_w.valueChanged.connect(self._render_current_view)
         hb_aspect.addWidget(self.spin_aspect_h); hb_aspect.addWidget(QLabel(":")); hb_aspect.addWidget(self.spin_aspect_w)
         # Ratio 控件与上面的标签同列（标签在 1,2，控件横跨 1,3）
-        grid_ctrl.addLayout(hb_aspect, 1, 3)
+        grid_ctrl.addLayout(hb_aspect, 2, 3)
         
         right_layout.addLayout(grid_ctrl)
         
@@ -520,6 +536,15 @@ class ModDrtBatch(QWidget):
         self.dd_render_style.blockSignals(False)
         self._render_current_view()
 
+    def _y_offset_step(self) -> float:
+        """电流的纵向偏移步长；未勾选时返回 0。"""
+        if not getattr(self, "cb_y_offset", None) or not self.cb_y_offset.isChecked():
+            return 0.0
+        return float(self.spin_y_offset.value())
+
+    def _offset_suffix(self, step: float) -> str:
+        return f" (+ k×{step:g} $\\Omega$)" if step > 0 else ""
+
     def _apply_scientific_grid(self, ax, title, xlabel, ylabel, is_3d=False):
         ax.grid(True, which='major', color='gray', linestyle='--', linewidth=0.8, alpha=0.5)
         if not is_3d:
@@ -532,8 +557,10 @@ class ModDrtBatch(QWidget):
         
         h_val = self.spin_aspect_h.value()
         w_val = self.spin_aspect_w.value()
+        # 有纵向偏移时纵轴不再是纯 -Z''，等比例没有意义 -> 自动退出
+        offset_on = self._y_offset_step() > 0
         equal_aspect = bool(getattr(self, "cb_equal_aspect", None) is not None
-                            and self.cb_equal_aspect.isChecked())
+                            and self.cb_equal_aspect.isChecked() and not offset_on)
 
         if not is_3d and equal_aspect and ax.get_xscale() == "linear" \
                 and ax.get_yscale() == "linear":
@@ -734,6 +761,7 @@ class ModDrtBatch(QWidget):
                 self.fig.subplots_adjust(left=0.14, right=0.86, top=0.92, bottom=0.14)
                 self.ax = self.fig.add_subplot(111)
                 colour_map = plt.get_cmap(cmap_key)
+                offset_step = self._y_offset_step()
                 drawn = 0
                 for idx, v in enumerate(curves):
                     try:
@@ -745,7 +773,8 @@ class ModDrtBatch(QWidget):
                         if mask.sum() < 2:
                             continue
                         step = max(1, int(mask.sum() // 12))
-                        self.ax.plot(z_real[mask], z_imag[mask], '-',
+                        y_shift = idx * offset_step
+                        self.ax.plot(z_real[mask], z_imag[mask] + y_shift, '-',
                                      marker='o', markersize=2.2, markevery=step,
                                      linewidth=1.4, alpha=0.85,
                                      color=colour_map(idx / max(1, total_lines - 1)))
@@ -770,10 +799,13 @@ class ModDrtBatch(QWidget):
                 sm.set_array([])
                 bar = self.fig.colorbar(sm, ax=self.ax, fraction=0.035, pad=0.02)
                 bar.set_label("Sequence / Time index", fontweight='bold')
-                self.ax.set_aspect('equal', adjustable='box')   # 等比例但不改数据范围
+                # 只有不做纵向上移时才是真正的 Nyquist，等比例才有意义
+                if offset_step <= 0:
+                    self.ax.set_aspect('equal', adjustable='box')   # 等比例但不改数据范围
                 self.ax.margins(0.05)
                 self._apply_scientific_grid(
-                    self.ax, f"Nyquist Overlay ({drawn} spectra)", "Z' ($\\Omega$)", "-Z'' ($\\Omega$)")
+                    self.ax, f"Nyquist Overlay ({drawn} spectra)", "Z' ($\\Omega$)",
+                    "-Z'' ($\\Omega$)" + self._offset_suffix(offset_step))
                 self.canvas.draw()
                 return
 
@@ -795,15 +827,19 @@ class ModDrtBatch(QWidget):
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)
                 self.ax = self.fig.add_subplot(111)
 
+                offset_step = self._y_offset_step()
                 for idx, v in enumerate(curves):
                     line_color = plt.get_cmap(cmap_key)(idx / max(1, total_lines - 1))
-                    self.ax.plot(v[x_idx], v[y_idx], '-', color=line_color, linewidth=1.5, alpha=0.8)
+                    self.ax.plot(v[x_idx], v[y_idx] + idx * offset_step, '-',
+                                 color=line_color, linewidth=1.5, alpha=0.8)
 
                 if x_idx == 0: 
                     self.ax.set_xscale('log')
                 if y_idx == 0: 
                     self.ax.set_yscale('log')
-                self._apply_scientific_grid(self.ax, f"EIS Plane Curve Overlay ({total_lines} lines)", x_label, y_label, is_3d=False)
+                self._apply_scientific_grid(
+                    self.ax, f"EIS Plane Curve Overlay ({total_lines} lines)", x_label,
+                    y_label + self._offset_suffix(offset_step), is_3d=False)
                 
             self.canvas.draw()
             
