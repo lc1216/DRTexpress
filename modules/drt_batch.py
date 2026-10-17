@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from PyQt6.QtWidgets import (QWidget, QCheckBox, QSpinBox, QVBoxLayout, QHBoxLayout, QPushButton, 
                              QLabel, QFileDialog, QMessageBox, QGroupBox, 
-                             QComboBox, QLineEdit, QDoubleSpinBox, QGridLayout,
+                             QComboBox, QLineEdit, QDoubleSpinBox, QGridLayout, QDialog, QDialogButtonBox,
                              QColorDialog)
 from PyQt6.QtGui import QColor
 from PyQt6.QtCore import pyqtSignal, QThread
@@ -478,13 +478,20 @@ class ModDrtBatch(QWidget):
         self.dd_cmap.currentIndexChanged.connect(self._render_current_view)
         grid_ctrl.addWidget(self.dd_cmap, 0, 5)
         
+        # 绘图相关的所有设置收进一个弹窗；第一行只留一个按钮（用户要求）
+        self._plot_settings_dialog = QDialog(self)
+        self._plot_settings_dialog.setWindowTitle("Plot Settings")
+        plot_grid = QGridLayout(self._plot_settings_dialog)
+        plot_grid.setContentsMargins(10, 10, 10, 10)
+        plot_grid.setSpacing(8)
+
         self.cb_y_offset = QCheckBox("纵向等间隔偏移 (Vertical offset)")
         self.cb_y_offset.setToolTip(
             "每条谱在纵轴上上移 i×Δ（2D 瀑布/堆叠式），谱多时比全叠在一起好读；"
             "开启后自动退出等比例坐标（纵轴不再是纯 -Z''）。"
         )
         self.cb_y_offset.stateChanged.connect(self._render_current_view)
-        grid_ctrl.addWidget(self.cb_y_offset, 1, 0)
+        plot_grid.addWidget(self.cb_y_offset, 1, 0)
 
         self.spin_y_offset = QDoubleSpinBox()
         self.spin_y_offset.setRange(0.0, 1e6); self.spin_y_offset.setDecimals(1)
@@ -492,7 +499,7 @@ class ModDrtBatch(QWidget):
         self.spin_y_offset.setMaximumWidth(90)
         self.spin_y_offset.setToolTip("相邻谱的纵向间隔 Δ（Ω）")
         self.spin_y_offset.valueChanged.connect(self._render_current_view)
-        grid_ctrl.addWidget(self.spin_y_offset, 1, 1)
+        plot_grid.addWidget(self.spin_y_offset, 1, 1)
 
         self.cb_equal_aspect = QCheckBox("等比例坐标 (Equal aspect)")
         self.cb_equal_aspect.setChecked(True)
@@ -501,7 +508,7 @@ class ModDrtBatch(QWidget):
             "取消勾选则用下面的 Ratio (H:W) 决定画框形状。"
         )
         self.cb_equal_aspect.stateChanged.connect(self._render_current_view)
-        grid_ctrl.addWidget(self.cb_equal_aspect, 2, 0, 1, 2)
+        plot_grid.addWidget(self.cb_equal_aspect, 2, 0, 1, 2)
 
         # ---- 色标范围与"超出范围的颜色"（逻辑在 style/colors.py） ----
         self.cb_cbar_manual = QCheckBox("手动色标范围")
@@ -509,7 +516,7 @@ class ModDrtBatch(QWidget):
             "勾选后按下面的最小/最大值定色标；超出范围的值用边界颜色渲染"
             "（高于最大值 = 最大值颜色，低于最小值 = 最小值颜色），这是默认行为。")
         self.cb_cbar_manual.stateChanged.connect(self._render_current_view)
-        grid_ctrl.addWidget(self.cb_cbar_manual, 3, 0)
+        plot_grid.addWidget(self.cb_cbar_manual, 3, 0)
 
         hb_cbar = QHBoxLayout()
         self.spin_cbar_min = QDoubleSpinBox(); self.spin_cbar_min.setRange(-1e9, 1e9)
@@ -524,7 +531,7 @@ class ModDrtBatch(QWidget):
         hb_cbar.addWidget(self.spin_cbar_min)
         hb_cbar.addWidget(QLabel("max"))
         hb_cbar.addWidget(self.spin_cbar_max)
-        grid_ctrl.addLayout(hb_cbar, 3, 1, 1, 3)
+        plot_grid.addLayout(hb_cbar, 3, 1, 1, 3)
 
         self.edit_under = QLineEdit()
         self.edit_under.setPlaceholderText("低于下限的颜色（HEX / R,G,B，空=色阶首色）")
@@ -543,21 +550,33 @@ class ModDrtBatch(QWidget):
         hb_under = QHBoxLayout()
         hb_under.addWidget(QLabel("under")); hb_under.addWidget(self.edit_under)
         hb_under.addWidget(btn_pick_under)
-        grid_ctrl.addLayout(hb_under, 4, 0, 1, 3)
+        plot_grid.addLayout(hb_under, 4, 0, 1, 3)
 
         hb_over = QHBoxLayout()
         hb_over.addWidget(QLabel("over")); hb_over.addWidget(self.edit_over)
         hb_over.addWidget(btn_pick_over)
-        grid_ctrl.addLayout(hb_over, 4, 3, 1, 3)
+        plot_grid.addLayout(hb_over, 4, 3, 1, 3)
 
-        grid_ctrl.addWidget(QLabel("<b>Curve Style:</b>"), 5, 0)
+        plot_grid.addWidget(QLabel("<b>Curve Style:</b>"), 5, 0)
         self.dd_curve_style = QComboBox()
         for style_name in CURVE_STYLES:
             self.dd_curve_style.addItem(style_name)
         self.dd_curve_style.currentIndexChanged.connect(self._render_current_view)
-        grid_ctrl.addWidget(self.dd_curve_style, 5, 1, 1, 3)
+        plot_grid.addWidget(self.dd_curve_style, 5, 1, 1, 3)
 
-        grid_ctrl.addWidget(QLabel("<b>Ratio (H:W):</b>"), 2, 2)
+        plot_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        plot_buttons.rejected.connect(self._plot_settings_dialog.reject)
+        plot_buttons.clicked.connect(lambda _: self._plot_settings_dialog.accept())
+        plot_grid.addWidget(plot_buttons, 6, 0, 1, 4)
+
+        # 第一行的按钮：点开就是刚才那些设置
+        self.btn_plot_settings = QPushButton("⚙️ Plot Settings")
+        self.btn_plot_settings.setToolTip(
+            "纵向偏移 / 等比例坐标 / 画框比例 / 色标范围 / 越界颜色 / 曲线样式")
+        self.btn_plot_settings.clicked.connect(self._open_plot_settings)
+        grid_ctrl.addWidget(self.btn_plot_settings, 0, 6)
+
+        plot_grid.addWidget(QLabel("<b>Ratio (H:W):</b>"), 2, 2)
         hb_aspect = QHBoxLayout()
         self.spin_aspect_h = QDoubleSpinBox(); self.spin_aspect_h.setRange(0.1, 10.0); self.spin_aspect_h.setValue(3.0); self.spin_aspect_h.setSingleStep(0.5); self.spin_aspect_h.setDecimals(1)
         self.spin_aspect_w = QDoubleSpinBox(); self.spin_aspect_w.setRange(0.1, 10.0); self.spin_aspect_w.setValue(4.0); self.spin_aspect_w.setSingleStep(0.5); self.spin_aspect_w.setDecimals(1)
@@ -565,7 +584,7 @@ class ModDrtBatch(QWidget):
         self.spin_aspect_w.valueChanged.connect(self._render_current_view)
         hb_aspect.addWidget(self.spin_aspect_h); hb_aspect.addWidget(QLabel(":")); hb_aspect.addWidget(self.spin_aspect_w)
         # Ratio 控件与上面的标签同列（标签在 1,2，控件横跨 1,3）
-        grid_ctrl.addLayout(hb_aspect, 2, 3)
+        plot_grid.addLayout(hb_aspect, 2, 3)
         
         right_layout.addLayout(grid_ctrl)
         
@@ -587,6 +606,26 @@ class ModDrtBatch(QWidget):
             self.dd_render_style.addItems(["Plane Curve (平面曲线)", "2D Map (二维图)", "Ridge Plot (山脉图)"])
         self.dd_render_style.blockSignals(False)
         self._render_current_view()
+
+    def _open_plot_settings(self):
+        self._refresh_plot_settings_button()
+        self._plot_settings_dialog.exec()
+
+    def _refresh_plot_settings_button(self, *_):
+        """按钮上摘要当前的非默认设置，免得每次都要点开看。"""
+        bits = []
+        if getattr(self, "cb_y_offset", None) is not None and self.cb_y_offset.isChecked():
+            bits.append(f"Δ={self.spin_y_offset.value():g}")
+        if getattr(self, "cb_equal_aspect", None) is not None and not self.cb_equal_aspect.isChecked():
+            bits.append("free aspect")
+        if getattr(self, "cb_cbar_manual", None) is not None and self.cb_cbar_manual.isChecked():
+            bits.append(f"{self.spin_cbar_min.value():g}~{self.spin_cbar_max.value():g}")
+        if getattr(self, "edit_under", None) is not None and (
+                self.edit_under.text().strip() or self.edit_over.text().strip()):
+            bits.append("custom colors")
+        if getattr(self, "dd_curve_style", None) is not None:
+            bits.append(self.dd_curve_style.currentText().split(" (")[0])
+        self.btn_plot_settings.setText("⚙️ Plot: " + ", ".join(bits) if bits else "⚙️ Plot Settings")
 
     def _pick_color(self, target: QLineEdit):
         """取色器选颜色，写回文本框（HEX）；空值表示用色阶自身的边界色。"""
@@ -931,6 +970,7 @@ class ModDrtBatch(QWidget):
                     y_label + self._offset_suffix(offset_step), is_3d=False)
                 
             self.canvas.draw()
+            self._refresh_plot_settings_button()
             
         else: 
             drt_dir = self.edit_drt_dir.text()

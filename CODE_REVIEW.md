@@ -2727,3 +2727,61 @@ style/
 ---
 
 *样式包报告完。*
+
+---
+
+# 41. 那一整排绘图设置也收进一个弹窗
+
+## 41.1 需求与现状
+
+用户看到第二行起的控件铺了 5 行（纵向偏移+步长、等比例、Ratio、色标范围 min/max、
+under/over 颜色、Curve Style），要求**收成一个控件**、点击弹窗设置，
+并把它放到**第一行那一栏**（Display View | Render Style | Colormap）。
+
+## 41.2 做法：整段行手术，而不是逐个搬
+
+这段控件是这几轮陆续加的（偏移、等比例、色标范围、曲线样式），逐条改锚点很容易漏
+（本轮就漏了 `spin_aspect_h/w` 与 Ratio 那一行）。所以用**行手术**：
+
+1. 找到从 `self.cb_y_offset = QCheckBox(` 到 `grid_ctrl.addWidget(self.dd_curve_style…)` 的整段；
+2. 把段内的 `grid_ctrl.addWidget(` / `grid_ctrl.addLayout(` 统一改成
+   `plot_grid.addWidget(` / `plot_grid.addLayout(`（弹窗的 grid 布局）；
+3. 段落外面包上 `QDialog` 创建（标题 `Plot Settings`）+ 关闭按钮；
+4. 第一行末尾加 `⚙️ Plot Settings` 按钮。
+
+**属性名一个没改**（`cb_y_offset`/`spin_y_offset`/`cb_equal_aspect`/`spin_aspect_h/w`/
+`cb_cbar_manual`/`spin_cbar_min/max`/`edit_under`/`edit_over`/`dd_curve_style`），
+所以渲染代码、`_color_limits_for`、`_curve_style`、原有测试全部不用动。
+
+按钮文字会摘要非默认设置，例如 `⚙️ Plot: Δ=75, 0~30, 细线 + 每点标记`，
+不点开也知道现在是什么状态。
+
+## 41.3 两个我自己踩的坑
+
+1. **漏了 Ratio 那一行**：`grid_ctrl.addWidget(QLabel("Ratio (H:W)"))` 与
+   `grid_ctrl.addLayout(hb_aspect, 2, 3)` 在替换区间之外，导致两个 Ratio 数值框没进弹窗。
+   是测试（`MOVED_WIDGETS` 逐个检查父链）抓出来的 —— 这类"漏搬"在没有断言时非常难察觉。
+2. **`QDialog` 未导入**：`NameError: name 'QDialog' is not defined`，构造面板时直接崩。
+   （同类的还有更早的 `QCheckBox`、`Qt`，都是我加控件时忘了补导入。）
+
+另外测试里刻意**不用 `window()`**：`QDialog` 的父窗口也是主窗口，`window()` 在父子窗口之间
+会给出误导结果（我第一版就是这么写的，`still_on_panel` 判成了空列表）。改用**沿 parent 链
+找祖先**，控件在子布局里也能正确判定。
+
+## 41.4 验证
+
+`tests/test_batch_plot_settings_dialog.py` **4 项**：
+① 11 个设置控件全部能在弹窗的父链上找到；
+② 按钮与 `Display View`/`Render Style`/`Colormap` 同属一个容器、且这三个没有被搬进弹窗；
+③ 按钮文字摘要非默认设置（Δ、色标上限）；
+④ 控件搬家后渲染仍读到设置（两条**完全相同**的谱，偏移 125 Ω，逐点差值精确等于 125）。
+
+## 41.5 诚实边界
+
+* 弹窗是**非模态入口**：`exec()` 只在点击时调用，测试里不打开（headless 会阻塞），
+  只验证入口与摘要；
+* 3D Waterfall / Ridge Plot 的色标仍未接入 `style/colors.py`（上一轮的已知缺口，未变）。
+
+---
+
+*绘图设置弹窗报告完。*
