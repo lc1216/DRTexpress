@@ -577,7 +577,9 @@ class ModDrtBatch(QWidget):
         plot_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         plot_buttons.rejected.connect(self._plot_settings_dialog.reject)
         plot_buttons.clicked.connect(lambda _: self._plot_settings_dialog.accept())
-        plot_grid.addWidget(plot_buttons, 6, 0, 1, 4)
+        # 注意：Close 必须在**另一行**（第 7 行）。之前它和网格开关同在 (6,0,1,4)，
+        # 按钮叠在勾选框上，导致"显示虚线网格"根本点不到。
+        plot_grid.addWidget(plot_buttons, 7, 0, 1, 4)
 
         # 第一行的按钮：点开就是刚才那些设置
         self.btn_plot_settings = QPushButton("⚙️ Plot Settings")

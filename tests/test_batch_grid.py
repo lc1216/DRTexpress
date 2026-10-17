@@ -91,3 +91,41 @@ def test_switch_also_controls_curve_views(qapp, tmp_workdir):
     module.cb_show_grid.setChecked(True)
     module._render_current_view()
     assert _grid_visible(module.ax)
+
+
+def test_grid_switch_is_not_covered_and_is_clickable(qapp):
+    """用户报告"显示虚线网格选不上" —— 根因是 **Close 按钮与勾选框占同一网格格**
+    (6, 0, 1, 4)，按钮叠在上面把点击吃掉了。
+
+    这里用三条可靠断言钉住：
+    1. 弹窗布局里**没有**两个控件占同一格（重叠=点不到）；
+    2. 勾选框可见且可用；
+    3. 触发点击（`.click()`）能切换状态并引起重绘。
+    """
+    module = ModDrtBatch()
+    dialog = module._plot_settings_dialog
+    dialog.resize(640, 420)
+    dialog.show()
+    qapp.processEvents()
+
+    layout = dialog.layout()
+    occupied = {}
+    duplicates = []
+    for index in range(layout.count()):
+        row, column, _, _ = layout.getItemPosition(index)
+        if (row, column) in occupied:
+            duplicates.append((row, column))
+        occupied[(row, column)] = index
+    assert not duplicates, f"这些格子里叠了多个控件（会把点击吃掉）: {duplicates}"
+
+    assert module.cb_show_grid.isEnabled(), "勾选框应当可用"
+    assert module.cb_show_grid.isVisibleTo(dialog), "勾选框应当在弹窗里可见"
+
+    assert module.cb_show_grid.isChecked() is False
+    module.cb_show_grid.click()
+    qapp.processEvents()
+    assert module.cb_show_grid.isChecked() is True, "点击后应当变成勾选状态"
+
+    module.cb_show_grid.click()
+    qapp.processEvents()
+    assert module.cb_show_grid.isChecked() is False
