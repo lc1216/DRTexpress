@@ -48,6 +48,7 @@ def _run_batch(files, out_dir, config):
 
 
 # ------------------------------------------------------------------ 清单读写
+@pytest.mark.slow
 def test_manifest_round_trip(tmp_workdir):
     files = [_write_spectrum(tmp_workdir / f"EIS-p-{i}.csv") for i in (1, 2)]
     out_dir = tmp_workdir / "out"
@@ -153,6 +154,7 @@ def test_verify_rejects_an_incompatible_manifest_version(tmp_workdir):
 
 
 # ------------------------------------------------------------------ 重跑
+@pytest.mark.slow
 def test_plan_rerun_returns_the_recorded_config_and_inputs(tmp_workdir):
     files = [_write_spectrum(tmp_workdir / f"EIS-p-{i}.csv") for i in (1, 2)]
     out_dir = tmp_workdir / "out"
@@ -179,6 +181,7 @@ def test_plan_rerun_reports_missing_input_files(tmp_workdir):
 
 
 # ------------------------------------------------------------------ 对比
+@pytest.mark.slow
 def test_compare_reports_identical_projects(tmp_workdir):
     files = [_write_spectrum(tmp_workdir / f"EIS-p-{i}.csv") for i in (1, 2)]
     config = DRTConfig()
@@ -194,6 +197,7 @@ def test_compare_reports_identical_projects(tmp_workdir):
     assert report.only_in_first == [] and report.only_in_second == []
 
 
+@pytest.mark.slow
 def test_compare_detects_a_parameter_change(tmp_workdir):
     files = [_write_spectrum(tmp_workdir / "EIS-p-1.csv")]
     first = tmp_workdir / "a"
@@ -209,6 +213,7 @@ def test_compare_detects_a_parameter_change(tmp_workdir):
         report.max_relative_difference
 
 
+@pytest.mark.slow
 def test_compare_handles_different_file_sets(tmp_workdir):
     one = [_write_spectrum(tmp_workdir / "EIS-p-1.csv")]
     two = one + [_write_spectrum(tmp_workdir / "EIS-p-2.csv")]
@@ -225,6 +230,7 @@ def test_compare_handles_different_file_sets(tmp_workdir):
 
 
 # ------------------------------------------------------------------ CLI 接线
+@pytest.mark.slow
 def test_cli_project_verify_and_compare(tmp_workdir, capsys):
     import drtcli
 
@@ -265,6 +271,7 @@ def test_cli_project_verify_fails_on_a_changed_config(tmp_workdir, capsys):
     assert "参数" in captured.out or "参数" in captured.err, captured
 
 
+@pytest.mark.slow
 def test_cli_project_rerun_reproduces_the_results(tmp_workdir, capsys):
     import drtcli
 

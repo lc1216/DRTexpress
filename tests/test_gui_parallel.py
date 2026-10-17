@@ -118,6 +118,7 @@ def test_invert_file_returns_a_result_or_a_reason(tmp_workdir):
 
 
 # ------------------------------------------------------------ GUI 端接线
+@pytest.mark.slow
 def test_gui_worker_concurrency_matches_serial_output(qapp, tmp_workdir):
     """核心契约：GUI 批量在 workers>1 下必须与串行逐值一致。"""
     from modules.drt_batch import BatchDRTWorker

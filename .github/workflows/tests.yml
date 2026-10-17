@@ -37,4 +37,5 @@ jobs:
       - name: Run tests (offscreen)
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m pytest
+        # CI 必须跑全量：pytest.ini 默认 -m "not slow"，这里显式覆盖
+        run: python -m pytest -m ""

@@ -1757,10 +1757,11 @@ B 组做完后，全量回归的耗时从阶段四结束时的 **3:39** 涨到 *
 
 这些慢不是因为写得不好，而是**它们验证的正是"结果一致/可复现"**，跑真反演是唯一诚实的验证方式。
 
-**建议（等确认）**：给最重的几个测试/文件打 `@pytest.mark.slow`，
-`pytest.ini` 默认 `-m "not slow"`（日常回归回到 2~3 分钟），需要时 `pytest -m slow` 或
-`pytest -m ""` 全跑。这样做的前提是**慢测试仍然在提交前跑一次**，否则等于把覆盖悄悄丢掉 ——
-我会把它写进 README 的测试说明里。
+**建议（已按此实施，见 §34）**：给最重的几个测试打 `@pytest.mark.slow`，
+`pytest.ini` 默认 `-m "not slow"`（日常回归 3:34），需要时 `pytest -m slow` 或
+`pytest -m "slow or not slow"` 全跑（⚠️ PowerShell 会吞掉 `-m ""` 的空字符串）。
+这样做的前提是**慢测试仍然在提交前跑一次**，否则等于把覆盖悄悄丢掉 ——
+已写进 README 的测试说明里。
 
 在此之前，开发过程中我仍然只跑相关文件（秒级到 2 分钟），全量回归只在收尾时跑。
 
@@ -2253,3 +2254,129 @@ assert not [m for m in messages if "already has a parent" in m]
 ---
 
 *本轮报告完。*
+
+---
+
+# 34. 工程收尾：slow 分级、静态检查、覆盖率、CHANGELOG
+
+## 34.1 为什么先做这件事
+
+全量回归从阶段四结束时的 **3:39** 涨到 **12:32~13:45**（398 项）。慢的来源可查
+（`pytest --durations=30` 实测，前 30 条合计约 560 s）：
+
+| 测试 | 耗时 |
+|---|---|
+| `test_robustness.py::test_cli_robustness_adds_stability_columns` | 45.9 s |
+| `test_project.py::test_compare_detects_a_parameter_change` | 41.3 s |
+| `test_resume.py::test_resume_with_a_changed_config_refuses_and_reruns_everything` | 39.9 s |
+| `test_presets.py::test_cli_invert_accepts_a_preset_name` | 39.3 s |
+| `test_uncertainty.py::test_wild_bootstrap_is_deterministic` | 36.0 s |
+| `test_project.py::test_cli_project_rerun_reproduces_the_results` | 33.1 s |
+
+这些慢**不是写得差**：它们验证的正是"结果一致 / 可复现"（续跑、项目重跑、bootstrap、
+稳健性 9 次反演），跑真反演是唯一诚实的验证方式。所以对策不是删测试，而是**分级**。
+
+顺带核实了一件事：我担心新加的 DCT 拖慢汇总表，实测 `summary_row` **26 ms/行**
+（其中 DCT 25 ms，占 97%，但绝对量小：100 条谱 +2.6 s）—— 不是慢测试的主因。
+
+## 34.2 slow 标记（可量化规则，不是拍脑袋）
+
+规则：**单条 ≥ 6 s 的测试打 `@pytest.mark.slow`**，共 **30 条**（占全量约 2/3 时间）。
+
+| 场景 | 命令 | 结果 |
+|---|---|---|
+| 日常 | `pytest` | **368 项 / 3 分 34 秒**（原 12~13 分钟） |
+| 收尾/CI | `pytest -m "slow or not slow"` | **398 项 / 约 12~13 分钟** |
+| 只看慢的 | `pytest -m slow` | 30 项 |
+
+* `pytest.ini`：注册 `slow` 标记，`addopts` 加 `-m "not slow"`；
+* CI（`.github/workflows/tests.yml`）显式改为跑全量 —— **否则等于悄悄丢掉 30 条覆盖**；
+* README 写明"提交/合并前请跑全量"。
+
+### 34.2b 一个跨平台的坑：PowerShell 会吞掉 `-m ""`
+
+我按惯例写 `pytest -m ""` 表示跑全量，在 PowerShell 下直接报
+`argument -m: expected one argument` —— 空字符串被 shell 吃掉了。
+换成语义等价的 **`pytest -m "slow or not slow"`** 各平台都能用。
+README、`pytest.ini` 注释、§26 的旧建议都已同步纠正。
+
+## 34.3 静态检查：ruff 装不上，就用 stdlib 写一个
+
+`pip install ruff coverage pytest-cov` 在本机**被沙箱挡住**（临时目录不可用，退出码 1，
+三个包都没装上）。这是环境边界，我没有绕路换别的装法。
+
+因此 `tools/lint_probe.py`（stdlib + ast）实现三条"真会咬人"的检查：
+
+1. 未使用 import；
+2. 宽泛吞异常（bare `except:` / `except Exception: pass`）；
+3. 库内 `print()`（`drtcli.py` / `main.py` / `tools/` 是输出层，已白名单）。
+
+`pyproject.toml` 里同时写好 `[tool.ruff]` 与 `[tool.coverage]`，装了工具就能直接用
+（ruff 起步只开 `F/E9/W6`，不建议一次全开）。
+
+### 跑出来的真问题（已修）
+
+* **19 处未使用 import**：`curve_fit`、`multi_pseudo_voigt`/`pseudo_voigt_func`、
+  `QTextEdit`、`QHBoxLayout`、`QFont`、`plt`、`core.math_engine as eng`、`invert`、`sys`、
+  `MIN_FREQ_POINTS` 等；
+* **3 处宽泛 `except Exception: pass`** 收窄为具体类型：
+  * 可选依赖版本探测（sklearn / qpsolvers）→ `except ImportError`；
+  * `tight_layout` 失败 → `except (ValueError, RuntimeError)` + debug 日志 + 退回固定边距；
+  * CLI 的 `signal.signal` / `stream.reconfigure` → 明确列出平台可能抛的类型；
+* 1 处"上报异常失败"的静默吞掉（`main.py` 的安全网）→ 改成往 stderr 打一行：
+  它本来就是最后一道兜底，不该哑掉。
+
+### 探针自己也修了两个 bug（否则会误报/漏报）
+
+* `from __future__ import annotations` 被当成"未使用 import"（它是编译指令）；
+* 判断逻辑取 `node.type.id`，而元组类型是 `ast.Tuple` 取不到 `id` ——
+  于是 `except (ValueError, OSError): pass`（有意收窄后的写法）反被判成"吞异常"。
+  现在只报 **bare except** 与 **`except Exception/BaseException` 的静默处理**。
+
+结果：`python tools/lint_probe.py` → **0 / 0 / 0**。
+
+## 34.4 覆盖率：settrace 实现 + 一次真实的性能坑
+
+`tools/coverage_probe.py` 用 `sys.settrace` 量 `core/` 与 `modules/` 的行覆盖率。
+
+**踩到的坑**：第一版在 tracer 里对**每个行事件**调用 `Path.resolve()` 判断是否目标文件 ——
+一次 2 秒的测试变成 **7 分钟以上**。改成按文件名**缓存**判定后，整个快集加 tracing 只要
+**241 s**（不加 tracing 是 214 s，多 13%）。
+
+值得记下来的教训：**性能问题的根因常常不在"逻辑慢"，而在"热路径里做了 I/O"**。
+
+## 34.5 覆盖率实测（跑快集）
+
+| 模块 | 覆盖率 | 模块 | 覆盖率 |
+|---|---|---|---|
+| `core/kk.py` | 93.7% | `modules/settings.py` | 89.5% |
+| `core/math_engine.py` | 93.2% | `core/peaks.py` | 87.9% |
+| `core/robustness.py` | 92.7% | `core/parallel.py` | 87.2% |
+| `core/dct.py` | 92.0% | `core/reporting.py` | 85.3% |
+| `core/config.py` | 90.4% | `core/workers.py` | 84.8% |
+| `core/capacitance.py` | 90.3% | `core/evidence.py` | 84.4% |
+| `core/resume.py` | 89.2% | `core/presets.py` | 82.2% |
+| `core/io.py` | 89.2% | `core/inversion.py` | 78.9% |
+| `modules/components.py` | 77.8% | `modules/chi_macro.py` | 73.9% |
+| `modules/drt_batch.py` | 72.2% | `core/project.py` | 67.3% |
+| `modules/insitu_gcd.py` | 61.8% | `core/models.py` | 59.5% |
+| `modules/drt_single.py` | 54.3% | **合计** | **77.2%（4353/5642 行）** |
+
+**重要说明**：这是**跑快集**的结果。慢测试（30 条）覆盖的正是
+`core/project.py`、`core/resume.py`、`modules/drt_batch.py` 的批处理/续跑/项目路径，
+所以这几项在**全量**下会更高。这个数字的用途是"找薄的地方"，不是门禁。
+
+最薄的 `modules/drt_single.py`（54.3%）主要是界面回调里的错误分支与交互路径 ——
+这类代码要真正覆盖需要 Qt 事件循环级别的测试，投入产出比低，暂不追求。
+
+## 34.6 交付清单
+
+* `pytest.ini`（标记 + 默认快集）、CI（跑全量）、README（三种跑法 + 工具用法）；
+* `tools/lint_probe.py`（当前 0 问题）、`tools/coverage_probe.py`；
+* `pyproject.toml`：dev 可选依赖（ruff/coverage/pytest-cov）+ `[tool.ruff]` / `[tool.coverage]`；
+* `CHANGELOG.md`（用户可见变化按阶段汇总，详细决策仍指向 `CODE_REVIEW.md`）；
+* 全量 **398 项通过**；默认快集 **368 项 / 3:34**。
+
+---
+
+*工程收尾报告完。*

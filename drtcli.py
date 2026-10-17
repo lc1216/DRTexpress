@@ -30,7 +30,6 @@ from core.presets import PresetStore
 from core.project import compare_projects, plan_rerun, verify_project, write_manifest
 from core.resume import load_progress, merge_rows, merge_skipped
 from core.robustness import assess_peak_stability
-from core.math_engine import MIN_FREQ_POINTS
 from core.reporting import summary_row, write_session_files, write_summary_workbook
 
 EXIT_OK = 0
@@ -360,7 +359,8 @@ def _install_stop_handler(flag):
 
     try:
         signal.signal(signal.SIGINT, handler)
-    except Exception:
+    except (ValueError, OSError, AttributeError):
+        # 非主线程 / 平台不支持时装不上信号处理器，此时靠 Ctrl+C 的默认行为
         pass
 
 
@@ -374,8 +374,8 @@ def _make_streams_robust():
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(errors="replace")
-        except Exception:
-            pass
+        except (AttributeError, OSError, ValueError):
+            pass          # StringIO 等没有 reconfigure；退化即可
 
 
 def main(argv=None) -> int:

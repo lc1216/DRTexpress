@@ -72,6 +72,7 @@ def test_complex_capacitance_validates_input():
 
 
 # ------------------------------------------------------------------ 峰级电容
+@pytest.mark.slow
 def test_peak_capacitance_recovers_the_known_value():
     f, z, tau, capacitance = _rc_spectrum()
     result = invert(f, z, DRTConfig(density=40))
@@ -84,6 +85,7 @@ def test_peak_capacitance_recovers_the_known_value():
     assert peaks[0].capacitance == pytest.approx(capacitance, rel=0.05)
 
 
+@pytest.mark.slow
 def test_peak_capacitance_separates_two_processes():
     """两个 RC 分支（不同 R 与 C）应当各给一个电容，而不是混成一个。"""
     r1, c1, r2, c2 = 60.0, 2e-3, 200.0, 5e-5
@@ -121,6 +123,7 @@ def test_detect_peaks_needs_enough_points():
 
 
 # ------------------------------------------------------------------ 汇总摘录
+@pytest.mark.slow
 def test_capacitance_summary_reports_the_expected_fields():
     f, z, tau, capacitance = _rc_spectrum()
     result = invert(f, z, DRTConfig(density=40))
@@ -137,6 +140,7 @@ def test_capacitance_summary_is_empty_for_missing_data():
     assert capacitance_summary(None) == {}
 
 
+@pytest.mark.slow
 def test_summary_row_carries_capacitance_columns():
     from core.reporting import summary_row
 
@@ -151,6 +155,7 @@ def test_summary_row_carries_capacitance_columns():
     assert row["C_ParallelRC_Peaks_Sum_F"] > 0
 
 
+@pytest.mark.slow
 def test_marginalized_interval_does_not_break_capacitance_summary():
     """电容摘录不得依赖某种置信区间方法（否则换个 CI 就报错）。"""
     f, z, tau, capacitance = _rc_spectrum()
@@ -172,6 +177,7 @@ def test_view_dropdown_offers_the_capacitance_spectroscopy_view(qapp):
     assert "Capacitance Spectroscopy (C'/C'')" in names, names
 
 
+@pytest.mark.slow
 def test_capacitance_spectroscopy_view_draws_both_curves(qapp):
     from core.models import DRTDataState
     from modules.components import PlotPanel

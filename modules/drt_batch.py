@@ -1,6 +1,5 @@
 # modules/drt_batch.py
 import os
-import sys
 import threading
 import re
 import traceback
@@ -9,14 +8,12 @@ import pandas as pd
 from PyQt6.QtWidgets import (QWidget, QCheckBox, QSpinBox, QVBoxLayout, QHBoxLayout, QPushButton, 
                              QLabel, QFileDialog, QMessageBox, QGroupBox, 
                              QComboBox, QLineEdit, QDoubleSpinBox, QGridLayout)
-from PyQt6.QtCore import pyqtSignal, Qt, QThread
+from PyQt6.QtCore import pyqtSignal, QThread
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 
-import core.math_engine as eng
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
-from core.inversion import invert
 from core.io import read_eis
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.project import write_manifest

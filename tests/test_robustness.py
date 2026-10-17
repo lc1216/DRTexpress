@@ -151,6 +151,7 @@ def _spectrum(taus=(1e-4, 1e-2), resistances=(80.0, 150.0), n=45, noise=0.001, s
     return f, Z
 
 
+@pytest.mark.slow
 def test_two_clean_peaks_are_both_robust():
     f, Z = _spectrum()
     report = assess_peak_stability(f, Z, DRTConfig())
@@ -195,6 +196,7 @@ def test_assessment_is_deterministic():
 
 
 # ------------------------------------------------------------------ 接线层
+@pytest.mark.slow
 def test_robustness_worker_emits_a_report_and_logs_summary(qapp):
     from core.models import DRTDataState
     from core.workers import RobustnessWorker
@@ -241,6 +243,7 @@ def test_robustness_button_exists_and_is_gated_by_results(qapp):
     assert panel.btn_assess_robustness.isEnabled()
 
 
+@pytest.mark.slow
 def test_cli_robustness_adds_stability_columns(tmp_workdir):
     """命令行批量时能把"哪些谱的峰不可信"直接筛出来。"""
     import pandas as pd

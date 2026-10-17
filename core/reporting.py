@@ -208,13 +208,13 @@ def environment_lines() -> list:
     try:
         import sklearn
         lines.append(f"scikit-learn: {sklearn.__version__}")
-    except Exception:
-        pass
+    except ImportError:
+        pass          # 可选依赖，没装就不记录
     try:
         import qpsolvers
         lines.append(f"qpsolvers: {qpsolvers.__version__} (solvers: {qpsolvers.available_solvers})")
-    except Exception:
-        pass
+    except ImportError:
+        pass          # 可选依赖，没装就不记录
     return lines
 
 

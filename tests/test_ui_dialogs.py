@@ -206,6 +206,7 @@ def test_qp_solve_does_not_emit_third_party_deprecation_noise():
     assert not noise, noise
 
 
+@pytest.mark.slow
 def test_axis_labels_and_titles_stay_inside_the_canvas(qapp):
     """纵轴标签/标题被画布边缘裁掉过一次（固定 left=0.08 装不下 Capacitance (F)）。"""
     from core.models import DRTDataState

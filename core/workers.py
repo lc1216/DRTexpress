@@ -11,8 +11,6 @@ from core.robustness import assess_peak_stability
 from core.peaks import (
     DEFAULT_PEAK_MODEL,
     fit_peaks,
-    multi_pseudo_voigt,
-    pseudo_voigt_func,
     select_peak_count,
 )
 

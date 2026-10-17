@@ -1,9 +1,12 @@
 # modules/components.py
+import logging
 import warnings
 
 import numpy as np
+
+_LOGGER = logging.getLogger(__name__)
 from PyQt6.QtWidgets import (QWidget, QGridLayout, QPushButton, QComboBox, 
-                             QCheckBox, QLabel, QTextEdit, QHBoxLayout, 
+                             QCheckBox, QLabel, QHBoxLayout, 
                              QVBoxLayout, QGroupBox, QSpinBox, QDoubleSpinBox, 
                              QLineEdit, QAbstractSpinBox, QInputDialog, QMessageBox,
                              QDialog, QDialogButtonBox)
@@ -1091,8 +1094,10 @@ class PlotPanel(QWidget):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 self.fig.tight_layout(pad=0.6)
-        except Exception:
-            pass
+        except (ValueError, RuntimeError) as exc:
+            # 极端图例/注释会让 tight_layout 放弃；退回固定边距，但留下痕迹便于排查
+            _LOGGER.debug("tight_layout 失败，退回固定边距：%s", exc)
+            self.fig.subplots_adjust(left=0.14, right=0.96, top=0.94, bottom=0.10)
 
         self.canvas.draw()
 

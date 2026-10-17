@@ -41,8 +41,10 @@ class SafeApplication(QApplication):
                 self.error_reporter(
                     f"❌ 界面操作异常（已拦截，程序继续运行）: {type(exc).__name__}: {exc}"
                 )
-            except Exception:
-                pass
+            except Exception as report_exc:      # noqa: BLE001
+                # 报告通道本身也可能坏（比如界面已销毁）；traceback 已经打到 stderr，
+                # 这里只把二次失败记下来，不要静默吞掉
+                print(f"[safety-net] 上报异常失败: {report_exc!r}", file=sys.stderr)
 
     def restore_excepthook(self):
         """恢复安装前的异常钩子（供测试/嵌入方显式调用）。"""

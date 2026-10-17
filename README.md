@@ -16,8 +16,17 @@ pip install -e .            # 或：可编辑安装，随后可直接运行 drte
 # 2) 启动界面
 python main.py              # 或（安装后）drtexpress
 
-# 3) 运行测试（140+ 项，含端到端回归；无显示环境用 offscreen）
-python -m pytest
+# 3) 运行测试
+python -m pytest              # 快集：368 项，实测 3 分 34 秒（跳过标记为 slow 的重测试）
+python -m pytest -m "slow or not slow"   # 全量：398 项，约 12~13 分钟 —— 提交/合并前跑这条
+#   注意：PowerShell 会把 -m "" 里的空字符串吞掉（报 "expected one argument"），
+#   所以这里写成语义等价的 "slow or not slow"。cmd/bash 下 -m "" 也可以。
+python -m pytest -m slow       # 只跑重测试
+
+# 3b) 静态检查与覆盖率（两者都是 stdlib 实现，不需要装 ruff/coverage；
+#     装了的话 pyproject.toml 里已配好 `ruff check .` 与 `pytest --cov`）
+python tools/lint_probe.py     # 未使用 import / 宽泛吞异常 / 库内 print
+python tools/coverage_probe.py # 行覆盖率（sys.settrace；默认跑快集）
 
 # 4) 无头命令行（不需要 Qt，适合脚本化批处理与回归）
 python drtcli.py inspect <file>...            # 数据体检：解析判断 + Lin-KK 结论 + 去点建议

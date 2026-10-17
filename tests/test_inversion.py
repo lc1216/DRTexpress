@@ -119,6 +119,7 @@ def test_invert_supports_all_data_sources_without_nan():
         assert np.isfinite(result.z_fit).all(), data_used
 
 
+@pytest.mark.slow
 def test_invert_returns_confidence_bounds_when_requested():
     f, Z = _spectrum(noise=0.003)
     result = invert(f, Z, DRTConfig(ci_method="Bootstrap Residuals"))

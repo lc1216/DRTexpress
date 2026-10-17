@@ -1,12 +1,11 @@
 import os
 import sys
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QFont
+
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
     QFileDialog,
-    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,

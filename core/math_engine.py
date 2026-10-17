@@ -4,7 +4,7 @@ import warnings
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.optimize import minimize_scalar, nnls, curve_fit
+from scipy.optimize import minimize_scalar, nnls
 from qpsolvers import solve_qp
 
 _LOGGER = logging.getLogger(__name__)

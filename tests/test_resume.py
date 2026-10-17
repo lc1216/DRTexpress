@@ -43,6 +43,7 @@ def test_no_progress_record_means_full_run(tmp_workdir):
     assert state.reason
 
 
+@pytest.mark.slow
 def test_progress_is_read_back_from_the_summary(tmp_workdir):
     files = [_write_spectrum(tmp_workdir / f"EIS-p-{i}.csv", r_ct=100.0 + 30 * i) for i in (1, 2)]
     out_dir = tmp_workdir / "out"
@@ -95,6 +96,7 @@ def test_merge_rows_keeps_the_union_sorted_by_sequence():
 
 
 # ------------------------------------------------------------------ 续跑行为
+@pytest.mark.slow
 def test_resume_skips_finished_files_and_keeps_the_full_summary(tmp_workdir):
     files = [_write_spectrum(tmp_workdir / f"EIS-p-{i}.csv", r_ct=100.0 + 30 * i) for i in (1, 2, 3)]
     out_dir = tmp_workdir / "out"
@@ -139,6 +141,7 @@ def test_resume_carries_the_previous_skipped_list(tmp_workdir):
         sheets["Skipped"]["Reason"])
 
 
+@pytest.mark.slow
 def test_resume_with_a_changed_config_refuses_and_reruns_everything(tmp_workdir):
     files = [_write_spectrum(tmp_workdir / f"EIS-p-{i}.csv") for i in (1, 2)]
     out_dir = tmp_workdir / "out"
@@ -152,6 +155,7 @@ def test_resume_with_a_changed_config_refuses_and_reruns_everything(tmp_workdir)
     assert pd.read_excel(out_dir / "Batch_DRT_Summary_Report.xlsx").shape[0] == 2
 
 
+@pytest.mark.slow
 def test_resume_after_a_cancelled_run_finishes_the_batch(tmp_workdir):
     """与取消配套：取消后留下的部分汇总表就是续跑的输入。"""
     import modules.drt_batch as batch_module

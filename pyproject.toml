@@ -23,6 +23,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=7.4",
+    "ruff>=0.5",
+    "coverage>=7.4",
+    "pytest-cov>=5.0",
 ]
 
 [project.scripts]
@@ -32,3 +35,32 @@ drtcli = "drtcli:main"
 [tool.setuptools]
 py-modules = ["main", "drtcli"]
 packages = ["core", "modules"]
+
+# ---------------------------------------------------------------- 静态检查
+# 装了 ruff 之后：`ruff check .`（本仓库另有 stdlib 版检查：`python tools/lint_probe.py`）
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+exclude = [".git", "__pycache__", "build", "dist"]
+
+[tool.ruff.lint]
+# 起步只开"真会咬人"的规则：未使用的 import/变量、未定义名字、语法错误一类。
+# 想更严（把 E/W/B/I 全开）建议先跑一遍 `ruff check --statistics` 评估改动量，别一次性开。
+select = ["F", "E9", "W6"]
+ignore = ["F401"]          # 未使用的 import 已在 tools/lint_probe.py 里统一清理过；
+                           # 若想用它兜底，把这行删掉即可
+
+# ---------------------------------------------------------------- 覆盖率
+# 装了 coverage/pytest-cov 之后：`pytest --cov=core --cov=modules`
+# 未安装时用 stdlib 版：`python tools/coverage_probe.py`
+[tool.coverage.run]
+source = ["core", "modules"]
+omit = ["*/__pycache__/*"]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+]

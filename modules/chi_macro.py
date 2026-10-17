@@ -3,7 +3,7 @@ import numpy as np
 from scipy.signal import savgol_filter
 from scipy.integrate import cumulative_trapezoid
 
-from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
+from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QLabel, QPushButton, 
                              QFormLayout, QSpinBox, QDoubleSpinBox, QComboBox, 
                              QFileDialog, QMessageBox, QGroupBox, QCheckBox, 
                              QDialog, QLineEdit, QDialogButtonBox)

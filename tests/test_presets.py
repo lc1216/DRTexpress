@@ -214,6 +214,7 @@ def test_cli_lists_presets(capsys):
         assert preset.name in out
 
 
+@pytest.mark.slow
 def test_cli_invert_accepts_a_preset_name(tmp_workdir, capsys):
     import drtcli
 

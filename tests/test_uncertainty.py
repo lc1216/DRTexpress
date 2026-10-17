@@ -198,6 +198,7 @@ def test_posterior_sampling_narrows_with_a_stronger_prior():
     assert np.median(_widths(strong)) < np.median(_widths(weak))
 
 
+@pytest.mark.slow
 def test_wild_bootstrap_produces_valid_bounds_and_widens_with_noise():
     f_clean, Z_clean = _spectrum(noise=0.0005)
     f_noisy, Z_noisy = _spectrum(noise=0.01, seed=11)
@@ -213,6 +214,7 @@ def test_wild_bootstrap_produces_valid_bounds_and_widens_with_noise():
     assert clean.diagnostics.get("bootstrap_rounds"), clean.diagnostics
 
 
+@pytest.mark.slow
 def test_wild_bootstrap_is_deterministic():
     f, Z = _spectrum()
     config = DRTConfig(ci_method="Bootstrap Wild")

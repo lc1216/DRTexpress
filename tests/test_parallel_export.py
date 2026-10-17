@@ -33,6 +33,7 @@ def _template(tmp_workdir):
 
 
 # ---------------------------------------------------------------- T4.8 并行
+@pytest.mark.slow
 def test_jobs_flag_produces_identical_results_to_serial(tmp_workdir, capsys):
     template, _ = _template(tmp_workdir)
     files = [_write_spectrum(tmp_workdir / f"EIS-p-{i}.csv", r_ct=120.0 + 40 * i) for i in (1, 2, 3)]

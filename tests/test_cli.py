@@ -52,6 +52,7 @@ def test_quality_flags_catch_low_r2_large_residual_and_dropped_points():
     assert any("裁剪丢点" in flag for flag in flags), flags
 
 
+@pytest.mark.slow
 def test_cli_invert_writes_csv_and_summary(tmp_workdir, capsys):
     template, _ = _template(tmp_workdir)
     files = [_write_spectrum(tmp_workdir / f"EIS-p-{i}.csv", r_ct=150.0 + 20 * i) for i in (1, 2)]
@@ -70,6 +71,7 @@ def test_cli_invert_writes_csv_and_summary(tmp_workdir, capsys):
     assert (summary["Stage"] == "Charge (p)").all()
 
 
+@pytest.mark.slow
 def test_cli_invert_accepts_a_directory_and_reports_skipped_files(tmp_workdir, capsys):
     template, _ = _template(tmp_workdir)
     _write_spectrum(tmp_workdir / "EIS-p-1.csv")
@@ -123,6 +125,7 @@ def test_cli_inspect_prints_reader_notes(tmp_workdir, capsys):
     assert "编码" in out and ("取反" in out or "符号" in out)
 
 
+@pytest.mark.slow
 def test_cli_and_gui_produce_identical_summary_rows(qapp, tmp_workdir):
     """钉死防漂移：同文件同配置下，CLI 与 GUI 批量模块的汇总行必须逐值一致。"""
     template, config = _template(tmp_workdir)

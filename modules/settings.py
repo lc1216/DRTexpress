@@ -1,9 +1,8 @@
 # modules/settings.py
-import sys
-from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton, 
+from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QPushButton, 
                              QLabel, QComboBox, QGroupBox, QGridLayout, QSpinBox, QTextEdit)
-from PyQt6.QtCore import pyqtSignal, Qt
-from PyQt6.QtGui import QFont
+from PyQt6.QtCore import pyqtSignal
+
 
 class ModSettings(QWidget):
     """全局视觉样式、高端学术主题色调与跨平台科学字体动态渲染管理中心"""
