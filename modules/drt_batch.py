@@ -816,8 +816,15 @@ class ModDrtBatch(QWidget):
                 ax.set_box_aspect(h_val / w_val)
 
         if not is_3d:
-            # 手动坐标范围（style/axes.py）：对数轴按 log10 输入换算成数据值
-            apply_axis_limits(ax, self._axis_limits())
+            # 手动坐标范围（style/axes.py）：对数轴按 log10 输入换算成数据值。
+            # 电压折叠轴的纵轴单位是"位置"，所以这时不套用手动 Y 范围（只套用 X）。
+            limits = self._axis_limits()
+            voltage_mode = bool(getattr(self, "cb_axis_voltage", None) is not None
+                                and self.cb_axis_voltage.isChecked())
+            if limits is not None and voltage_mode:
+                limits = AxisLimits(x_min=limits.x_min, x_max=limits.x_max,
+                                    log10_x=limits.log10_x)
+            apply_axis_limits(ax, limits)
             self._refresh_axis_button()
 
     def _browse_dir(self, line_edit):
@@ -1172,13 +1179,12 @@ class ModDrtBatch(QWidget):
                     return
 
                 v_enabled, v_start, v_end, v_back = self._voltage_axis()
-                if v_enabled:
-                    # 纵轴用电位：按 初→末→初 三角扫描映射（原位 DRT 热图的常规画法）
-                    y_axis_values = voltage_profile(z_matrix.shape[0], v_start, v_end, v_back)
-                    y_axis_label = "Potential (V)"
-                else:
-                    y_axis_values = np.arange(z_matrix.shape[0])
-                    y_axis_label = "Chronological Step Index (p -> n)"
+                n_steps = int(z_matrix.shape[0])
+                # 纵轴坐标始终是**位置**（0 = 下边沿）；电压是贴在位置上的**刻度标签**。
+                # 这样才是"下边沿 1.5V / 中间 4.3V / 上边沿 1.5V" —— 折叠轴。
+                # （若把电压直接当坐标，4.3 只能落在顶端，不可能在中间。）
+                y_axis_values = np.arange(n_steps)
+                y_axis_label = "Potential (V)" if v_enabled else "Chronological Step Index (p -> n)"
                 X_mesh, Y_mesh = np.meshgrid(x_mesh, y_axis_values)
 
                 # 色标范围钳制：超出 [vmin, vmax] 用边界颜色（默认），也可手动设范围与越界色
@@ -1196,6 +1202,14 @@ class ModDrtBatch(QWidget):
                 if x_col in ["Tau_s", "Freq_Hz"]:
                     self.ax.set_xscale('log')
                 self._apply_scientific_grid(self.ax, "DRT 2D Contour Map", x_col, y_axis_label)
+
+                if v_enabled and n_steps >= 2:
+                    # 折叠轴：位置 0 → 电压初；位置中点 → 电压末；位置末 → 电压回
+                    stops = sorted({0, n_steps // 4, n_steps // 2, (3 * n_steps) // 4, n_steps - 1})
+                    voltages = voltage_profile(n_steps, v_start, v_end, v_back)
+                    self.ax.set_yticks(stops)
+                    self.ax.set_yticklabels([f"{voltages[max(0, min(stop, n_steps - 1))]:g}"
+                                             for stop in stops])
                 
             elif "Ridge Plot" in style:
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)

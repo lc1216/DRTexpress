@@ -112,18 +112,45 @@ def test_voltage_controls_exist_with_the_requested_defaults(qapp):
     assert module.spin_v_back.value() == pytest.approx(1.5)
 
 
-def test_voltage_mode_uses_potential_on_the_map(qapp, tmp_workdir):
+def test_voltage_mode_gives_a_folded_axis_with_voltage_ticks(qapp, tmp_workdir):
+    """折叠轴：纵轴坐标是**位置**，刻度标签才是电压。
+
+    用户的要求是"纵轴下边沿 1.5V、中间 4.3V、上边沿 1.5V"——
+    因为同一电位（1.5V）在序列首尾各出现一次，坐标不能用电压本身（那样 4.3 只能在顶端）。
+    """
     module = _map_module(tmp_workdir)
     module.cb_axis_voltage.setChecked(True)
 
     module._render_current_view()
 
     assert module.ax.get_ylabel() == "Potential (V)"
-    low, high = module.ax.get_ylim()
-    assert low == pytest.approx(1.5, abs=0.05)
-    assert high == pytest.approx(4.3, abs=0.05)
+    labels = [text.get_text() for text in module.ax.get_yticklabels()]
+    assert labels, "应当有电压刻度标签"
+    assert labels[0] == "1.5", labels          # 下边沿
+    assert labels[-1] == "1.5", labels         # 上边沿
+    assert "4.3" in labels, labels             # 中间折返
+    assert labels.index("4.3") == len(labels) // 2, labels
+
     module._refresh_axis_button()
     assert "1.5" in module.btn_axis_range.text() and "4.3" in module.btn_axis_range.text()
+
+
+def test_manual_y_range_is_ignored_on_the_folded_axis(qapp, tmp_workdir):
+    """折叠轴的纵轴单位是"位置"，手动 Y 范围（如 0~55）套上去会误导 —— X 仍生效。"""
+    module = _map_module(tmp_workdir)
+    module.cb_axis_voltage.setChecked(True)
+    module.cb_axis_manual.setChecked(True)
+    module.spin_axis_x_min.setValue(-4.0)
+    module.spin_axis_x_max.setValue(1.0)
+    module.spin_axis_y_min.setValue(0.0)
+    module.spin_axis_y_max.setValue(55.0)
+
+    module._render_current_view()
+
+    x_low, x_high = module.ax.get_xlim()
+    assert x_low == pytest.approx(1e-4, rel=1e-6) and x_high == pytest.approx(1e1, rel=1e-6)
+    y_low, y_high = module.ax.get_ylim()
+    assert y_high < 20, f"折叠轴不应套用手动 Y 范围（拿到 {y_low}~{y_high}）"
 
 
 def test_voltage_mode_is_independent_of_the_manual_range_switch(qapp, tmp_workdir):
