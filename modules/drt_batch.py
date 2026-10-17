@@ -368,7 +368,7 @@ class ModDrtBatch(QWidget):
         
         hb_drt_opt = QHBoxLayout()
         self.edit_drt_prefix = QLineEdit()
-        self.btn_load_params = QPushButton("📥 Load Parameters File (*.txt)")
+        self.btn_load_params = QPushButton("📥 Load Parameters")
         self.btn_load_params.setStyleSheet("font-weight: bold;")
         self.btn_load_params.clicked.connect(self._load_params)
         hb_drt_opt.addWidget(QLabel("Prefix:"))
@@ -407,19 +407,24 @@ class ModDrtBatch(QWidget):
             "取消批处理：已提交的文件会跑完，未开始的不再处理；已完成的谱仍会写出汇总表"
         )
         self.btn_cancel_drt.clicked.connect(self._cancel_batch)
-        hb_drt_opt.addWidget(self.btn_verify_project)
-        hb_drt_opt.addWidget(self.cb_resume)
-        hb_drt_opt.addWidget(self.lbl_jobs)
-        hb_drt_opt.addWidget(self.spin_jobs)
-        hb_drt_opt.addWidget(self.btn_cancel_drt)
-
         lay_drt.addLayout(hb_drt_opt)
+
+        # 这些控件单独占一行：一行里塞太多控件会让该行的最小宽度是各控件之和
+        # （实测把整块面板的最小宽度撑到 813 px，而侧栏上限只有 450 px）。
+        hb_drt_tools = QHBoxLayout()
+        hb_drt_tools.addWidget(self.btn_verify_project)
+        hb_drt_tools.addWidget(self.cb_resume)
+        hb_drt_tools.addWidget(self.lbl_jobs)
+        hb_drt_tools.addWidget(self.spin_jobs)
+        hb_drt_tools.addWidget(self.btn_cancel_drt)
+        hb_drt_tools.addStretch(1)
+        lay_drt.addLayout(hb_drt_tools)
         
-        self.lbl_param_status = QLabel("Parameter Status: Auto-syncing with Single DRT Panel")
+        self.lbl_param_status = QLabel("Parameters: synced with Single DRT panel")
         self.lbl_param_status.setStyleSheet("color: #0072BD; font-size: 11px; font-weight: bold;")
         lay_drt.addWidget(self.lbl_param_status)
         
-        self.btn_run_drt = QPushButton("🚀 Execute Batch DRT Pipeline")
+        self.btn_run_drt = QPushButton("🚀 Run Batch Pipeline")
         self.btn_run_drt.setMinimumHeight(40)
         self.btn_run_drt.setStyleSheet("background-color: #0072BD; color: white; font-weight: bold;")
         self.btn_run_drt.clicked.connect(self._handle_batch_drt)

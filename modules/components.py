@@ -98,16 +98,23 @@ class ControlPanel(QWidget):
         lay_trim.setContentsMargins(6, 6, 6, 6)
         lay_trim.setSpacing(4)
         
+        # 上下两行，而不是一行四个控件：QHBoxLayout 的最小宽度是各控件之和，
+        # 一行塞满会把整个组的最小宽度顶到 579 px（而侧栏上限只有 450 px）。
         hb_trim = QHBoxLayout()
         hb_trim.addWidget(QLabel("f Min (Hz):"))
         self.spin_f_min = QDoubleSpinBox()
         self.spin_f_min.setRange(1e-5, 1e7); self.spin_f_min.setValue(0.01); self.spin_f_min.setDecimals(4)
         hb_trim.addWidget(self.spin_f_min)
-        
-        hb_trim.addWidget(QLabel("f Max (Hz):"))
+        hb_trim.addStretch(1)
+        lay_trim.addLayout(hb_trim)
+
+        hb_trim2 = QHBoxLayout()
+        hb_trim2.addWidget(QLabel("f Max (Hz):"))
         self.spin_f_max = QDoubleSpinBox()
         self.spin_f_max.setRange(1e-5, 1e7); self.spin_f_max.setValue(100000.0); self.spin_f_max.setDecimals(1)
-        hb_trim.addWidget(self.spin_f_max)
+        hb_trim2.addWidget(self.spin_f_max)
+        hb_trim2.addStretch(1)
+        lay_trim.addLayout(hb_trim2)
         lay_trim.addLayout(hb_trim)
 
         self.btn_apply_trim = QPushButton("✂️ Apply Frequency Trimming")
@@ -133,7 +140,8 @@ class ControlPanel(QWidget):
         grid.addLayout(hb_lc, row, 0, 1, 2); row += 1
 
         # 显式有限层扩散（FLW）模型：单谱与批量共用同一开关，避免两边默认值分叉
-        self.cb_diff = QCheckBox("Fit Diffusion (Finite-Length Warburg)")
+        self.cb_diff = QCheckBox("Fit Diffusion (FLW)")
+        self.cb_diff.setToolTip("Fit finite-length Warburg diffusion element")
         self.cb_diff.setChecked(False)
         self.cb_diff.setToolTip("勾选后加入显式有限层 Warburg 基底；该开关会写进导出的模板并被批量模块继承")
         grid.addWidget(self.cb_diff, row, 0, 1, 2); row += 1
@@ -206,7 +214,7 @@ class ControlPanel(QWidget):
         hb_rbf.addWidget(self.dd_rbf_shape); hb_rbf.addWidget(self.spin_rbf_val)
         grid.addWidget(self.wg_rbf_shape, row, 0, 1, 2); row += 1
 
-        self.cb_gcv = QCheckBox("Enable GCV for Optimal λ"); self.cb_gcv.setChecked(True)
+        self.cb_gcv = QCheckBox("Enable GCV (auto λ)"); self.cb_gcv.setChecked(True)
         grid.addWidget(self.cb_gcv, row, 0, 1, 2); row += 1
 
         grid.addWidget(QLabel("Manual λ:"), row, 0)
@@ -263,7 +271,7 @@ class ControlPanel(QWidget):
         self.btn_run_inv.setMinimumHeight(38); self.btn_run_inv.setEnabled(False)
         layout.addWidget(self.btn_run_inv)
 
-        self.btn_run_kk = QPushButton("🛡️ 2.1 Run K-K Consistency Check")
+        self.btn_run_kk = QPushButton("🛡️ 2.1 K-K Check")
         self.btn_run_kk.setStyleSheet("background-color: #7A7A7A; color: white; font-weight: bold;")
         self.btn_run_kk.setMinimumHeight(30); self.btn_run_kk.setEnabled(False)
         layout.addWidget(self.btn_run_kk)
@@ -333,7 +341,7 @@ class ControlPanel(QWidget):
         self.edit_manual_tau = QLineEdit("0.001, 0.1, 2"); self.edit_manual_tau.setVisible(False)
         peak_layout.addWidget(self.edit_manual_tau, 1, 1, 1, 3)
 
-        self.btn_run_peak = QPushButton("🏔️ 3. Run Peak Deconvolution")
+        self.btn_run_peak = QPushButton("🏔️ 3. Peak Fit")
         self.btn_run_peak.setStyleSheet("background-color: #D95319; color: white; font-weight: bold;")
         self.btn_run_peak.setMinimumHeight(32); self.btn_run_peak.setEnabled(False)
         peak_layout.addWidget(self.btn_run_peak, 2, 0, 1, 4)
@@ -341,13 +349,13 @@ class ControlPanel(QWidget):
         layout.addWidget(grp_peak)
 
         # 核心导出按钮：弹出多文件勾选导出框
-        self.btn_export_custom = QPushButton("📦 Select & Export Result Files...")
+        self.btn_export_custom = QPushButton("📦 Export Result Files...")
         self.btn_export_custom.setStyleSheet("background-color: #2E7D32; color: white; font-weight: bold; padding: 8px; font-size: 13px;")
         self.btn_export_custom.setEnabled(False)
         layout.addWidget(self.btn_export_custom)
 
         # 峰稳健性评估：把 λ 与频段扰动一圈，判断哪些峰经得起扰动（消灭假峰）
-        self.btn_assess_robustness = QPushButton("🔍 Assess Peak Robustness (λ × band)")
+        self.btn_assess_robustness = QPushButton("🔍 Assess Robustness")
         self.btn_assess_robustness.setStyleSheet("background-color: #00695C; color: white; font-weight: bold; padding: 6px; font-size: 12px;")
         self.btn_assess_robustness.setToolTip(
             "在 λ 与频段扰动网格上重跑反演，标出经不起扰动的峰（约 3~5 秒）"
@@ -356,13 +364,13 @@ class ControlPanel(QWidget):
         layout.addWidget(self.btn_assess_robustness)
 
         # 矢量图导出：投稿/报告通常需要 SVG/PDF 或高分辨率 PNG
-        self.btn_export_all = QPushButton("🗂️ Export All Views (SVG)")
+        self.btn_export_all = QPushButton("🗂️ Export All Views")
         self.btn_export_all.setStyleSheet("background-color: #37474F; color: white; font-weight: bold; padding: 6px; font-size: 12px;")
         self.btn_export_all.setToolTip("把 Nyquist / DRT / 分峰 / K-K 各视图导出为一套矢量图（缺数据的视图会跳过）")
         self.btn_export_all.setEnabled(False)
         layout.addWidget(self.btn_export_all)
 
-        self.btn_export_figure = QPushButton("🖼️ Export Current Figure (SVG/PDF/PNG)")
+        self.btn_export_figure = QPushButton("🖼️ Export Figure")
         self.btn_export_figure.setStyleSheet("background-color: #455A64; color: white; font-weight: bold; padding: 6px; font-size: 12px;")
         self.btn_export_figure.setEnabled(False)
         layout.addWidget(self.btn_export_figure)

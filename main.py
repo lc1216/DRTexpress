@@ -4,7 +4,7 @@ import traceback
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
                              QVBoxLayout, QStackedWidget, QTextEdit, QSplitter, 
                              QLabel, QComboBox, QScrollArea, QFrame)
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtGui import QFont
 
 from modules.drt_single import ModDrtSingle
@@ -49,6 +49,46 @@ class SafeApplication(QApplication):
         sys.excepthook = self._previous_excepthook
 
 
+SIDEBAR_MAX_WIDTH = 560   # 侧栏宽度上限（控件区实测需要 ~530 px）
+
+
+def _compact_combos(widget):
+    """让下拉框的**最小**宽度不再由最长条目决定。
+
+    QComboBox 默认 minimumSizeHint == sizeHint == 最长条目宽度，于是
+    "Marginalized Lambda (Evidence)" 这类长条目把整个左侧栏的最小宽度撑到 730 px，
+    而侧栏上限是 450 px —— 结果是右侧控件被裁掉、用户够不到（实测过的界面缺陷）。
+    改为 AdjustToMinimumContentsLengthWithIcon 后最小宽度按内容长度算，下拉展开仍显示完整文字。
+    """
+    for combo in widget.findChildren(QComboBox):
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        combo.setMinimumContentsLength(10)
+        # 实测：QComboBox.minimumSizeHint() 不随 sizeAdjustPolicy 变化（仍等于最长条目宽度），
+        # 但显式的最小宽度会被布局采用，所以这一行才是真正起作用的那句。
+        combo.setMinimumWidth(96)
+
+    # 长文本标签（状态行、说明）允许换行：QLabel 的最小宽度默认等于整行文字宽度，
+    # 换行后最小宽度退化为最长单词，面板才可能放进侧栏。
+    for label in widget.findChildren(QLabel):
+        if len(label.text()) > 24:
+            label.setWordWrap(True)
+
+    # 把内容需求写成**显式最小宽度**：这样视口更窄时滚动区会出现横向滚动条，
+    # 而不是把面板挤压、把控件内部裁掉（用户看到的"控件折叠看不见"就是这个）。
+    # 注意用 layout().minimumSize()，不要用 widget.minimumSizeHint()：
+    # 后者在构造期仍是未压缩的旧值（实测 730），会把侧栏挤到 326 px。
+    # 构造期 layout.minimumSize() 仍是未压缩的旧值（实测 730），因此在**显示之后**
+    # 再按当时的 minimumSizeHint 设显式最小宽度，并封顶到侧栏上限：
+    # 放得下就完全不裁切；确实放不下时由滚动区的横向滚动条保证可达。
+    def _apply_floor():
+        need = max(360, widget.minimumSizeHint().width())
+        widget.setMinimumWidth(min(SIDEBAR_MAX_WIDTH, need))
+
+    QTimer.singleShot(0, _apply_floor)
+
+
 class WorkstationPlatform(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -73,8 +113,11 @@ class WorkstationPlatform(QMainWindow):
         main_layout.setSpacing(10)
         
         sidebar = QWidget()
-        sidebar.setMinimumWidth(320)
-        sidebar.setMaximumWidth(450)
+        sidebar.setMinimumWidth(340)
+        # 控件区实测最小宽度：单谱 ≈529、原位 ≈519、批量 ≈488 px。
+        # 上限取 560 让内容默认放得下（窗口本来就有一千多像素），
+        # 同时保留横向滚动兜底，窗口很小时仍能到达每个控件。
+        sidebar.setMaximumWidth(SIDEBAR_MAX_WIDTH)
         sidebar_layout = QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(8)
@@ -104,9 +147,13 @@ class WorkstationPlatform(QMainWindow):
         self.stack_controls = QStackedWidget()
         
         scroll_controls = QScrollArea()
+        # 面板填满视口；内容需要的宽度由 _compact_combos 设成**显式最小宽度**，
+        # 视口比它窄时滚动区会如实出现横向滚动条 —— 保证任何窗口尺寸下控件都可达。
         scroll_controls.setWidgetResizable(True)
         scroll_controls.setFrameShape(QFrame.Shape.NoFrame)
-        scroll_controls.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # 兜底：万一某模块内容仍超宽，允许水平滚动；
+        # 否则超出的控件会被永久裁掉、用户根本够不到（实测过的界面缺陷）
+        scroll_controls.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll_controls.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         scroll_controls.setWidget(self.stack_controls)
         
@@ -128,7 +175,10 @@ class WorkstationPlatform(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(sidebar)
         splitter.addWidget(self.stack_plots)
-        splitter.setSizes([400, 950])
+        # 初始就把侧栏给足：构造期窗口还是默认尺寸，setSizes 会被等比压缩，
+        # 因此等显示之后再设一次（否则用户一进来看到的就是被裁掉一半的控件区）。
+        splitter.setSizes([560, 1100])
+        QTimer.singleShot(0, lambda: splitter.setSizes([560, 1100]))
         main_layout.addWidget(splitter)
 
     def _handle_navigation(self, index: int):
@@ -151,6 +201,7 @@ class WorkstationPlatform(QMainWindow):
             self.stack_controls.addWidget(instance)
             self.stack_plots.addWidget(instance.plot_panel)
             self.module_cache[index] = instance
+            _compact_combos(instance)
             
         self.stack_controls.setCurrentWidget(self.module_cache[index])
         self.stack_plots.setCurrentWidget(self.module_cache[index].plot_panel)

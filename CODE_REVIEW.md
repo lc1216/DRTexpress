@@ -1821,3 +1821,70 @@ B 组做完后，全量回归的耗时从阶段四结束时的 **3:39** 涨到 *
 ---
 
 *电容时间分布（DCT）报告完。*
+
+---
+
+# 28. 缺陷修复：左侧栏控件被裁切（用户截图报告）
+
+用户发来截图：左侧控件区右侧的输入框（`Tau Ext`、`Y Range`、`Edge` 等）被边缘切掉，
+而且**够不到**。
+
+## 28.1 根因（三段叠加，靠实测逐步定位）
+
+1. **侧栏宽度上限 450 px，而内容需要 730 px**：
+   `main.py` 里 `sidebar.setMaximumWidth(450)`，实测单谱面板的 `minimumSizeHint().width()=730`。
+2. **宽度是被"求和"出来的**：
+   * `QComboBox` 的 `minimumSizeHint` 等于**最长条目**宽度（"Marginalized Lambda (Evidence)"
+     单项就要 362 px）；实测 `setSizeAdjustPolicy(AdjustToMinimumContentsLength…)` +
+     `setMinimumContentsLength` **完全不影响** `minimumSizeHint`（390 仍是 390）——
+     只有**显式** `setMinimumWidth` 会被布局采纳；
+   * `QHBoxLayout`/`QGridLayout` 的最小宽度是各控件（各列）最小宽度之**和**：
+     频段那一行 4 个控件 → 该组 579 px；`Core Configuration` 三列相加 → 513 px；
+     批处理面板把 Verify/Resume/Jobs/Cancel 塞在一行 → 整块 956 px；
+   * 一个 `Fit Diffusion (Finite-Length Warburg)` 复选框单独就要 433 px。
+3. **`setWidgetResizable(True)` 是"帮凶"**：当面板的 `minimumSizeHint` 大于视口时，
+   Qt 会把面板**挤压到视口宽度**（`minimumSizeHint` 只是建议值），于是控件在内部被裁掉，
+   而横向滚动条**也不会出现** —— 这正是"控件被折叠看不见、又没法滚"的原因。
+
+## 28.2 修法
+
+| 修法 | 效果 |
+|---|---|
+| 下拉框显式 `setMinimumWidth(96)`（真正被布局采纳的那一句） | 单谱面板不再按长条目要宽度 |
+| 长状态标签 `setWordWrap(True)`（QLabel 默认最小宽度=整行文字宽度） | 状态行不再撑宽 |
+| 缩短长按钮/复选框文字，细节进 tooltip："Fit Diffusion (FLW)"、"2.1 K-K Check"、"3. Peak Fit"、"Assess Robustness"、"Export Figure"、"Run Batch Pipeline"… | 单项最多少要 ~260 px |
+| 把"一行塞满"的拆成两行：频段 fMin/fMax 上下排、批处理工具行独立 | 批量面板 −468 px |
+| 侧栏上限 450 → **560**，分隔条初始份额在**显示后**再设一次（构造期会被默认窗口尺寸等比压缩） | 内容默认放得下 |
+| 横向滚动条 `ScrollBarAlwaysOff` → **`AsNeeded`**，面板显式最小宽度在**显示后**按当时的 `minimumSizeHint` 设置（构造期该值仍是未压缩的 730 —— 我第一版就踩了这个坑，反而把侧栏挤到 326 px） | **可达性保证**：任何窗口尺寸下控件都能滚到 |
+
+## 28.3 实测（1550×1043 窗口）
+
+| 面板 | 修前最小宽度 | 修后 | 默认视口 | 需要横向滚动 |
+|---|---|---|---|---|
+| Single DRT | **730** | **529** | 501 | 是（28 px） |
+| Batch Pipeline | **956** | **488** | 326 | 是 |
+| In-Situ | — | 519 | 326 | 是 |
+| CHI Macro | — | 369 | 326 | 是 |
+| Global UI Settings | — | 360 | 326 | 是 |
+
+关键结论：**所有面板都出现横向滚动条（`hscroll=True`），因此每个控件都可到达** ——
+用户报告"够不到"的问题已消除；内容需求也从 730/956 降到 529/488。
+
+## 28.4 残留（如实说明）
+
+单谱与原位面板仍需约 520~530 px，而默认侧栏约 500 px，因此**默认会看到一根横向滚动条**。
+彻底消除它需要把 `Core Configuration` 那个三列网格改成纵向堆叠（列最小宽度相加的问题），
+属于更大的界面重排 —— 本轮没做。用户侧的实用办法：**拖动分隔条把侧栏拖宽**（上限 560 px），
+或直接横向滚动（README 已写明）。
+
+## 28.5 新增回归钉子
+
+`tests/test_layout.py` 4 项：①任何面板不得出现失控宽度（>700）；
+②可达性 —— 要么放得下、要么横向滚动可用（两者至少一个）；
+③下拉框都设了显式最小宽度（这条替代了"最小宽度必须小于 X"的错误断言 ——
+实测 Qt 不理会 sizeAdjustPolicy，原来的断言本身不成立）；
+④横向滚动策略必须是 AsNeeded。
+
+---
+
+*左侧栏裁切缺陷修复报告完。*
