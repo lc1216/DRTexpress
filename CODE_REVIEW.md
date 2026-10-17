@@ -2142,3 +2142,48 @@ assert not [m for m in messages if "already has a parent" in m]
 ---
 
 *本轮报告完。*
+
+---
+
+# 32. 频段裁剪也收进弹窗（第三组）
+
+## 32.1 改了什么
+
+`Frequency Range Trimming` 那个组（`f Min` / `f Max` 两个输入框 + `Apply Frequency Trimming`
+按钮）收成一个按钮 **`✂️ Trim: <下限>–<上限> Hz`** + 弹窗：
+
+* 面板上只留按钮，文字实时显示当前频段（初始 `0.01–100000 Hz`，改了就更新）；
+* 弹窗里是 `f Min (Hz)`、`f Max (Hz)` 两个输入框 + `Apply Frequency Trimming` + `Close`；
+* 点 `Apply` → 发信号 → 关闭弹窗（立即看到图更新）。
+
+## 32.2 刻意保住的既有语义
+
+频段是**影响拟合结果**的核心设置，不能因为搬进弹窗就改行为，因此刻意保留：
+
+| 保留项 | 原因 |
+|---|---|
+| 信号 `trim_requested(float, float)` | `modules/drt_single.py` 用它触发 `_handle_freq_trim`（重裁剪 + 重绘） |
+| 属性 `spin_f_min` / `spin_f_max` | `get_config()`（写模板）、`apply_config()`（套预设/模板）、`_apply_failures()`（报告夹紧）都直接读它们 |
+| `btn_apply_trim` | 测试与预设流程可能直接触发；语义仍是"发信号" |
+| Apply 的取值时机 | 仍是在点击时读当前值，语义与原来一致 |
+
+实现上依旧是"**控件只换父窗口**"：`spin_f_min`/`spin_f_max`/`btn_apply_trim` 变成
+`QDialog` 的子控件，属性名与信号连接全部不变。
+
+## 32.3 测试先写
+
+新增 4 项：
+
+1. `btn_trim_range` 存在、三个原控件都在**弹窗里**、初始文字含 `0.01`；
+2. 改 `spin_f_min/f_max` 后按钮文字跟着变；
+3. **`Apply` 仍然发出 `trim_requested(1.25, 4321.0)`** —— 这是最怕被搬坏的行为，专门钉住；
+4. `apply_config(DRTConfig(f_min=0.25, f_max=5e4))` 后按钮文字同步。
+
+## 32.4 验收
+
+`tests/test_ui_dialogs.py` 16 项；频段裁剪最相关的既有 `tests/test_freq_band.py` 等
+4 个套件 30 项复跑通过；全量 **390 → 394 项**通过。
+
+---
+
+*本轮报告完。*

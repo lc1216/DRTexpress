@@ -96,17 +96,22 @@ class ControlPanel(QWidget):
         layout.addWidget(self.btn_load)
 
         # 频段裁剪组
-        grp_trim = QGroupBox("Frequency Range Trimming")
-        lay_trim = QVBoxLayout(grp_trim)
-        lay_trim.setContentsMargins(6, 6, 6, 6)
-        lay_trim.setSpacing(4)
-        
-        # 上下两行，而不是一行四个控件：QHBoxLayout 的最小宽度是各控件之和，
-        # 一行塞满会把整个组的最小宽度顶到 579 px（而侧栏上限只有 450 px）。
+        # 频段裁剪收成一个按钮 + 弹窗（与其他两组一致）；按钮文字直接显示当前频段，
+        # 不必打开窗口也知道现在用的是哪一段。
+        self.btn_trim_range = QPushButton("✂️ Trim: —")
+        self.btn_trim_range.setToolTip("按 f Min / f Max 裁剪频段（影响拟合使用的频点）")
+        self.btn_trim_range.clicked.connect(self._open_trim_dialog)
+        layout.addWidget(self.btn_trim_range)
+
+        self._trim_dialog = QDialog(self)
+        self._trim_dialog.setWindowTitle("Frequency Range Trimming")
+        lay_trim = QVBoxLayout(self._trim_dialog)
+
         hb_trim = QHBoxLayout()
         hb_trim.addWidget(QLabel("f Min (Hz):"))
         self.spin_f_min = QDoubleSpinBox()
         self.spin_f_min.setRange(1e-5, 1e7); self.spin_f_min.setValue(0.01); self.spin_f_min.setDecimals(4)
+        self.spin_f_min.setMinimumWidth(120)
         hb_trim.addWidget(self.spin_f_min)
         hb_trim.addStretch(1)
         lay_trim.addLayout(hb_trim)
@@ -115,15 +120,26 @@ class ControlPanel(QWidget):
         hb_trim2.addWidget(QLabel("f Max (Hz):"))
         self.spin_f_max = QDoubleSpinBox()
         self.spin_f_max.setRange(1e-5, 1e7); self.spin_f_max.setValue(100000.0); self.spin_f_max.setDecimals(1)
+        self.spin_f_max.setMinimumWidth(120)
         hb_trim2.addWidget(self.spin_f_max)
         hb_trim2.addStretch(1)
         lay_trim.addLayout(hb_trim2)
 
         self.btn_apply_trim = QPushButton("✂️ Apply Frequency Trimming")
         self.btn_apply_trim.setStyleSheet("background-color: #ECEFF4; color: #2E3440; font-weight: bold;")
-        self.btn_apply_trim.clicked.connect(lambda: self.trim_requested.emit(self.spin_f_min.value(), self.spin_f_max.value()))
+        self.btn_apply_trim.clicked.connect(self._apply_trim)
         lay_trim.addWidget(self.btn_apply_trim)
-        layout.addWidget(grp_trim)
+
+        buttons_trim = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons_trim.rejected.connect(self._trim_dialog.reject)
+        buttons_trim.clicked.connect(lambda _: self._trim_dialog.accept())
+        lay_trim.addWidget(buttons_trim)
+
+        for _spin in (self.spin_f_min, self.spin_f_max):
+            _spin.valueChanged.connect(self._refresh_trim_button)
+        self._refresh_trim_button()   # 初始文字就显示当前频段，而不是 '—'
+
+
 
         # 物理与算法配置
         grp_params = QGroupBox("Core Configuration")
@@ -497,6 +513,20 @@ class ControlPanel(QWidget):
         "basis_type", "rbf_shape", "rbf_val", "use_gcv", "lam_manual", "density", "tau_ext",
         "f_min", "f_max", "ci_method", "peak_model", "peak_n_selection", "noise_model", "huber_k",
     )
+
+    def _refresh_trim_button(self, *_):
+        self.btn_trim_range.setText(
+            f"✂️ Trim: {self.spin_f_min.value():g}–{self.spin_f_max.value():g} Hz"
+        )
+
+    def _open_trim_dialog(self):
+        self._refresh_trim_button()
+        self._trim_dialog.exec()
+
+    def _apply_trim(self):
+        """发出裁剪请求并关闭弹窗（保持原有 trim_requested 语义不变）。"""
+        self.trim_requested.emit(self.spin_f_min.value(), self.spin_f_max.value())
+        self._trim_dialog.accept()
 
     def _refresh_fit_elements_button(self, *_):
         chosen = [name for name, box in (("L0", self.cb_L0), ("C0", self.cb_C0),

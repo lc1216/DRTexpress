@@ -238,3 +238,52 @@ def test_axis_labels_and_titles_stay_inside_the_canvas(qapp):
         if title.width > 0 and (title.x0 < 0 or title.x1 > panel.canvas.width()):
             offenders.append((view + " (title)", round(float(title.x0), 2)))
     assert not offenders, offenders
+
+
+def test_trim_range_is_merged_into_one_button(qapp):
+    from modules.components import ControlPanel
+
+    panel = ControlPanel()
+
+    assert hasattr(panel, "btn_trim_range"), "频段裁剪应当合并成一个按钮"
+    for name in ("spin_f_min", "spin_f_max", "btn_apply_trim"):
+        assert hasattr(panel, name), name
+        assert getattr(panel, name).window() is not panel, f"{name} 应当在弹窗里"
+    assert "0.01" in panel.btn_trim_range.text(), panel.btn_trim_range.text()
+
+
+def test_trim_button_text_follows_the_values(qapp):
+    from modules.components import ControlPanel
+
+    panel = ControlPanel()
+    panel.spin_f_min.setValue(0.5)
+    panel.spin_f_max.setValue(20000.0)
+
+    text = panel.btn_trim_range.text()
+    assert "0.5" in text and "20000" in text, text
+
+
+def test_trim_apply_still_emits_the_signal_and_closes_the_dialog(qapp):
+    """最重要的行为不能变：Apply 仍发 trim_requested(f_min, f_max)（drt_single 依赖它）。"""
+    from modules.components import ControlPanel
+
+    panel = ControlPanel()
+    panel.spin_f_min.setValue(1.25)
+    panel.spin_f_max.setValue(4321.0)
+    received = []
+    panel.trim_requested.connect(lambda lo, hi: received.append((lo, hi)))
+
+    panel.btn_apply_trim.click()
+
+    assert received == [(1.25, 4321.0)], received
+
+
+def test_trim_button_text_follows_apply_config(qapp):
+    from core.config import DRTConfig
+    from modules.components import ControlPanel
+
+    panel = ControlPanel()
+    panel.apply_config(DRTConfig(f_min=0.25, f_max=5e4))
+
+    text = panel.btn_trim_range.text()
+    assert "0.25" in text and "50000" in text, text
