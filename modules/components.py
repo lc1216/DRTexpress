@@ -137,7 +137,7 @@ class ControlPanel(QWidget):
 
         for _spin in (self.spin_f_min, self.spin_f_max):
             _spin.valueChanged.connect(self._refresh_trim_button)
-        self._refresh_trim_button()   # 初始文字就显示当前频段，而不是 '—'
+        self._refresh_trim_button()   # 初始文字就显示当前频段
 
 
 
@@ -312,20 +312,28 @@ class ControlPanel(QWidget):
         self.btn_run_kk.setMinimumHeight(30); self.btn_run_kk.setEnabled(False)
         layout.addWidget(self.btn_run_kk)
 
-        grp_peak = QGroupBox("------ Peak Deconvolution ------")
-        grp_peak.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        peak_layout = QGridLayout(grp_peak)
-        peak_layout.setContentsMargins(6, 8, 6, 8)
-        peak_layout.setSpacing(4)
-        
+        # 峰解卷积的**参数**收进一个弹窗按钮；"Run Peak Fit" 是动作、留在面板上。
+        # 弹窗里仍用 4 列网格，但那是弹窗自己的宽度，不再挤占左栏。
+        self.btn_peak_settings = QPushButton("⚙️ Peak Settings")
+        self.btn_peak_settings.setToolTip("峰解卷积参数：拟合模式 / 峰数 / 峰形 / 噪声模型 / 预设")
+        self.btn_peak_settings.clicked.connect(self._open_peak_dialog)
+        layout.addWidget(self.btn_peak_settings)
+
+        self._peak_dialog = QDialog(self)
+        self._peak_dialog.setWindowTitle("Peak Deconvolution Settings")
+        peak_layout = QGridLayout(self._peak_dialog)
+        peak_layout.setContentsMargins(8, 8, 8, 8)
+        peak_layout.setSpacing(6)
+
         peak_layout.addWidget(QLabel("Fit Mode:"), 0, 0)
         self.dd_peak_mode = QComboBox(); self.dd_peak_mode.addItems(['Auto Find', 'Manual Init'])
         peak_layout.addWidget(self.dd_peak_mode, 0, 1)
-        
+
         self.lbl_peak_num = QLabel("Num Peaks:")
         peak_layout.addWidget(self.lbl_peak_num, 0, 2)
-        
-        self.spin_peaks = QSpinBox(); self.spin_peaks.setRange(1, 20); self.spin_peaks.setValue(3); self.spin_peaks.setMaximumWidth(45)
+
+        self.spin_peaks = QSpinBox(); self.spin_peaks.setRange(1, 20); self.spin_peaks.setValue(3)
+        self.spin_peaks.setMinimumWidth(70)
         peak_layout.addWidget(self.spin_peaks, 0, 3)
 
         # 参数预设：一键套用常见场景的起点参数（内置 + 用户自定义）
@@ -354,7 +362,7 @@ class ControlPanel(QWidget):
         self.spin_huber_k = QDoubleSpinBox()
         self.spin_huber_k.setRange(0.5, 5.0); self.spin_huber_k.setSingleStep(0.05)
         self.spin_huber_k.setDecimals(3); self.spin_huber_k.setValue(1.345)
-        self.spin_huber_k.setMaximumWidth(70)
+        self.spin_huber_k.setMinimumWidth(70)
         self.spin_huber_k.setToolTip("Huber 阈值（以 MAD 尺度为单位）；1.345 对应高斯下 95% 效率")
         peak_layout.addWidget(self.spin_huber_k, 2, 3)
 
@@ -370,19 +378,33 @@ class ControlPanel(QWidget):
         self.dd_peak_count = QComboBox(); self.dd_peak_count.addItems(['Manual', 'Auto (BIC)'])
         self.dd_peak_count.setToolTip("Auto (BIC) 会按 BIC 在 1~N 之间自动选择峰数，并在日志给出对照表")
         peak_layout.addWidget(self.dd_peak_count, 1, 3)
-        
+
         self.lbl_manual_tau = QLabel("Init Taus:"); self.lbl_manual_tau.setVisible(False)
-        peak_layout.addWidget(self.lbl_manual_tau, 1, 0)
-        
+        peak_layout.addWidget(self.lbl_manual_tau, 4, 0)
+
         self.edit_manual_tau = QLineEdit("0.001, 0.1, 2"); self.edit_manual_tau.setVisible(False)
-        peak_layout.addWidget(self.edit_manual_tau, 1, 1, 1, 3)
+        peak_layout.addWidget(self.edit_manual_tau, 4, 1, 1, 3)
+
+        buttons_peak = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons_peak.rejected.connect(self._peak_dialog.reject)
+        buttons_peak.clicked.connect(lambda _: self._peak_dialog.accept())
+        peak_layout.addWidget(buttons_peak, 5, 0, 1, 4)
+
+        # 参数变化时刷新按钮上的摘要
+        for _signal_owner, _signal_name in (
+            (self.dd_peak_mode, "currentTextChanged"),
+            (self.dd_peak_model, "currentTextChanged"),
+            (self.dd_peak_count, "currentTextChanged"),
+            (self.dd_noise_model, "currentTextChanged"),
+            (self.spin_peaks, "valueChanged"),
+        ):
+            getattr(_signal_owner, _signal_name).connect(self._refresh_peak_button)
 
         self.btn_run_peak = QPushButton("🏔️ 3. Peak Fit")
         self.btn_run_peak.setStyleSheet("background-color: #D95319; color: white; font-weight: bold;")
         self.btn_run_peak.setMinimumHeight(32); self.btn_run_peak.setEnabled(False)
-        peak_layout.addWidget(self.btn_run_peak, 2, 0, 1, 4)
-        
-        layout.addWidget(grp_peak)
+        layout.addWidget(self.btn_run_peak)
+        self._refresh_peak_button()   # 峰参数创建后再刷新按钮摘要
 
         # 核心导出按钮：弹出多文件勾选导出框
         self.btn_export_custom = QPushButton("📦 Export Result Files...")
@@ -513,6 +535,18 @@ class ControlPanel(QWidget):
         "basis_type", "rbf_shape", "rbf_val", "use_gcv", "lam_manual", "density", "tau_ext",
         "f_min", "f_max", "ci_method", "peak_model", "peak_n_selection", "noise_model", "huber_k",
     )
+
+    def _refresh_peak_button(self, *_):
+        parts = [f"{self.spin_peaks.value()} peaks", self.dd_peak_model.currentText()]
+        if self.dd_peak_mode.currentText() == 'Manual Init':
+            parts.append("manual init")
+        if self.dd_noise_model.currentText() != 'Gaussian':
+            parts.append(self.dd_noise_model.currentText())
+        self.btn_peak_settings.setText("⚙️ Peaks: " + ", ".join(parts))
+
+    def _open_peak_dialog(self):
+        self._refresh_peak_button()
+        self._peak_dialog.exec()
 
     def _refresh_trim_button(self, *_):
         self.btn_trim_range.setText(

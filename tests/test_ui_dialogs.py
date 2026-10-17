@@ -287,3 +287,63 @@ def test_trim_button_text_follows_apply_config(qapp):
 
     text = panel.btn_trim_range.text()
     assert "0.25" in text and "50000" in text, text
+
+
+def test_peak_settings_are_merged_into_one_button(qapp):
+    from modules.components import ControlPanel
+
+    panel = ControlPanel()
+
+    assert hasattr(panel, "btn_peak_settings"), "峰解卷积参数应当合并成一个按钮"
+    params = ("dd_peak_mode", "spin_peaks", "dd_peak_model", "dd_peak_count",
+              "dd_noise_model", "spin_huber_k", "dd_preset", "btn_save_preset")
+    for name in params:
+        widget = getattr(panel, name)
+        assert widget.window() is not panel, f"{name} 应当在弹窗里"
+    # 动作按钮（Run Peak Fit）必须留在面板上，不能一起藏进弹窗
+    assert panel.btn_run_peak.window() is panel, "Run Peak Fit 应当留在面板上"
+
+
+def test_peak_button_text_summarises_the_settings(qapp):
+    from modules.components import ControlPanel
+
+    panel = ControlPanel()
+    text = panel.btn_peak_settings.text()
+    assert "3 peaks" in text and "Pseudo-Voigt" in text, text
+
+    panel.spin_peaks.setValue(5)
+    panel.dd_peak_model.setCurrentText(list(panel.dd_peak_model.itemText(i)
+                                            for i in range(panel.dd_peak_model.count()))[1])
+    updated = panel.btn_peak_settings.text()
+    assert "5 peaks" in updated, updated
+
+
+def test_peak_settings_still_drive_the_config(qapp):
+    from modules.components import ControlPanel
+
+    panel = ControlPanel()
+    panel.dd_peak_model.setCurrentText("ZARC (Cole-Cole)")
+    panel.dd_peak_count.setCurrentText("Auto (BIC)")
+    panel.spin_peaks.setValue(7)
+
+    config = panel.get_config()
+
+    assert config.peak_model == "ZARC (Cole-Cole)"
+    assert config.peak_n_selection == "Auto (BIC)"
+    # 峰数是跑峰拟合时的运行时参数（不进配置），直接验控件值
+    assert panel.spin_peaks.value() == 7
+
+
+def test_manual_init_still_toggles_the_num_peaks_row(qapp):
+    """搬到弹窗后，Manual Init 仍应隐藏 Num Peaks、显示 Init Taus。"""
+    from modules.components import ControlPanel
+
+    panel = ControlPanel()
+    panel.dd_peak_mode.setCurrentText("Manual Init")
+
+    assert panel.spin_peaks.isHidden() is True
+    assert panel.lbl_peak_num.isHidden() is True
+    assert panel.edit_manual_tau.isHidden() is False
+
+    panel.dd_peak_mode.setCurrentText("Auto Find")
+    assert panel.spin_peaks.isHidden() is False

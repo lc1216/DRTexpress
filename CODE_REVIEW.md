@@ -2187,3 +2187,69 @@ assert not [m for m in messages if "already has a parent" in m]
 ---
 
 *本轮报告完。*
+
+---
+
+# 33. 峰解卷积参数也收进弹窗（第四组）
+
+## 33.1 改了什么
+
+`Peak Deconvolution` 那一组里其实有 **8 个参数控件 + 预设行 + 一个动作按钮**
+（截图只截到 4 个）。这次把**参数全部**收进弹窗：
+
+| 面板上保留 | 弹窗里 |
+|---|---|
+| `⚙️ Peaks: …`（参数按钮，文字摘要当前设置） | `Fit Mode`、`Num Peaks`、`Peak Shape`、`Peak Count`、`Noise Model`、`Huber k`、`Preset` + `Save Preset`、`Init Taus`（手动初值时） |
+| `🏔️ 3. Peak Fit`（**动作**按钮） | — |
+
+分界线是"参数 vs 动作"：参数进弹窗，动作按钮留在面板上（和 `Run Global Inversion` 一致）。
+
+按钮摘要例如 `⚙️ Peaks: 3 peaks, Pseudo-Voigt`；当模式是 Manual Init 或噪声模型不是 Gaussian 时
+追加标注，所以不点开也知道现在跑的是什么配置。
+
+## 33.2 保住的既有语义
+
+属性名与信号连接一个没动：`dd_peak_mode`、`spin_peaks`、`dd_peak_model`、`dd_peak_count`、
+`dd_noise_model`、`spin_huber_k`、`dd_preset`、`btn_save_preset`、`lbl_peak_num`、
+`lbl_manual_tau`、`edit_manual_tau` —— 因此 `get_config()`、`apply_config()`、
+`_toggle_peak_mode()`（Manual Init 时隐藏峰数、显示初值输入）、预设套用/保存全部照旧。
+
+## 33.3 两个我自己踩的坑（都被测试/报错立刻抓到）
+
+1. **刷新函数的调用位置放错**：我把 `_refresh_peak_button()` 加在了频段那一段的结尾，
+   而 `spin_peaks` 要到后面才创建 → 构造面板时直接
+   `AttributeError: 'ControlPanel' object has no attribute 'spin_peaks'`。挪到峰控件创建之后再调用。
+2. **锚点重复导致补丁落空两次**：我按 `self._refresh_peak_button()` 单行替换，
+   结果它同时出现在 `_open_peak_dialog()` 里（2 处），断言挡住了写入 ——
+   最后改用带上下文的唯一锚点才成功。这已经是本次会话里第三次撞到"锚点不唯一"，
+   教训：**替换前先确认目标串出现次数，并把断言放在写入之前**（这次正是靠它避免了半成品）。
+
+## 33.4 一个关于"断言什么"的教训
+
+我先写了一条 `assert config.num_peaks == 7`，又改成 `config.peak_n_max` —— 两次都不存在。
+真相是：**峰数不是配置字段**，它是跑峰拟合时传给 worker 的运行时参数（`PeakDeconvWorker`）。
+测试最后改成直接验证控件值 `panel.spin_peaks.value() == 7`。
+这类错误的共同点是"按我记忆中的字段名写断言"，而不是"先确认字段真的存在"。
+
+## 33.5 顺带的收益：左栏宽度
+
+峰参数那个 4 列网格（`Fit Mode` | `Num Peaks` | `Peak Shape` | `Peak Count` 等）是左栏宽度的
+最大贡献者。收进弹窗后单谱面板的最小宽度：
+
+| 阶段 | 最小宽度 |
+|---|---|
+| 最初（用户报告裁切时） | 730 px |
+| 缩文字 + 拆行 + 三组弹窗后 | 495 px |
+| 峰参数也弹窗后 | **391 px** |
+
+391 px 已经完全放得进 450 px 的侧栏 —— 现在**任何窗口尺寸都不需要横向滚动**。
+
+## 33.6 验收
+
+`tests/test_ui_dialogs.py` 20 项（新增 4 项：按钮存在且参数都在弹窗里、`Run Peak Fit` 仍留在面板、
+文字摘要随设置更新、`Manual Init` 仍隐藏 Num Peaks）；`test_presets.py` / `test_peaks.py`
+等相关套件 56 项通过；全量 **394 → 398 项**通过。
+
+---
+
+*本轮报告完。*
