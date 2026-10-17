@@ -103,8 +103,14 @@ def detect_peaks(tau, gamma):
     return index
 
 
-def peak_capacitances(tau, gamma, window_decades: float = DEFAULT_WINDOW_DECADES) -> list:
-    """每个弛豫过程（DRT 局部极大）的等效并联电容 C = τ / R，R 取该段的积分面积。"""
+def parallel_rc_peak_capacitances(tau, gamma, window_decades: float = DEFAULT_WINDOW_DECADES) -> list:
+    """⚠️ **这不是 DCT**：这是把阻抗域 DRT 的每个峰当作一个等效**并联** RC 支路时，
+    该支路的电容 C = τ/R（R 取该峰分段积分面积）。
+
+    真正的电容时间分布请用 `core.dct.dct_inversion()`（导纳域反演）。
+    本函数保留只为参考：并联 RC 支路确实有 C = τ/R 这个关系，
+    但把不同峰的这些值相加**没有**"电极总电容"的含义。
+    """
     tau = np.asarray(tau, dtype=float)
     gamma = np.asarray(gamma, dtype=float)
     ln_tau = np.log(tau)
@@ -148,10 +154,11 @@ def capacitance_summary(result, window_decades: float = DEFAULT_WINDOW_DECADES) 
     tau = getattr(result, "tau", None)
     gamma = getattr(result, "gamma", None)
     if tau is not None and gamma is not None:
-        peaks = peak_capacitances(tau, gamma, window_decades=window_decades)
+        peaks = parallel_rc_peak_capacitances(tau, gamma, window_decades=window_decades)
         for order, peak in enumerate(peaks, start=1):
-            summary[f"C_Peak_{order}_F"] = peak.capacitance
-            summary[f"Tau_C_Peak_{order}_s"] = peak.tau
+            # 命名带 ParallelRC 前缀，避免被当成 DCT 结果
+            summary[f"C_ParallelRC_Peak_{order}_F"] = peak.capacitance
+            summary[f"Tau_C_ParallelRC_Peak_{order}_s"] = peak.tau
         if peaks:
-            summary["C_Peaks_Sum_F"] = total_peak_capacitance(peaks)
+            summary["C_ParallelRC_Peaks_Sum_F"] = total_peak_capacitance(peaks)
     return summary

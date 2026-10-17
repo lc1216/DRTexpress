@@ -687,6 +687,7 @@ class PlotPanel(QWidget):
             'Nyquist Plot (EIS Data)', 'Relaxation Time (DRT)', 'Peak Deconvolution', 
             'Equivalent Circuit (ECM Parameters)',
             'Bode Plot (Mag)', 'Bode Plot (Phase)', 'K-K Validation Residuals',
+            "Capacitance Spectroscopy (C'/C'')",
             'Capacitance Distribution (DCT)'
         ])
         self.dd_view.setStyleSheet("font-size: 13px; font-weight: bold; padding: 4px 8px; margin: 4px 6px;")
@@ -932,8 +933,11 @@ class PlotPanel(QWidget):
             self.ax.set_ylabel("Phase Angle ($^{\\circ}$)", fontweight='bold')
             self.ax.legend()
 
-        elif view_mode == 'Capacitance Distribution (DCT)':
+        elif view_mode == "Capacitance Spectroscopy (C'/C'')":
             self._render_capacitance_view(data_state)
+
+        elif view_mode == 'Capacitance Distribution (DCT)':
+            self._render_dct_view(data_state)
 
         elif view_mode == 'K-K Validation Residuals':
             kk = getattr(data_state, 'kk_result', None)
@@ -980,7 +984,7 @@ class PlotPanel(QWidget):
         关系式见 core/capacitance.py：C* = 1/(jω(Z − R_s))（**必须减去串联电阻**），
         峰级 C = τ/R（R 取该峰分段积分面积）。峰级电容是"每个过程各自"的，不是整电极电容。
         """
-        from core.capacitance import complex_capacitance, peak_capacitances
+        from core.capacitance import complex_capacitance
 
         freq = getattr(data_state, "freq", None)
         z_exp = getattr(data_state, "Z_exp", None)
@@ -996,20 +1000,55 @@ class PlotPanel(QWidget):
         self.ax.semilogx(spectrum.tau, spectrum.c_imag, '--', color='#D95319', linewidth=1.6,
                          label="C'' (F)")
 
-        peaks = peak_capacitances(data_state.tau_vec, data_state.gamma)
-        if peaks:
-            self.ax.semilogx([peak.tau for peak in peaks], [peak.capacitance for peak in peaks],
-                             linestyle='none', marker='o', markersize=8, markerfacecolor='none',
-                             markeredgewidth=1.8, color='#2E7D32',
-                             label=f"Process C (n={len(peaks)})")
-            for order, peak in enumerate(peaks, start=1):
-                self.ax.annotate(f"C{order}={peak.capacitance:.3g} F",
-                                 xy=(peak.tau, peak.capacitance), textcoords="offset points",
-                                 xytext=(6, 6), fontsize=9, color='#2E7D32')
-
         self.ax.set_xlabel("$\\tau = 1/(2\\pi f)$ (s)", fontweight='bold')
         self.ax.set_ylabel("Capacitance (F)", fontweight='bold')
         self.ax.axhline(0.0, color='gray', linewidth=0.8, alpha=0.5)
+        self.ax.legend(loc='best')
+
+    def _render_dct_view(self, data_state):
+        """电容时间分布（DCT）：导纳域反演得到的 c(ln τ) = τ·γ_DCT 与累积电容。
+
+        模型 Y = Y_∞ + jωC_∞ + ∫γ_DCT(lnτ)·jωτ/(1+jωτ)dlnτ（见 core/dct.py）。
+        注意与"电容谱（C'/C''）"的区别：那条曲线是直接从 Z 换算的电容谱，
+        **不是**反演出来的分布。
+        """
+        from core.dct import dct_inversion
+
+        freq = getattr(data_state, "freq", None)
+        z_exp = getattr(data_state, "Z_exp", None)
+        if freq is None or z_exp is None:
+            self.ax.text(0.5, 0.5, "Load data first to see the\ncapacitance distribution (DCT)",
+                         ha='center', va='center', transform=self.ax.transAxes, color='gray', fontsize=11)
+            return
+        try:
+            result = dct_inversion(np.asarray(freq), np.asarray(z_exp), density=20)
+        except Exception as exc:
+            self.ax.text(0.5, 0.5, f"DCT inversion failed:\n{type(exc).__name__}: {exc}",
+                         ha='center', va='center', transform=self.ax.transAxes, color='#D95319', fontsize=10)
+            return
+
+        self.ax.semilogx(result.tau, result.capacitance_density, '-', color='#0072BD',
+                         linewidth=2.0, label="c(ln τ) = τ·γ_DCT (F)")
+        self.ax.semilogx(result.tau, result.cumulative_capacitance(), '--', color='#D95319',
+                         linewidth=1.5, label="cumulative C (F)")
+        peaks = result.peak_capacitances()
+        if peaks:
+            self.ax.semilogx([p["tau"] for p in peaks], [p["capacitance"] for p in peaks],
+                             linestyle='none', marker='o', markersize=8, markerfacecolor='none',
+                             markeredgewidth=1.8, color='#2E7D32',
+                             label=f"process C (n={len(peaks)})")
+            for order, peak in enumerate(peaks, start=1):
+                self.ax.annotate(f"C{order}={peak['capacitance']:.3g} F",
+                                 xy=(peak["tau"], peak["capacitance"]), textcoords="offset points",
+                                 xytext=(6, 6), fontsize=9, color='#2E7D32')
+        self.ax.set_xlabel("$\\tau = 1/(2\\pi f)$ (s)", fontweight='bold')
+        self.ax.set_ylabel("Capacitance (F)", fontweight='bold')
+        self.ax.axhline(0.0, color='gray', linewidth=0.8, alpha=0.5)
+        self.ax.set_title(
+            f"DCT: C_total={result.C_total:.4g} F, C_inf={result.C_inf:.3g} F, "
+            f"Y_inf={result.Y_inf:.3g} S, R2={result.r2:.4f}",
+            fontsize=10,
+        )
         self.ax.legend(loc='best')
 
     def _render_peak_deconv_view(self):

@@ -20,6 +20,7 @@ import re
 import pandas as pd
 
 from core.capacitance import capacitance_summary
+from core.dct import dct_inversion
 
 _STAGE_PATTERN = re.compile(r'eis[\-_]?([pn])?[\-_]?(\d+)', re.IGNORECASE)
 _ANY_NUMBER = re.compile(r'(\d+)')
@@ -71,7 +72,20 @@ def summary_row(result, filename, sequence: int, area_cm2: float = 0.0, stabilit
     if result.peaks:
         row.update(result.peaks)
 
-    # 电容（DCT）：低频电容与各弛豫过程的等效并联电容（core.capacitance）
+    # 电容：真正的 DCT 在导纳域反演（core.dct）；C_LF 来自复电容谱，作为独立交叉检验。
+    # DCT 用较稀的 τ 网格（density=10）以控制批量成本。
+    try:
+        dct = dct_inversion(result.freq, result.z_exp, density=10)
+        row["C_DCT_Total_F"] = dct.C_total
+        row["C_DCT_Inf_F"] = dct.C_inf
+        row["Y_inf_S"] = dct.Y_inf
+        row["C_DCT_R2"] = dct.r2
+        for order, peak in enumerate(dct.peak_capacitances(), start=1):
+            row[f"C_DCT_Peak_{order}_F"] = peak["capacitance"]
+            row[f"Tau_C_DCT_Peak_{order}_s"] = peak["tau"]
+    except Exception as exc:
+        row["C_DCT_Note"] = f"未计算（{type(exc).__name__}: {exc}）"
+
     capacitance = capacitance_summary(result)
     if capacitance:
         row.update(capacitance)

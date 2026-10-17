@@ -13,7 +13,7 @@ from core.capacitance import (
     capacitance_summary,
     complex_capacitance,
     detect_peaks,
-    peak_capacitances,
+    parallel_rc_peak_capacitances,
     total_peak_capacitance,
 )
 from core.config import DRTConfig
@@ -76,7 +76,7 @@ def test_peak_capacitance_recovers_the_known_value():
     f, z, tau, capacitance = _rc_spectrum()
     result = invert(f, z, DRTConfig(density=40))
 
-    peaks = peak_capacitances(result.tau, result.gamma)
+    peaks = parallel_rc_peak_capacitances(result.tau, result.gamma)
 
     assert len(peaks) == 1, [peak.tau for peak in peaks]
     assert peaks[0].tau == pytest.approx(tau, rel=0.1)
@@ -92,7 +92,7 @@ def test_peak_capacitance_separates_two_processes():
     z = 5.0 + r1 / (1 + 1j * w * r1 * c1) + r2 / (1 + 1j * w * r2 * c2)
     result = invert(f, z, DRTConfig(density=40))
 
-    peaks = peak_capacitances(result.tau, result.gamma)
+    peaks = parallel_rc_peak_capacitances(result.tau, result.gamma)
 
     assert len(peaks) == 2, [peak.tau for peak in peaks]
     # peak_capacitances 按 τ 升序返回：小 τ 的是 (r2, c2)=（0.01 s, 5e-5 F），大 τ 的是 (r1, c1)
@@ -108,7 +108,7 @@ def test_peak_capacitances_ignore_elements_with_negligible_gamma():
     gamma[0] = 0.0
     gamma[-1] = 1e-30
 
-    peaks = peak_capacitances(tau, gamma)
+    peaks = parallel_rc_peak_capacitances(tau, gamma)
 
     assert peaks, "应当识别出那个峰"
     assert all(np.isfinite(peak.capacitance) and peak.capacitance > 0 for peak in peaks)
@@ -117,7 +117,7 @@ def test_peak_capacitances_ignore_elements_with_negligible_gamma():
 
 def test_detect_peaks_needs_enough_points():
     assert detect_peaks(np.array([1.0, 2.0]), np.array([1.0, 2.0])).size == 0
-    assert peak_capacitances(np.array([1.0]), np.array([1.0])) == []
+    assert parallel_rc_peak_capacitances(np.array([1.0]), np.array([1.0])) == []
 
 
 # ------------------------------------------------------------------ 汇总摘录
@@ -128,9 +128,9 @@ def test_capacitance_summary_reports_the_expected_fields():
     summary = capacitance_summary(result)
 
     assert summary["C_LF_F"] == pytest.approx(capacitance, rel=0.05)
-    assert summary["C_Peak_1_F"] == pytest.approx(capacitance, rel=0.05)
-    assert summary["Tau_C_Peak_1_s"] == pytest.approx(tau, rel=0.15)
-    assert summary["C_Peaks_Sum_F"] == pytest.approx(summary["C_Peak_1_F"], rel=1e-9)
+    assert summary["C_ParallelRC_Peak_1_F"] == pytest.approx(capacitance, rel=0.05)
+    assert summary["Tau_C_ParallelRC_Peak_1_s"] == pytest.approx(tau, rel=0.15)
+    assert summary["C_ParallelRC_Peaks_Sum_F"] == pytest.approx(summary["C_ParallelRC_Peak_1_F"], rel=1e-9)
 
 
 def test_capacitance_summary_is_empty_for_missing_data():
@@ -147,8 +147,8 @@ def test_summary_row_carries_capacitance_columns():
     row = summary_row(result, "EIS-p-1.csv", 1)
 
     assert row["C_LF_F"] == pytest.approx(capacitance, rel=0.05)
-    assert row["C_Peak_1_F"] == pytest.approx(capacitance, rel=0.05)
-    assert row["C_Peaks_Sum_F"] > 0
+    assert row["C_ParallelRC_Peak_1_F"] == pytest.approx(capacitance, rel=0.05)
+    assert row["C_ParallelRC_Peaks_Sum_F"] > 0
 
 
 def test_marginalized_interval_does_not_break_capacitance_summary():
@@ -162,17 +162,17 @@ def test_marginalized_interval_does_not_break_capacitance_summary():
 
 
 # ------------------------------------------------------------------ 界面视图
-def test_view_dropdown_offers_the_capacitance_distribution(qapp):
+def test_view_dropdown_offers_the_capacitance_spectroscopy_view(qapp):
     from modules.drt_single import ModDrtSingle
 
     module = ModDrtSingle()
     names = [module.plot_panel.dd_view.itemText(i)
              for i in range(module.plot_panel.dd_view.count())]
 
-    assert "Capacitance Distribution (DCT)" in names, names
+    assert "Capacitance Spectroscopy (C'/C'')" in names, names
 
 
-def test_capacitance_view_draws_both_curves_and_the_process_markers(qapp):
+def test_capacitance_spectroscopy_view_draws_both_curves(qapp):
     from core.models import DRTDataState
     from modules.components import PlotPanel
 
@@ -186,17 +186,16 @@ def test_capacitance_view_draws_both_curves_and_the_process_markers(qapp):
     state.gamma = result.gamma
 
     panel = PlotPanel()
-    panel.update_plot(state, "Capacitance Distribution (DCT)")
+    panel.update_plot(state, "Capacitance Spectroscopy (C'/C'')")
 
     labels = [line.get_label() for line in panel.ax.get_lines()]
     assert any(label.startswith("C'") for label in labels), labels
     assert any(label.startswith("C''") for label in labels), labels
-    assert any(label.startswith("Process C") for label in labels), labels
     assert panel.ax.get_legend() is not None
     assert panel.ax.get_xlabel(), "坐标轴标签应当写明 τ = 1/(2πf)"
 
 
-def test_capacitance_view_hints_when_the_inversion_has_not_run(qapp):
+def test_capacitance_spectroscopy_view_hints_without_an_inversion(qapp):
     """已加载数据但还没反演时，应当给提示而不是画空图或报错。"""
     from core.models import DRTDataState
     from modules.components import PlotPanel
@@ -207,7 +206,7 @@ def test_capacitance_view_hints_when_the_inversion_has_not_run(qapp):
     state.Z_exp = z
 
     panel = PlotPanel()
-    panel.update_plot(state, "Capacitance Distribution (DCT)")
+    panel.update_plot(state, "Capacitance Spectroscopy (C'/C'')")
 
     texts = [text.get_text() for text in panel.ax.texts]
     assert any("capacitance distribution" in text for text in texts), texts
