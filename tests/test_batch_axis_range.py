@@ -1,0 +1,129 @@
+"""横/纵轴显示范围：新增 `📐 Axes` 按钮 + 弹窗；Colormap 迁进 Plot Settings 弹窗。
+
+用户要求：
+1. 左图（2D 图）增加控制横轴/纵轴刻度的控件，点击弹出窗口设置显示范围；
+2. 把 Colormap 迁到"控制颜色的控件"里（即 Plot Settings 弹窗）。
+
+对数轴约定见 `style/axes.py`：勾"X 按 log10 输入"时，输入 -6~2 表示 1e-6~1e2。
+"""
+
+import numpy as np
+import pytest
+from PyQt6.QtWidgets import QDialog
+
+from modules.drt_batch import ModDrtBatch
+
+
+def _has_ancestor(widget, ancestor) -> bool:
+    cursor = widget
+    while cursor is not None:
+        if cursor is ancestor:
+            return True
+        cursor = cursor.parentWidget()
+    return False
+
+
+def _drt_dir(tmp_workdir, count=4):
+    work = tmp_workdir / "drt"
+    work.mkdir(parents=True, exist_ok=True)
+    tau = np.logspace(-5, 2, 40)
+    for index in range(count):
+        gamma = 25.0 * np.exp(-0.5 * ((np.log(tau) + 2 - 0.2 * index) / 0.6) ** 2) + 2.0
+        with open(work / f"EIS-p-{index + 1}_drt.csv", "w", encoding="utf-8") as handle:
+            handle.write("Tau_s,Gamma_Ohm\n")
+            for t, value in zip(tau, gamma):
+                handle.write(f"{t:.6g},{value:.6g}\n")
+    return work
+
+
+def _map_module(tmp_workdir):
+    work = _drt_dir(tmp_workdir)
+    module = ModDrtBatch()
+    module.resize(1200, 900)
+    module.edit_drt_dir.setText(str(work))
+    module.dd_panel_view.setCurrentText("DRT Results Overlay")
+    styles = [module.dd_render_style.itemText(i) for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(styles) if "2D Map" in text))
+    module.dd_drt_y.setCurrentText("Gamma_Ohm")
+    return module
+
+
+def test_colormap_moved_into_the_plot_settings_dialog(qapp):
+    module = ModDrtBatch()
+
+    assert _has_ancestor(module.dd_cmap, module._plot_settings_dialog), \
+        "Colormap 应当迁进 Plot Settings 弹窗"
+    assert module.dd_cmap.parentWidget() is not module.dd_panel_view.parentWidget(), \
+        "Colormap 不应再留在第一行"
+
+
+def test_axis_button_and_dialog_exist(qapp):
+    module = ModDrtBatch()
+
+    assert hasattr(module, "btn_axis_range"), "应当有坐标范围按钮"
+    assert module.btn_axis_range.parentWidget() is module.dd_panel_view.parentWidget(), \
+        "按钮应放在第一行那一栏"
+    assert "auto" in module.btn_axis_range.text().lower()
+
+    assert isinstance(module._axis_dialog, QDialog)
+    for name in ("cb_axis_manual", "spin_axis_x_min", "spin_axis_x_max",
+                 "spin_axis_y_min", "spin_axis_y_max",
+                 "cb_axis_x_log10", "cb_axis_y_log10"):
+        assert hasattr(module, name), name
+
+
+def test_manual_range_is_applied_to_the_map(qapp, tmp_workdir):
+    module = _map_module(tmp_workdir)
+    module.cb_axis_manual.setChecked(True)
+    module.spin_axis_x_min.setValue(-4.0)      # log10 输入
+    module.spin_axis_x_max.setValue(1.0)
+    module.cb_axis_x_log10.setChecked(True)
+    module.spin_axis_y_min.setValue(0.0)
+    module.spin_axis_y_max.setValue(30.0)
+    module.cb_axis_y_log10.setChecked(False)
+
+    module._render_current_view()
+
+    x_low, x_high = module.ax.get_xlim()
+    y_low, y_high = module.ax.get_ylim()
+    assert x_low == pytest.approx(1e-4, rel=1e-6)
+    assert x_high == pytest.approx(1e1, rel=1e-6)
+    assert y_low == pytest.approx(0.0)
+    assert y_high == pytest.approx(30.0)
+
+
+def test_auto_mode_leaves_the_range_to_the_data(qapp, tmp_workdir):
+    module = _map_module(tmp_workdir)
+    module.cb_axis_manual.setChecked(False)
+
+    module._render_current_view()
+
+    x_low, x_high = module.ax.get_xlim()
+    assert x_low < 1e-4 and x_high > 1e1, (x_low, x_high)   # 覆盖数据实际范围
+
+
+def test_button_summarises_the_range(qapp):
+    module = ModDrtBatch()
+    module.cb_axis_manual.setChecked(True)
+    module.spin_axis_x_min.setValue(-3.0)
+    module.spin_axis_x_max.setValue(0.5)
+    module.spin_axis_y_min.setValue(1.0)
+    module.spin_axis_y_max.setValue(20.0)
+
+    module._refresh_axis_button()
+
+    text = module.btn_axis_range.text()
+    assert "-3" in text and "0.5" in text and "20" in text, text
+    assert "log10" in text, "X 默认按 log10 输入，按钮上应写明"
+
+
+def test_axis_limits_helper_returns_none_when_auto(qapp):
+    module = ModDrtBatch()
+
+    assert module.cb_axis_manual.isChecked() is False, "默认自动"
+    assert module._axis_limits() is None
+
+    module.cb_axis_manual.setChecked(True)
+    limits = module._axis_limits()
+    assert limits is not None and limits.has_x and limits.has_y

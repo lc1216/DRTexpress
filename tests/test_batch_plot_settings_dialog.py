@@ -19,7 +19,8 @@ MOVED_WIDGETS = (
     "cb_cbar_manual", "spin_cbar_min", "spin_cbar_max",
     "edit_under", "edit_over", "dd_curve_style",
 )
-STAYS_ON_PANEL = ("dd_panel_view", "dd_render_style", "dd_cmap")
+STAYS_ON_PANEL = ("dd_panel_view", "dd_render_style")
+# 注意：dd_cmap 已按用户要求迁入 Plot Settings 弹窗，不再属于第一行
 
 
 def _has_ancestor(widget, ancestor) -> bool:
@@ -41,7 +42,7 @@ def test_all_settings_live_inside_the_dialog(qapp):
     assert not missing, f"这些控件应当搬进弹窗: {missing}"
 
 
-def test_first_row_has_the_button_and_the_three_view_controls(qapp):
+def test_first_row_has_the_button_and_the_view_controls(qapp):
     module = ModDrtBatch()
     dialog = module._plot_settings_dialog
 

@@ -19,6 +19,7 @@ from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.io import read_eis
 from style.colors import (COLORMAP_CHOICES, build_cmap, color_limits, format_color,
                           parse_color)
+from style.axes import AxisLimits, apply_axis_limits
 from style.curves import CURVE_STYLES, CurveStyle, apply_curve_style, sequence_colors
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.project import write_manifest
@@ -470,13 +471,11 @@ class ModDrtBatch(QWidget):
         self.dd_render_style.currentTextChanged.connect(self._render_current_view)
         grid_ctrl.addWidget(self.dd_render_style, 0, 3)
         
-        grid_ctrl.addWidget(QLabel("<b>Colormap:</b>"), 0, 4)
         self.dd_cmap = QComboBox()
         # 色阶目录集中在 style/colors.py（原来写死在这里）
         for label, key in COLORMAP_CHOICES:
             self.dd_cmap.addItem(label, key)
         self.dd_cmap.currentIndexChanged.connect(self._render_current_view)
-        grid_ctrl.addWidget(self.dd_cmap, 0, 5)
         
         # 绘图相关的所有设置收进一个弹窗；第一行只留一个按钮（用户要求）
         self._plot_settings_dialog = QDialog(self)
@@ -484,6 +483,9 @@ class ModDrtBatch(QWidget):
         plot_grid = QGridLayout(self._plot_settings_dialog)
         plot_grid.setContentsMargins(10, 10, 10, 10)
         plot_grid.setSpacing(8)
+
+        plot_grid.addWidget(QLabel("<b>Colormap:</b>"), 0, 0)
+        plot_grid.addWidget(self.dd_cmap, 0, 1)
 
         self.cb_y_offset = QCheckBox("纵向等间隔偏移 (Vertical offset)")
         self.cb_y_offset.setToolTip(
@@ -574,7 +576,67 @@ class ModDrtBatch(QWidget):
         self.btn_plot_settings.setToolTip(
             "纵向偏移 / 等比例坐标 / 画框比例 / 色标范围 / 越界颜色 / 曲线样式")
         self.btn_plot_settings.clicked.connect(self._open_plot_settings)
-        grid_ctrl.addWidget(self.btn_plot_settings, 0, 6)
+        grid_ctrl.addWidget(self.btn_plot_settings, 0, 4, 1, 2)
+
+        # 坐标范围：X/Y 的显示上下限（点击弹窗设置）
+        self.btn_axis_range = QPushButton("📐 Axes: auto")
+        self.btn_axis_range.setToolTip("设置横轴/纵轴的显示范围（对数轴可按 log10 输入）")
+        self.btn_axis_range.clicked.connect(self._open_axis_range)
+        grid_ctrl.addWidget(self.btn_axis_range, 0, 6)
+
+        self._axis_dialog = QDialog(self)
+        self._axis_dialog.setWindowTitle("Axis Range")
+        axis_grid = QGridLayout(self._axis_dialog)
+        axis_grid.setContentsMargins(10, 10, 10, 10)
+        axis_grid.setSpacing(8)
+
+        self.cb_axis_manual = QCheckBox("手动坐标范围")
+        self.cb_axis_manual.setToolTip("勾选后按下面的 min/max 显示；不勾则自动")
+        self.cb_axis_manual.stateChanged.connect(self._render_current_view)
+        axis_grid.addWidget(self.cb_axis_manual, 0, 0, 1, 4)
+
+        axis_grid.addWidget(QLabel("X min"), 1, 0)
+        self.spin_axis_x_min = QDoubleSpinBox()
+        self.spin_axis_x_min.setRange(-1e9, 1e9); self.spin_axis_x_min.setDecimals(3)
+        self.spin_axis_x_min.setValue(-6.0); self.spin_axis_x_min.setMaximumWidth(100)
+        axis_grid.addWidget(self.spin_axis_x_min, 1, 1)
+        axis_grid.addWidget(QLabel("X max"), 1, 2)
+        self.spin_axis_x_max = QDoubleSpinBox()
+        self.spin_axis_x_max.setRange(-1e9, 1e9); self.spin_axis_x_max.setDecimals(3)
+        self.spin_axis_x_max.setValue(2.0); self.spin_axis_x_max.setMaximumWidth(100)
+        axis_grid.addWidget(self.spin_axis_x_max, 1, 3)
+
+        self.cb_axis_x_log10 = QCheckBox("X 按 log10 输入")
+        self.cb_axis_x_log10.setChecked(True)
+        self.cb_axis_x_log10.setToolTip(
+            "勾选：输入 -6~2 表示 1e-6~1e2（τ/f 这类跨数量级的轴）")
+        axis_grid.addWidget(self.cb_axis_x_log10, 2, 0, 1, 4)
+
+        axis_grid.addWidget(QLabel("Y min"), 3, 0)
+        self.spin_axis_y_min = QDoubleSpinBox()
+        self.spin_axis_y_min.setRange(-1e9, 1e9); self.spin_axis_y_min.setDecimals(3)
+        self.spin_axis_y_min.setValue(0.0); self.spin_axis_y_min.setMaximumWidth(100)
+        axis_grid.addWidget(self.spin_axis_y_min, 3, 1)
+        axis_grid.addWidget(QLabel("Y max"), 3, 2)
+        self.spin_axis_y_max = QDoubleSpinBox()
+        self.spin_axis_y_max.setRange(-1e9, 1e9); self.spin_axis_y_max.setDecimals(3)
+        self.spin_axis_y_max.setValue(55.0); self.spin_axis_y_max.setMaximumWidth(100)
+        axis_grid.addWidget(self.spin_axis_y_max, 3, 3)
+
+        self.cb_axis_y_log10 = QCheckBox("Y 按 log10 输入")
+        self.cb_axis_y_log10.setToolTip("纵轴通常是线性（序号/γ），保持不勾即可")
+        axis_grid.addWidget(self.cb_axis_y_log10, 4, 0, 1, 4)
+
+        for _spin in (self.spin_axis_x_min, self.spin_axis_x_max,
+                      self.spin_axis_y_min, self.spin_axis_y_max):
+            _spin.valueChanged.connect(self._render_current_view)
+        for _box in (self.cb_axis_x_log10, self.cb_axis_y_log10):
+            _box.stateChanged.connect(self._render_current_view)
+
+        axis_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        axis_buttons.rejected.connect(self._axis_dialog.reject)
+        axis_buttons.clicked.connect(lambda _: self._axis_dialog.accept())
+        axis_grid.addWidget(axis_buttons, 5, 0, 1, 4)
 
         plot_grid.addWidget(QLabel("<b>Ratio (H:W):</b>"), 2, 2)
         hb_aspect = QHBoxLayout()
@@ -606,6 +668,27 @@ class ModDrtBatch(QWidget):
             self.dd_render_style.addItems(["Plane Curve (平面曲线)", "2D Map (二维图)", "Ridge Plot (山脉图)"])
         self.dd_render_style.blockSignals(False)
         self._render_current_view()
+
+    def _open_axis_range(self):
+        self._refresh_axis_button()
+        self._axis_dialog.exec()
+
+    def _axis_limits(self):
+        """按控件状态构造坐标范围；未勾选手动时返回 None（自动）。"""
+        if getattr(self, "cb_axis_manual", None) is None or not self.cb_axis_manual.isChecked():
+            return None
+        return AxisLimits(
+            x_min=float(self.spin_axis_x_min.value()), x_max=float(self.spin_axis_x_max.value()),
+            y_min=float(self.spin_axis_y_min.value()), y_max=float(self.spin_axis_y_max.value()),
+            log10_x=self.cb_axis_x_log10.isChecked(), log10_y=self.cb_axis_y_log10.isChecked(),
+        )
+
+    def _refresh_axis_button(self, *_):
+        limits = self._axis_limits()
+        if limits is None:
+            self.btn_axis_range.setText("📐 Axes: auto")
+        else:
+            self.btn_axis_range.setText("📐 Axes: " + limits.describe())
 
     def _open_plot_settings(self):
         self._refresh_plot_settings_button()
@@ -689,6 +772,11 @@ class ModDrtBatch(QWidget):
                 ax.set_box_aspect((w_val, w_val * 0.75, h_val))
             else:
                 ax.set_box_aspect(h_val / w_val)
+
+        if not is_3d:
+            # 手动坐标范围（style/axes.py）：对数轴按 log10 输入换算成数据值
+            apply_axis_limits(ax, self._axis_limits())
+            self._refresh_axis_button()
 
     def _browse_dir(self, line_edit):
         folder = QFileDialog.getExistingDirectory(self, "Select Directory", os.getcwd())

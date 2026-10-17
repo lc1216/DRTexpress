@@ -8,6 +8,7 @@
 界面模块（`modules/*`）只负责把控件值传进来，不在这里塞 Qt 代码。
 """
 
+from style.axes import AxisLimits, apply_axis_limits, resolve_axis_pair
 from style.colors import (
     COLORMAP_CHOICES,
     DEFAULT_COLORMAP,
@@ -28,6 +29,9 @@ from style.curves import (
 )
 
 __all__ = [
+    "AxisLimits",
+    "apply_axis_limits",
+    "resolve_axis_pair",
     "COLORMAP_CHOICES",
     "DEFAULT_COLORMAP",
     "ColorLimits",

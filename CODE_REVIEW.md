@@ -2785,3 +2785,55 @@ under/over 颜色、Curve Style），要求**收成一个控件**、点击弹窗
 ---
 
 *绘图设置弹窗报告完。*
+
+---
+
+# 42. 坐标范围控件（`📐 Axes`）+ Colormap 迁入 Plot Settings
+
+## 42.1 需求
+
+1. 给 2D 图增加**横轴/纵轴刻度的控件**，点击后弹出窗口设显示范围；
+2. 把 `Colormap` 迁进"控制颜色的那个弹窗"（Plot Settings）。
+
+## 42.2 改动
+
+* **Colormap 迁移**：`Colormap` 标签 + 下拉从第一行移到 Plot Settings 弹窗的顶行
+  （行 0）。第一行因此变成 `Display View | Render Style | ⚙️ Plot Settings | 📐 Axes`。
+* **新按钮 `📐 Axes`** → 打开 `Axis Range` 弹窗：
+  * `手动坐标范围` 勾选（默认不勾 = 自动）；
+  * `X min` / `X max` / `Y min` / `Y max`；
+  * `X 按 log10 输入`（默认勾选）、`Y 按 log10 输入`（默认不勾）。
+* **范围逻辑放进 `style/axes.py`**（纯逻辑，与颜色同一套做法）：
+  * `resolve_axis_pair(low, high, log10_scale)`：两端必须都给才生效；高低颠倒自动交换；
+    `log10_scale=True` 时做 `10**value` 换算并把指数夹在 [-300, 300] 防溢出；
+  * `apply_axis_limits(ax, limits)`：**以实际结果判定是否生效**
+    （matplotlib 对"对数轴给非正值"只警告并忽略，不能盲报成功）；
+  * `AxisLimits.describe()` 供按钮显示，例如 `X -4~1 (log10)，Y 0~30 (值)`。
+* 应用位置：`_apply_scientific_grid` 的 2D 分支末尾（**3D 跳过**），
+  因此在 2D 图（含 2D 热图）上都生效。
+
+## 42.3 一个被自己写的检查绊倒的坑
+
+第一版在 `resolve_axis_pair` 里加了"范围必须为正"的校验 —— 结果把**线性轴**也拦住了，
+`Y 0~30` 这种完全合法的范围直接抛错（测试立刻抓到）。正确做法：
+
+* 线性轴允许 0/负值；
+* 对数轴给非正值时交给 matplotlib（它只警告并忽略），
+  `apply_axis_limits` 通过比较设置前后是否真的生效来返回 `changed`。
+
+另外写测试时我又把 `get_xlim()` 的前后相等钉死了 —— matplotlib 对 log 轴的内部处理
+并不是"完全不变"，这条断言属于**过度指定**，已删掉（保留"不报告为已生效"这个有意义的部分）。
+
+## 42.4 验证
+
+* `tests/test_style_axes.py` **9 项**：两端必须都给、线性直通与交换、log10 换算、
+  指数夹紧防溢出、两端相同报错、线性轴允许 0、`describe()`、应用到 log/linearly 轴、
+  对数轴非正值被忽略且 `changed is False`、`None`/半端设置不生效。
+* `tests/test_batch_axis_range.py` **6 项**：Colormap 已在 Plot Settings 里且不在第一行、
+  按钮与弹窗存在（含 7 个控件）、手动 `-4~1`(log10) + `0~30` 生效为
+  `xlim=(1e-4, 10)`、`ylim=(0, 30)`、自动模式覆盖数据范围、按钮摘要、`_axis_limits()` 语义。
+* 旧的 `test_first_row_has_...` 已同步（`Colormap` 不再属于第一行 —— 这是本次的要求）。
+
+---
+
+*坐标范围报告完。*
