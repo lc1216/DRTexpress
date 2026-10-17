@@ -95,6 +95,12 @@ def read_eis(path) -> EISData:
         notes.append(f"丢弃 {dropped} 个无效行（频率非正或含非数值）")
 
     unique_freq, unique_index = np.unique(freq, return_index=True)
+    merged = int(freq.size - unique_freq.size)
+    if merged:
+        # 不能静默丢点：同一频率出现多次时只保留第一次，必须在说明里写清
+        notes.append(
+            f"合并了 {merged} 个重复频点（同一频率只保留首次出现的值，共剩 {unique_freq.size} 点）"
+        )
     freq, real, imag = unique_freq, real[unique_index], imag[unique_index]
     order = np.argsort(freq)[::-1]
     freq, real, imag = freq[order], real[order], imag[order]

@@ -693,12 +693,17 @@ class ModDrtBatch(QWidget):
         分隔符猜错或编码不符时曲线会**静默消失**。现在由 core.io 负责解析并回报原因。
         """
         curves, skipped = [], []
+        read_notes = []
         for path in files:
             try:
                 eis = read_eis(path)
             except Exception as exc:
                 skipped.append(f"{os.path.basename(path)}（{exc}）")
                 continue
+            # 读取层的说明（编码回退、剔除无效行、合并重复频点、虚部符号约定…）
+            # 必须让用户看到：叠加图里"点变少了"多半就是这些原因，不能静默
+            for note in (eis.notes or []):
+                read_notes.append(f"{os.path.basename(path)}：{note}")
             curves.append({
                 0: eis.freq,
                 1: np.real(eis.z_exp),
@@ -711,6 +716,11 @@ class ModDrtBatch(QWidget):
             shown = "；".join(skipped[:5])
             more = f" 等 {len(skipped)} 个" if len(skipped) > 5 else ""
             self.log_ready.emit(f"⚠️ EIS 叠加视图跳过 {len(skipped)} 个文件: {shown}{more}")
+        if read_notes:
+            shown_notes = "；".join(read_notes[:3])
+            more_notes = f" 等 {len(read_notes)} 条" if len(read_notes) > 3 else ""
+            self.log_ready.emit(
+                f"ℹ️ EIS 读取说明（点变少的常见来源）: {shown_notes}{more_notes}")
         return curves, skipped
 
     def _render_current_view(self):
@@ -772,11 +782,12 @@ class ModDrtBatch(QWidget):
                         mask = np.isfinite(z_real) & np.isfinite(z_imag)
                         if mask.sum() < 2:
                             continue
-                        step = max(1, int(mask.sum() // 12))
                         y_shift = idx * offset_step
+                        # 每个频点都画标记（用户明确要求：不要把点稀疏化）。
+                        # 之前用 markevery=step 每 ~12 点才标一个，看起来像"点被删了"。
                         self.ax.plot(z_real[mask], z_imag[mask] + y_shift, '-',
-                                     marker='o', markersize=2.2, markevery=step,
-                                     linewidth=1.4, alpha=0.85,
+                                     marker='o', markersize=2.4,
+                                     linewidth=1.2, alpha=0.85,
                                      color=colour_map(idx / max(1, total_lines - 1)))
                         drawn += 1
                     except Exception:
