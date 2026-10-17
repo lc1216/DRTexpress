@@ -3,7 +3,8 @@ import numpy as np
 from PyQt6.QtWidgets import (QWidget, QGridLayout, QPushButton, QComboBox, 
                              QCheckBox, QLabel, QTextEdit, QHBoxLayout, 
                              QVBoxLayout, QGroupBox, QSpinBox, QDoubleSpinBox, 
-                             QLineEdit, QAbstractSpinBox, QInputDialog, QMessageBox)
+                             QLineEdit, QAbstractSpinBox, QInputDialog, QMessageBox,
+                             QDialog, QDialogButtonBox)
 from PyQt6.QtCore import pyqtSignal, Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
@@ -115,7 +116,6 @@ class ControlPanel(QWidget):
         hb_trim2.addWidget(self.spin_f_max)
         hb_trim2.addStretch(1)
         lay_trim.addLayout(hb_trim2)
-        lay_trim.addLayout(hb_trim)
 
         self.btn_apply_trim = QPushButton("✂️ Apply Frequency Trimming")
         self.btn_apply_trim.setStyleSheet("background-color: #ECEFF4; color: #2E3440; font-weight: bold;")
@@ -131,20 +131,29 @@ class ControlPanel(QWidget):
         grid.setVerticalSpacing(6)
 
         row = 0
-        hb_lc = QHBoxLayout()
-        hb_lc.setContentsMargins(0, 0, 0, 0)
-        hb_lc.setSpacing(10)
-        self.cb_L0 = QCheckBox("Fit Inductance (L0)"); self.cb_L0.setChecked(False)
-        self.cb_C0 = QCheckBox("Fit Capacitance (C0)"); self.cb_C0.setChecked(False)
-        hb_lc.addWidget(self.cb_L0); hb_lc.addWidget(self.cb_C0)
-        grid.addLayout(hb_lc, row, 0, 1, 2); row += 1
+        # 三个"拟合哪些元件"的开关合并成一个按钮 + 弹窗：
+        # 一行三个复选框会把左栏挤满（控件区宽度问题），而它们用得没那么频繁。
+        self.btn_fit_elements = QPushButton("🧩 Fit: none")   # 初始未勾选任何元件
+        self.btn_fit_elements.setToolTip("选择要拟合的寄生/扩散元件：L0 电感、C0 电容、FLW 扩散")
+        self.btn_fit_elements.clicked.connect(self._open_fit_elements)
+        grid.addWidget(self.btn_fit_elements, row, 0, 1, 2); row += 1
 
-        # 显式有限层扩散（FLW）模型：单谱与批量共用同一开关，避免两边默认值分叉
-        self.cb_diff = QCheckBox("Fit Diffusion (FLW)")
-        self.cb_diff.setToolTip("Fit finite-length Warburg diffusion element")
-        self.cb_diff.setChecked(False)
+        self._fit_dialog = QDialog(self)
+        self._fit_dialog.setWindowTitle("Fit Elements")
+        lay_fit = QVBoxLayout(self._fit_dialog)
+        self.cb_L0 = QCheckBox("Fit Inductance (L0)")
+        self.cb_C0 = QCheckBox("Fit Capacitance (C0)")
+        self.cb_diff = QCheckBox("Fit Diffusion (Finite-Length Warburg)")
         self.cb_diff.setToolTip("勾选后加入显式有限层 Warburg 基底；该开关会写进导出的模板并被批量模块继承")
-        grid.addWidget(self.cb_diff, row, 0, 1, 2); row += 1
+        for box in (self.cb_L0, self.cb_C0, self.cb_diff):
+            lay_fit.addWidget(box)
+            box.toggled.connect(self._refresh_fit_elements_button)
+        lay_fit.addWidget(QLabel("L0 拟合串联电感、C0 拟合串联电容、FLW 拟合有限层扩散；"
+                                 "三者都会写进导出模板并被批量模块继承。"))
+        buttons_fit = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons_fit.rejected.connect(self._fit_dialog.reject)
+        buttons_fit.clicked.connect(lambda _: self._fit_dialog.accept())
+        lay_fit.addWidget(buttons_fit)
 
         grid.addWidget(QLabel("<b>Global Mode:</b>"), row, 0)
         self.dd_mode = QComboBox(); self.dd_mode.addItems(['Standard DRT', 'Bayesian DRT'])
@@ -230,35 +239,44 @@ class ControlPanel(QWidget):
         hb_grid.addWidget(self.spin_tau_ext)
         grid.addLayout(hb_grid, row, 0, 1, 2); row += 1
         
-        lbl_axis = QLabel("------ Plot Display Range ------")
-        lbl_axis.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_axis.setStyleSheet("color: gray;")
-        grid.addWidget(lbl_axis, row, 0, 1, 2); row += 1
+        # 横纵轴范围也合并成一个按钮 + 弹窗（同样是左栏宽度与使用频率的考虑）
+        self.btn_axes = QPushButton("📐 Axes: auto")
+        self.btn_axes.setToolTip("设置绘图范围：横轴 log10 范围与纵轴范围")
+        self.btn_axes.clicked.connect(self._open_axes)
+        grid.addWidget(self.btn_axes, row, 0, 1, 2); row += 1
 
+        self._axes_dialog = QDialog(self)
+        self._axes_dialog.setWindowTitle("Plot Display Range")
+        lay_axes = QVBoxLayout(self._axes_dialog)
         self.cb_manual_axis = QCheckBox("Enable Manual Axes")
-        grid.addWidget(self.cb_manual_axis, row, 0, 1, 2); row += 1
+        lay_axes.addWidget(self.cb_manual_axis)
 
         self.wg_axes = QWidget()
         grid_ax = QGridLayout(self.wg_axes)
         grid_ax.setContentsMargins(0, 0, 0, 0)
         grid_ax.setSpacing(4)
-        
+
         grid_ax.addWidget(QLabel("X(Log):"), 0, 0)
-        self.spin_x_min = QDoubleSpinBox(); self.spin_x_min.setRange(-15, 15); self.spin_x_min.setValue(-5); self.spin_x_min.setMaximumWidth(55)
-        self.spin_x_max = QDoubleSpinBox(); self.spin_x_max.setRange(-15, 15); self.spin_x_max.setValue(2); self.spin_x_max.setMaximumWidth(55)
+        self.spin_x_min = QDoubleSpinBox(); self.spin_x_min.setRange(-15, 15); self.spin_x_min.setValue(-5); self.spin_x_min.setMaximumWidth(70)
+        self.spin_x_max = QDoubleSpinBox(); self.spin_x_max.setRange(-15, 15); self.spin_x_max.setValue(2); self.spin_x_max.setMaximumWidth(70)
         grid_ax.addWidget(self.spin_x_min, 0, 1)
         grid_ax.addWidget(QLabel("~"), 0, 2)
         grid_ax.addWidget(self.spin_x_max, 0, 3)
 
         grid_ax.addWidget(QLabel("Y Range:"), 1, 0)
-        self.spin_y_min = QDoubleSpinBox(); self.spin_y_min.setRange(-1000, 1000); self.spin_y_min.setValue(0); self.spin_y_min.setMaximumWidth(55)
-        self.spin_y_max = QDoubleSpinBox(); self.spin_y_max.setRange(-1000, 1000); self.spin_y_max.setValue(50); self.spin_y_max.setMaximumWidth(55)
+        self.spin_y_min = QDoubleSpinBox(); self.spin_y_min.setRange(-1000, 1000); self.spin_y_min.setValue(0); self.spin_y_min.setMaximumWidth(70)
+        self.spin_y_max = QDoubleSpinBox(); self.spin_y_max.setRange(-1000, 1000); self.spin_y_max.setValue(50); self.spin_y_max.setMaximumWidth(70)
         grid_ax.addWidget(self.spin_y_min, 1, 1)
         grid_ax.addWidget(QLabel("~"), 1, 2)
         grid_ax.addWidget(self.spin_y_max, 1, 3)
-        
-        grid.addWidget(self.wg_axes, row, 0, 1, 2); row += 1
-        self.wg_axes.setEnabled(False) 
+
+        lay_axes.addWidget(self.wg_axes)
+        lay_axes.addWidget(QLabel("横轴按 log10 取值（例如 -5 表示 1e-5），纵轴为线性范围。"))
+        buttons_axes = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons_axes.rejected.connect(self._axes_dialog.reject)
+        buttons_axes.clicked.connect(lambda _: self._axes_dialog.accept())
+        lay_axes.addWidget(buttons_axes)
+        self.wg_axes.setEnabled(False)
 
         grid.addWidget(QLabel("<b>Confidence Interval:</b>"), row, 0)
         self.dd_ci = QComboBox() 
@@ -387,6 +405,9 @@ class ControlPanel(QWidget):
         
         self.cb_manual_axis.toggled.connect(self.wg_axes.setEnabled)
         self.cb_manual_axis.toggled.connect(self.axis_update_requested.emit)
+        self.cb_manual_axis.toggled.connect(self._refresh_axes_button)
+        for _spin in (self.spin_x_min, self.spin_x_max, self.spin_y_min, self.spin_y_max):
+            _spin.valueChanged.connect(self._refresh_axes_button)
         self.spin_x_min.valueChanged.connect(self.axis_update_requested.emit)
         self.spin_x_max.valueChanged.connect(self.axis_update_requested.emit)
         self.spin_y_min.valueChanged.connect(self.axis_update_requested.emit)
@@ -474,6 +495,28 @@ class ControlPanel(QWidget):
         "basis_type", "rbf_shape", "rbf_val", "use_gcv", "lam_manual", "density", "tau_ext",
         "f_min", "f_max", "ci_method", "peak_model", "peak_n_selection", "noise_model", "huber_k",
     )
+
+    def _refresh_fit_elements_button(self, *_):
+        chosen = [name for name, box in (("L0", self.cb_L0), ("C0", self.cb_C0),
+                                         ("FLW", self.cb_diff)) if box.isChecked()]
+        self.btn_fit_elements.setText("🧩 Fit: " + (", ".join(chosen) if chosen else "none"))
+
+    def _open_fit_elements(self):
+        self._refresh_fit_elements_button()
+        self._fit_dialog.exec()
+
+    def _refresh_axes_button(self, *_):
+        if self.cb_manual_axis.isChecked():
+            self.btn_axes.setText(
+                f"📐 Axes: X {self.spin_x_min.value():g}…{self.spin_x_max.value():g}, "
+                f"Y {self.spin_y_min.value():g}…{self.spin_y_max.value():g}"
+            )
+        else:
+            self.btn_axes.setText("📐 Axes: auto")
+
+    def _open_axes(self):
+        self._refresh_axes_button()
+        self._axes_dialog.exec()
 
     def _reload_presets(self):
         """重建预设下拉项（内置 + 用户名，同名以用户为准）。"""

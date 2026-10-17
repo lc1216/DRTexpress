@@ -1,5 +1,6 @@
 # core/math_engine.py
 import logging
+import warnings
 
 import numpy as np
 import scipy.sparse as sp
@@ -98,7 +99,15 @@ def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C, use_diff=False, tau_d
     if use_diff:
         s = np.sqrt(1j * omega * tau_diff)
         s_safe = np.where(np.abs(s) < 1e-8, 1e-8, s)
-        z_flw = np.tanh(s_safe) / s_safe
+        # tanh(s)/s 在 |Re s| 很大时会让 exp 溢出（实测 RuntimeWarning: overflow in tanh）。
+        # 按解析极限分支，既避免溢出又与公式等价：s→0 用 1−s²/3；Re s 大用 1/s；其余直算。
+        z_flw = np.empty_like(s_safe, dtype=complex)
+        tiny = np.abs(s_safe) < 1e-6
+        huge = np.real(s_safe) > 20.0
+        middle = ~(tiny | huge)
+        z_flw[tiny] = 1.0 - s_safe[tiny] ** 2 / 3.0
+        z_flw[huge] = 1.0 / s_safe[huge]
+        z_flw[middle] = np.tanh(s_safe[middle]) / s_safe[middle]
         A_re_base = np.column_stack([A_re_base, np.real(z_flw)])
         A_im_base = np.column_stack([A_im_base, np.imag(z_flw)])
         scales.append(1.0)
@@ -172,11 +181,18 @@ def _osqp_solution(P, f):
     inv_scale = 1.0 / scale
     P_scaled = P * np.outer(inv_scale, inv_scale)
     try:
-        y = solve_qp(
-            P=sp.csc_matrix(P_scaled), q=f * inv_scale,
-            G=None, h=None, A=None, b=None, lb=np.zeros(n),
-            solver="osqp", eps_abs=1e-9, eps_rel=1e-9, max_iter=100000,
-        )
+        # qpsolvers 内部调用 osqp 时没传 raise_error，于是每次求解都刷两行
+        # PendingDeprecationWarning。与我们无关，而且我们已经自己检查 result.info，
+        # 所以在这一处调用内抑制它，保持控制台干净。
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", category=PendingDeprecationWarning, module="osqp"
+            )
+            y = solve_qp(
+                P=sp.csc_matrix(P_scaled), q=f * inv_scale,
+                G=None, h=None, A=None, b=None, lb=np.zeros(n),
+                solver="osqp", eps_abs=1e-9, eps_rel=1e-9, max_iter=100000,
+            )
     except Exception:
         return None
     if y is None:
@@ -220,15 +236,27 @@ def _nnls_via_augmented_design(A, b, penalty, lam, f, n_base=0, ridge=1e-7):
     return x_opt
 
 
+_WARNED_NON_NEGATIVE = False
+
+
 def _clip_non_negative(x, tol=1e-9):
-    """把求解器容差造成的微小负值截断为 0，并记录一次告警。"""
+    """把求解器容差造成的微小负值截断为 0。
+
+    只对**显著**负值告警（相对该向量的量级 > 1e-4），并且每个进程只报一次 ——
+    之前对每个反演都打印一行 min=-1e-8 级别的提示，把控制台刷得没法看，
+    而那些值本来就在求解器容差内、截断是完全正常的。
+    """
+    global _WARNED_NON_NEGATIVE
     if x.size == 0:
         return x
     min_val = float(np.min(x))
-    if min_val < -tol:
+    scale = max(float(np.max(np.abs(x))), 1e-300)
+    significant = min_val < -max(tol, 1e-4 * scale)
+    if significant and not _WARNED_NON_NEGATIVE:
+        _WARNED_NON_NEGATIVE = True
         _LOGGER.warning(
-            "二次规划结果含负值 (min=%.3e)，已按非负约束截断为 0；"
-            "如需精确定位请检查数据频段与正则化强度。", min_val
+            "二次规划结果含显著负值 (min=%.3e，量级 %.3e)，已按非负约束截断为 0；"
+            "这通常意味着频段/正则化让问题变得病态，值得检查。", min_val, scale
         )
     return np.maximum(x, 0.0)
 

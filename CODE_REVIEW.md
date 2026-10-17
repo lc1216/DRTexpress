@@ -1972,3 +1972,90 @@ B 组做完后，全量回归的耗时从阶段四结束时的 **3:39** 涨到 *
 ---
 
 *DCT 概念纠正报告完。感谢指出 —— 这条纠正比我自己那版"能画出来"的实现重要得多。*
+
+---
+
+# 30. 两组控件收进弹窗 + 三个控制台输出问题
+
+## 30.1 界面：两组控件 → 两个按钮 + 弹窗
+
+用户要求把两组控件"设置成两个控件，点击就跳出参数设置窗口"，实际交付：
+
+| 按钮 | 弹窗里的东西 |
+|---|---|
+| `🧩 Fit: …` | `Fit Inductance (L0)`、`Fit Capacitance (C0)`、`Fit Diffusion (FLW)` 三个复选框 |
+| `📐 Axes: …` | `Enable Manual Axes` + 横轴 log10 范围 + 纵轴范围四个数值框 |
+
+按钮文字实时反映状态（`Fit: L0, FLW` / `Fit: none`，`Axes: auto` / `Axes: X -6…3, Y 0…80`）。
+
+**实现上刻意保守**：控件对象本身（`cb_L0`/`cb_C0`/`cb_diff`/`cb_manual_axis`/`spin_x_min`…）
+只是**换了个父窗口**（放进 `QDialog`），属性名、信号连接、`get_config()`、
+`get_axis_config()`、`apply_config()` 全部没动 —— 所以预设、模板往返、
+批量继承这些既有行为一行都不用改。信号不依赖父子关系，`cb_manual_axis.toggled`
+仍然照旧启用/禁用数值框。
+
+**顺带的好处**：这两组控件是左栏宽度需求的主要来源之一。收进弹窗后单谱面板的
+最小宽度从 **529 px 降到 495 px**（默认视口即可完整显示，不再需要横向滚动）。
+
+## 30.2 控制台：`QLayout::addChildLayout: layout already has a parent`
+
+**这是我自己上一次修布局时留下的回归**：为了不让频段那一行 4 个控件撑宽面板，
+我把 `fMin`/`fMax` 拆成两行、新建了 `hb_trim` 与 `hb_trim2`，
+但**没有删掉原来末尾那句 `lay_trim.addLayout(hb_trim)`** —— 于是同一个 `QHBoxLayout`
+被加进同一个父布局两次，Qt 每次启动都打印这条警告。
+
+修复：删掉重复的那句。
+
+**测试上的一个坑值得记下**：我第一版想用"父布局里没有重复的子布局"来检测，
+结果测试**通过**了 —— 因为 Qt 第二次 `addLayout` 会把布局**转移**父级，项表里看不出重复。
+真正有效的做法是装一个 Qt 消息处理器，直接捕获 Qt 自己打印的这条消息：
+
+```python
+previous = qInstallMessageHandler(collector)
+try: ControlPanel()
+finally: qInstallMessageHandler(previous)
+assert not [m for m in messages if "already has a parent" in m]
+```
+
+这条测试现在是红的→绿的证据（改之前能稳定复现那句警告）。
+
+## 30.3 控制台：`二次规划结果含负值 (min=-4.09e-08)，已按非负约束截断为 0`
+
+**根因**：`_clip_non_negative(x, tol=1e-9)` 只要 `min(x) < -1e-9` 就告警，
+而求解器容差内的负值本来就在 1e-8~1e-7 量级 —— 于是**每一次反演都刷一行**，
+批量 100 条就是 100 行，控制台没法看。
+
+**修复**：判定改为**相对量级**（`|min| > max(1e-9, 1e-4·max|x|)` 才算显著），
+并且每个进程只报一次。真正的病态问题（显著负值）仍然会告警，但不再重复刷屏。
+
+## 30.4 控制台：`RuntimeWarning: overflow encountered in tanh`（`math_engine.py:101`）
+
+**根因**：有限层 Warburg 核 `tanh(s)/s`（`s = sqrt(jωτ_D)`）只给 `|s|→0` 做了护栏，
+没处理 `|Re s|` 很大——`tanh` 内部 `exp(2Re s)` 溢出。
+
+**修复**：按**解析极限**分支，既消除溢出又与公式等价：
+
+* `|s| < 1e-6`：`1 − s²/3`（`tanh(s)/s` 的展开）
+* `Re s > 20`：`1/s`（`tanh(s) → 1`）
+* 其余：直接算 `tanh(s)/s`
+
+测试同时钉住两条极限分支的数值（大 `|s|` 时与 `1/s` 相对误差 < 1e-6；
+小 `|s|` 时与 `1−s²/3` 相对误差 < 1e-4），确保"平稳"不是靠掩盖错误换来的。
+
+## 30.5 顺带：osqp 的 `PendingDeprecationWarning`
+
+每次求解会刷两行
+`PendingDeprecationWarning: The default value of raise_error will change to True`。
+这是 `qpsolvers` 调 `osqp` 时没传 `raise_error` 造成的，与我们无关；
+我们在调用点用 `warnings.catch_warnings()` 精确抑制它（并且本来就会自己检查
+`result.info`），控制台因此彻底干净。也加了测试防止它再冒出来。
+
+## 30.6 验收
+
+先写测试再修：`tests/test_ui_dialogs.py` 11 项（5 个控制台问题 + 6 个界面），
+初次运行 **7 红**（重复布局那条一开始因检测方式不对而误绿，改写后精确复现警告），
+修复后 **11 绿**。相关既有套件 68 项复跑通过；全量 **375 → 386 项**通过。
+
+---
+
+*本轮报告完。*
