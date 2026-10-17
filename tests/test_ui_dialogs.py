@@ -204,3 +204,37 @@ def test_qp_solve_does_not_emit_third_party_deprecation_noise():
 
     noise = [str(item.message) for item in caught if "raise_error" in str(item.message)]
     assert not noise, noise
+
+
+def test_axis_labels_and_titles_stay_inside_the_canvas(qapp):
+    """纵轴标签/标题被画布边缘裁掉过一次（固定 left=0.08 装不下 Capacitance (F)）。"""
+    from core.models import DRTDataState
+    from modules.components import PlotPanel
+
+    f = np.logspace(5, -1.1, 60)
+    w = 2.0 * np.pi * f
+    z = 4.5 + 1.0 / (1.0 / 55 + 1j * w * 2e-5) + 1.0 / (1j * w * 1.1e-4)
+    state = DRTDataState()
+    state.freq = f
+    state.Z_exp = z
+    state.tau_vec = np.logspace(-6, 2, 80)
+    state.gamma = np.exp(-0.5 * ((np.log(state.tau_vec) + 3.0) / 0.5) ** 2)
+
+    panel = PlotPanel()
+    panel.resize(1000, 760)
+    panel.show()
+
+    views = [panel.dd_view.itemText(i) for i in range(panel.dd_view.count())]
+    offenders = []
+    for view in views:
+        panel.update_plot(state, view)
+        panel.canvas.draw()
+        ylabel = panel.ax.yaxis.label.get_window_extent()
+        if view in ("Nyquist Plot (EIS Data)",):
+            continue          # 该视图的纵轴是 -Z''，标签同样适用，但数据太窄时不画
+        if ylabel.x0 < 0:
+            offenders.append((view, round(float(ylabel.x0), 2)))
+        title = panel.ax.title.get_window_extent()
+        if title.width > 0 and (title.x0 < 0 or title.x1 > panel.canvas.width()):
+            offenders.append((view + " (title)", round(float(title.x0), 2)))
+    assert not offenders, offenders

@@ -80,6 +80,7 @@ def summary_row(result, filename, sequence: int, area_cm2: float = 0.0, stabilit
         row["C_DCT_Inf_F"] = dct.C_inf
         row["Y_inf_S"] = dct.Y_inf
         row["C_DCT_R2"] = dct.r2
+        # 稳定性只放在界面里（批量里每条谱要多解 2 次，成本×3）
         for order, peak in enumerate(dct.peak_capacitances(), start=1):
             row[f"C_DCT_Peak_{order}_F"] = peak["capacitance"]
             row[f"Tau_C_DCT_Peak_{order}_s"] = peak["tau"]

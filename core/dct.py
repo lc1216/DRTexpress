@@ -205,3 +205,54 @@ def _penalty_matrix(n_base: int, n_tau: int, deriv_order: int = 2) -> np.ndarray
     block[-1, -1] += 1e-3
     penalty[n_base:, n_base:] = block
     return penalty
+
+
+@dataclass
+class DCTStability:
+    """DCT 的稳定性：把正则强度放大/缩小若干倍，看结论是否还站得住。
+
+    判据（与 DRT 那边的稳健性评估同一思路）：总电容的相对变化 ≤ 15%，
+    且峰数变化 ≤ 1 个。两者都满足才算 stable —— 否则"梳状尖峰"很可能只是
+    病态反演的伪影，形状不可信（但积分值可能仍可用）。
+    """
+
+    c_total_rel_spread: float
+    n_peaks_min: int
+    n_peaks_max: int
+    lam_base: float
+    lam_factors: tuple
+    stable: bool
+    details: list
+
+    def summary_text(self) -> str:
+        mark = "stable" if self.stable else "UNSTABLE"
+        # 图里用 ASCII：matplotlib 默认字体没有中文/特殊符号，且标题过长会被裁
+        return (f"Stability: {mark} (C_total spread +/-{100.0 * self.c_total_rel_spread:.1f}%, "
+                f"peaks {self.n_peaks_min}..{self.n_peaks_max})")
+
+
+def assess_dct_stability(freq, z_exp, factors=(0.3, 3.0), *, density: int = DEFAULT_DENSITY,
+                         tau_ext: float = DEFAULT_TAU_EXT,
+                         c_total_tolerance: float = 0.15) -> DCTStability:
+    """在 λ×factors 上重算 DCT，判断积分值与峰数是否稳定。"""
+    base = dct_inversion(freq, z_exp, density=density, tau_ext=tau_ext)
+    totals = [base.C_total]
+    peaks = [len(base.peak_capacitances())]
+    details = [{"factor": 1.0, "C_total": base.C_total, "n_peaks": peaks[0], "lam": base.lam}]
+    for factor in factors:
+        variant = dct_inversion(freq, z_exp, density=density, tau_ext=tau_ext,
+                                use_gcv=False, lam_manual=base.lam / float(factor))
+        totals.append(variant.C_total)
+        peaks.append(len(variant.peak_capacitances()))
+        details.append({"factor": 1.0 / float(factor), "C_total": variant.C_total,
+                        "n_peaks": peaks[-1], "lam": variant.lam})
+
+    typical = max(abs(value) for value in totals) or 1.0
+    spread = (max(totals) - min(totals)) / typical
+    stable = spread <= c_total_tolerance and (max(peaks) - min(peaks)) <= 1
+    return DCTStability(
+        c_total_rel_spread=float(spread), n_peaks_min=int(min(peaks)),
+        n_peaks_max=int(max(peaks)), lam_base=float(base.lam),
+        lam_factors=tuple(float(f) for f in factors), stable=bool(stable),
+        details=details,
+    )

@@ -226,3 +226,38 @@ def test_summary_row_carries_dct_columns():
     assert "Y_inf_S" in row and "C_DCT_Inf_F" in row
     # 独立交叉检验：复电容谱给出的低频电容应当与 DCT 总电容同量级
     assert row["C_LF_F"] == pytest.approx(row["C_DCT_Total_F"], rel=0.5)
+
+
+
+# ------------------------------------------------------------ 稳定性（λ 敏感性）
+def test_stability_reports_stable_for_a_clean_discrete_system():
+    from core.dct import assess_dct_stability
+
+    f, z, capacitance = _series_rc()
+    stability = assess_dct_stability(f, z)
+
+    assert stability.stable is True, stability.summary_text()
+    assert stability.c_total_rel_spread < 0.15
+    assert stability.n_peaks_min == stability.n_peaks_max
+    assert len(stability.details) == 3          # 基准 + 两个变体
+    assert "stable" in stability.summary_text()
+
+
+def test_stability_summary_text_flags_instability():
+    from core.dct import DCTStability
+
+    fake = DCTStability(c_total_rel_spread=0.40, n_peaks_min=2, n_peaks_max=6,
+                        lam_base=1e-6, lam_factors=(0.3, 3.0), stable=False, details=[])
+    text = fake.summary_text()
+    assert "UNSTABLE" in text and "40.0%" in text and "2..6" in text
+
+
+def test_stability_is_deterministic():
+    from core.dct import assess_dct_stability
+
+    f, z, _ = _series_rc()
+    first = assess_dct_stability(f, z)
+    second = assess_dct_stability(f, z)
+
+    assert first.c_total_rel_spread == second.c_total_rel_spread
+    assert first.n_peaks_min == second.n_peaks_min

@@ -1,4 +1,6 @@
 # modules/components.py
+import warnings
+
 import numpy as np
 from PyQt6.QtWidgets import (QWidget, QGridLayout, QPushButton, QComboBox, 
                              QCheckBox, QLabel, QTextEdit, QHBoxLayout, 
@@ -1019,6 +1021,15 @@ class PlotPanel(QWidget):
             self.ax.set_xlim(10**axis_cfg['x_min'], 10**axis_cfg['x_max'])
             self.ax.set_ylim(axis_cfg['y_min'], axis_cfg['y_max'])
 
+        # 固定 8% 左边距装不下 "Capacitance (F)" 这类长纵轴标签（刻度也宽，如 0.0004），
+        # 标签会被推到画布外裁掉（实测 x0 = -35.7 px）。改成按实际内容留边。
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                self.fig.tight_layout(pad=0.6)
+        except Exception:
+            pass
+
         self.canvas.draw()
 
     def _render_capacitance_view(self, data_state):
@@ -1055,7 +1066,7 @@ class PlotPanel(QWidget):
         注意与"电容谱（C'/C''）"的区别：那条曲线是直接从 Z 换算的电容谱，
         **不是**反演出来的分布。
         """
-        from core.dct import dct_inversion
+        from core.dct import assess_dct_stability, dct_inversion
 
         freq = getattr(data_state, "freq", None)
         z_exp = getattr(data_state, "Z_exp", None)
@@ -1087,11 +1098,22 @@ class PlotPanel(QWidget):
         self.ax.set_xlabel("$\\tau = 1/(2\\pi f)$ (s)", fontweight='bold')
         self.ax.set_ylabel("Capacitance (F)", fontweight='bold')
         self.ax.axhline(0.0, color='gray', linewidth=0.8, alpha=0.5)
-        self.ax.set_title(
-            f"DCT: C_total={result.C_total:.4g} F, C_inf={result.C_inf:.3g} F, "
-            f"Y_inf={result.Y_inf:.3g} S, R2={result.r2:.4f}",
-            fontsize=10,
-        )
+        # 实测频带对应的 τ 范围：带外是外推，形状不可信
+        tau_hi = 1.0 / (2.0 * np.pi * float(np.min(freq)))
+        tau_lo = 1.0 / (2.0 * np.pi * float(np.max(freq)))
+        self.ax.axvspan(tau_lo, tau_hi, color='#0072BD', alpha=0.06, label="measured τ band")
+
+        # 稳定性：正则强度放大/缩小 3 倍后，积分值与峰数是否还挺得住
+        stability = None
+        try:
+            stability = assess_dct_stability(np.asarray(freq), np.asarray(z_exp), density=20)
+        except Exception:
+            stability = None
+        # 两行标题：一行放不下会被画布边缘裁掉（实测过）
+        line1 = (f"DCT: C_total={result.C_total:.4g} F, C_inf={result.C_inf:.3g} F, "
+                 f"Y_inf={result.Y_inf:.3g} S, R2={result.r2:.4f}")
+        line2 = stability.summary_text() if stability is not None else ""
+        self.ax.set_title(line1 + ("\n" + line2 if line2 else ""), fontsize=9.5)
         self.ax.legend(loc='best')
 
     def _render_peak_deconv_view(self):
