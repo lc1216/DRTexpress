@@ -480,14 +480,24 @@ class ModDrtBatch(QWidget):
         self.dd_cmap.currentIndexChanged.connect(self._render_current_view)
         grid_ctrl.addWidget(self.dd_cmap, 0, 5)
         
-        grid_ctrl.addWidget(QLabel("<b>Ratio (H:W):</b>"), 1, 0)
+        self.cb_equal_aspect = QCheckBox("等比例坐标 (Equal aspect)")
+        self.cb_equal_aspect.setChecked(True)
+        self.cb_equal_aspect.setToolTip(
+            "勾选后横纵轴按同一物理比例绘制（Nyquist 弧不会被竖向拉长）；"
+            "取消勾选则用下面的 Ratio (H:W) 决定画框形状。"
+        )
+        self.cb_equal_aspect.stateChanged.connect(self._render_current_view)
+        grid_ctrl.addWidget(self.cb_equal_aspect, 1, 1)
+
+        grid_ctrl.addWidget(QLabel("<b>Ratio (H:W):</b>"), 1, 2)
         hb_aspect = QHBoxLayout()
         self.spin_aspect_h = QDoubleSpinBox(); self.spin_aspect_h.setRange(0.1, 10.0); self.spin_aspect_h.setValue(3.0); self.spin_aspect_h.setSingleStep(0.5); self.spin_aspect_h.setDecimals(1)
         self.spin_aspect_w = QDoubleSpinBox(); self.spin_aspect_w.setRange(0.1, 10.0); self.spin_aspect_w.setValue(4.0); self.spin_aspect_w.setSingleStep(0.5); self.spin_aspect_w.setDecimals(1)
         self.spin_aspect_h.valueChanged.connect(self._render_current_view)
         self.spin_aspect_w.valueChanged.connect(self._render_current_view)
         hb_aspect.addWidget(self.spin_aspect_h); hb_aspect.addWidget(QLabel(":")); hb_aspect.addWidget(self.spin_aspect_w)
-        grid_ctrl.addLayout(hb_aspect, 1, 1)
+        # Ratio 控件与上面的标签同列（标签在 1,2，控件横跨 1,3）
+        grid_ctrl.addLayout(hb_aspect, 1, 3)
         
         right_layout.addLayout(grid_ctrl)
         
@@ -522,6 +532,16 @@ class ModDrtBatch(QWidget):
         
         h_val = self.spin_aspect_h.value()
         w_val = self.spin_aspect_w.value()
+        equal_aspect = bool(getattr(self, "cb_equal_aspect", None) is not None
+                            and self.cb_equal_aspect.isChecked())
+
+        if not is_3d and equal_aspect and ax.get_xscale() == "linear" \
+                and ax.get_yscale() == "linear":
+            # 关键：等比例让 1 Ω 在横纵方向一样长，Nyquist 弧才不会被竖向拉长。
+            # 之前只用 Ratio(H:W) 定画框：数据 x 跨 4000、y 跨 1400 而画框 3:4 时，
+            # 纵向放大倍率约 2.1 倍 —— 用户看到的就是"每条线在纵轴明显拉得更开"。
+            ax.set_aspect('equal', adjustable='box')
+            return
         if w_val > 0:
             if is_3d:
                 ax.set_box_aspect((w_val, w_val * 0.75, h_val))
