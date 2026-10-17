@@ -71,7 +71,7 @@ _DERIV_ORDERS = ("1st-order", "2nd-order")
 _BASIS_TYPES = ("Gaussian", "C4 Matern", "C2 Matern", "B-Splines", "Piecewise Linear")
 _RBF_SHAPES = ("FWHM Coefficient", "Shape Factor")
 _MODES = ("Standard DRT", "Bayesian DRT")
-_PEAK_MODELS = ("Pseudo-Voigt", "ZARC (Cole-Cole)")
+_PEAK_MODELS = ("Pseudo-Voigt", "ZARC (Cole-Cole)", "Cole-Davidson (CD)")
 _PEAK_N_SELECTION = ("Manual", "Auto (BIC)")
 _NOISE_MODELS = ("Gaussian", "Huber (robust)")
 

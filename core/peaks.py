@@ -4,7 +4,7 @@
 设计要点：**默认仍是经验伪 Voigt**，物理核（ZARC / Cole-Cole）是**可选**项，
 两者共用同一套拟合、面积、误差与峰数选择逻辑，调用方只换一个模型名。
 
-    PEAK_MODELS = ("Pseudo-Voigt", "ZARC (Cole-Cole)")
+    PEAK_MODELS = ("Pseudo-Voigt", "ZARC (Cole-Cole)", "Cole-Davidson (CD)")
 
 ZARC 峰形（已用 DRT 积分反算阻抗验证，相对偏差 ~1e-12，且 ∫γ dlnτ = R）：
 
@@ -12,6 +12,24 @@ ZARC 峰形（已用 DRT 积分反算阻抗验证，相对偏差 ~1e-12，且 �
     γ(ln τ) = (R / 2π) · sin(απ) / ( cosh(α·(ln τ − ln τ₀)) + cos(απ) )
 
 注意 α 上限钳到 0.999：α = 1 时 ZARC 退化为 Debye（δ 峰），公式在该点为 0/0。
+
+Cole-Davidson 峰形（**不对称**，物理合法：仍是 Debye 分布的非负叠加）：
+
+    Z(ω) = R / (1 + jωτ₀)^β
+    γ(ln τ) = (R/π) · sin(βπ) · (τ/(τ₀−τ))^β        (τ < τ₀，τ ≥ τ₀ 处为 0)
+
+它的 γ 在 τ → τ₀ 处有 **1/(τ₀−τ)^β 的可积发散**（∫γ dlnτ 仍严格等于 R，
+因为 CDF = I_{τ/τ₀}(β, 1−β) 是正则化不完全 Beta 函数）。
+因此本模块**不直接用该密度**，而用**格子平均**：
+
+    ⟨γ⟩_i = R · [ I_{u_{i+1}}(β,1−β) − I_{u_{i−1}}(β,1−β) ] / Δln τ
+
+这样既没有发散（曲线是有限的、类似被平滑后的实测峰形），面积又**精确等于 R**，
+与"离散 DRT 本身就是格子平均密度"的含义一致。
+
+实测可恢复性（合成 Z(ω)=R/(1+jωτ₀)^β → 本仓库反演 → 用 CD 拟合，τ₀=0.1 s）：
+β 真值 0.50/0.70/0.90 → 拟合 0.542/0.677/0.913（偏差 1~8%）；τ₀ 拟合 0.1054（系统偏高约 5%）；
+峰面积 0.997/0.9998/1.0000 —— **面积（=电阻）可靠，β/τ₀ 有可量化的系统偏差**。
 """
 
 from __future__ import annotations
@@ -21,10 +39,12 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.optimize import curve_fit
 
-PEAK_MODELS = ("Pseudo-Voigt", "ZARC (Cole-Cole)")
+PEAK_MODELS = ("Pseudo-Voigt", "ZARC (Cole-Cole)", "Cole-Davidson (CD)")
 DEFAULT_PEAK_MODEL = "Pseudo-Voigt"
 
 ALPHA_MAX = 0.999
+BETA_BOUNDS = (0.40, 0.95)   # 下限 0.4：更小的 β 分布会伸出网格（面积被截断，不可辨识）；
+                             # 上限 0.95：接近 Debye（δ 峰）
 SIGMA_BOUNDS = (0.05, 3.0)
 _TAU_WINDOW = 1.2  # 峰位在初值附近允许的搜索范围（ln τ 单位）
 
@@ -56,6 +76,39 @@ def zarc_peak(ln_tau, resistance, ln_tau0, alpha):
     return (resistance / (2.0 * np.pi)) * np.sin(alpha * np.pi) / denominator
 
 
+def cole_davidson_peak(ln_tau, resistance, ln_tau0, beta):
+    """Cole-Davidson 在 DRT 空间的**格子平均**峰形（有限值，面积精确等于 R）。
+
+    直接用密度 (R/π)sin(βπ)(τ/(τ₀−τ))^β 会在 τ=τ₀ 发散（可积），
+    朴素采样求和会给出天文数字（实测面积能到 1e6 量级）；
+    因此用 CDF 的差分算每格的平均密度：CDF(u) = I_u(β, 1−β)（正则化不完全 Beta）。
+    """
+    from scipy.special import betainc
+
+    ln_tau = np.asarray(ln_tau, dtype=float)
+    if ln_tau.size < 2:
+        raise ValueError("Cole-Davidson 峰形至少需要 2 个网格点")
+    beta = float(np.clip(beta, *BETA_BOUNDS))
+    d_ln = float(np.mean(np.diff(ln_tau)))
+    # 以给定点为格子中心，向外各推出半格，得到 size+1 个格子边界
+    edges = np.empty(ln_tau.size + 1)
+    edges[:-1] = ln_tau - 0.5 * d_ln
+    edges[-1] = ln_tau[-1] + 0.5 * d_ln
+    u_edges = np.exp(edges - float(ln_tau0))
+    u_edges = np.clip(u_edges, 0.0, 1.0)
+    cdf = np.where(u_edges >= 1.0, 1.0, betainc(beta, 1.0 - beta, u_edges))
+    return float(resistance) * np.diff(cdf) / d_ln
+
+
+def multi_cole_davidson(ln_tau, *params):
+    """多峰 Cole-Davidson 叠加模型：每峰 3 个自由度 [R, ln τ₀, β]。"""
+    y = np.zeros_like(ln_tau)
+    for i in range(0, len(params), 3):
+        resistance, ln_tau0, beta = params[i:i + 3]
+        y += cole_davidson_peak(ln_tau, resistance, ln_tau0, beta)
+    return y
+
+
 def multi_zarc(ln_tau, *params):
     """多峰 ZARC 叠加模型：每峰 3 个自由度 [R, ln τ₀, α]。"""
     y = np.zeros_like(ln_tau)
@@ -68,6 +121,8 @@ def multi_zarc(ln_tau, *params):
 def peak_curve(ln_tau, model, params) -> np.ndarray:
     if model == "ZARC (Cole-Cole)":
         return zarc_peak(ln_tau, params["R"], params["ln_tau0"], params["alpha"])
+    if model == "Cole-Davidson (CD)":
+        return cole_davidson_peak(ln_tau, params["R"], params["ln_tau0"], params["beta"])
     return pseudo_voigt_func(ln_tau, params["amp"], params["ln_tau"], params["sigma"], params["eta"])
 
 
@@ -80,7 +135,11 @@ def peak_area(ln_tau, model, params) -> float:
 PARAM_NAMES = {
     "Pseudo-Voigt": ("amp", "ln_tau", "sigma", "eta"),
     "ZARC (Cole-Cole)": ("R", "ln_tau0", "alpha"),
+    "Cole-Davidson (CD)": ("R", "ln_tau0", "beta"),
 }
+
+# 每个峰的自由度数目：伪 Voigt 4 个，物理核 3 个
+_PARAMS_PER_PEAK = {"Pseudo-Voigt": 4, "ZARC (Cole-Cole)": 3, "Cole-Davidson (CD)": 3}
 
 
 # ----------------------------------------------------------------- 拟合
@@ -120,10 +179,11 @@ class PeakFit:
         rows = []
         for component in self.components:
             params = component.params
-            if self.model == "ZARC (Cole-Cole)":
+            if self.model in ("ZARC (Cole-Cole)", "Cole-Davidson (CD)"):
                 height = float(np.max(component.curve))
+                shape_name = "alpha" if self.model == "ZARC (Cole-Cole)" else "beta"
                 rows.append([height, params["ln_tau0"], equivalent_sigma(self.x, component.curve),
-                             params["alpha"]])
+                             params[shape_name]])
             else:
                 rows.append([params["amp"], params["ln_tau"], params["sigma"], params["eta"]])
         return np.array(rows, dtype=float)
@@ -155,11 +215,58 @@ def _initial_params(x, y, model, init_taus, max_value):
             p0.extend([min(amp_init, max_value), mu, 0.8])
             lower.extend([0.0, mu - _TAU_WINDOW, 0.05])
             upper.extend([max(max_value * 2.5, 10.0), mu + _TAU_WINDOW, ALPHA_MAX])
+        elif model == "Cole-Davidson (CD)":
+            # CD 是格子平均后的不对称峰，峰高与 R 同量级（β→1 时趋于尖峰）
+            p0.extend([min(amp_init, max_value), mu, 0.7])
+            lower.extend([0.0, mu - _TAU_WINDOW, BETA_BOUNDS[0]])
+            upper.extend([max(max_value * 2.5, 10.0), mu + _TAU_WINDOW, BETA_BOUNDS[1]])
         else:
             p0.extend([amp_init, mu, 0.5, 0.25])
             lower.extend([0.0, mu - _TAU_WINDOW, SIGMA_BOUNDS[0], 0.0])
             upper.extend([max(max_value * 2.5, 10.0), mu + _TAU_WINDOW, SIGMA_BOUNDS[1], 1.0])
     return p0, lower, upper
+
+
+def _initial_candidates(x, y, model, init_taus, max_value):
+    """物理核（ZARC / CD）的初值候选集。
+
+    为什么需要多起点：这两个模型的峰形在参数端很"尖"（CD 在 τ₀ 处甚至可积发散到极限），
+    单个初值容易让 curve_fit 陷进局部极小 —— 实测 CD β=0.7 用单起点会拟合出
+    R=205（真值 100）、r²=0.88，而且用**模型自己生成的曲线**都拟合不回来。
+    做法：形状参数扫几个值，并额外提供"把 τ₀ 贴到最近的实测局部极大"的初值。
+    """
+    candidates = [_initial_params(x, y, model, init_taus, max_value)]
+    if model == "Pseudo-Voigt":
+        return candidates
+
+    if model == "ZARC (Cole-Cole)":
+        shape_values = (0.45, 0.65, 0.85, ALPHA_MAX)
+        slots = [0, 2]          # [R, ln τ₀, α] -> 形状参数在第 3 个位置
+    else:
+        shape_values = (0.45, 0.6, 0.75, 0.9)
+        slots = [0, 2]
+    stride = _PARAMS_PER_PEAK[model]
+
+    # 实测曲线上的局部极大（用于把 τ₀ 放对位置）
+    peaks = []
+    if y.size >= 3:
+        for index in range(1, y.size - 1):
+            if y[index] >= y[index - 1] and y[index] >= y[index + 1] and y[index] > 0:
+                peaks.append(float(x[index]))
+
+    for shape in shape_values:
+        p0, lower, upper = _initial_params(x, y, model, init_taus, max_value)
+        for base in range(slots[0], len(p0), stride):
+            p0[base + 2] = float(min(max(shape, lower[base + 2]), upper[base + 2]))
+        candidates.append((list(p0), list(lower), list(upper)))
+        if peaks:
+            p0b, lowerb, upperb = list(p0), list(lower), list(upper)
+            for position, base in enumerate(range(slots[0], len(p0), stride)):
+                if position < len(peaks):
+                    p0b[base + 1] = float(np.clip(peaks[position],
+                                                  lowerb[base + 1], upperb[base + 1]))
+            candidates.append((p0b, lowerb, upperb))
+    return candidates
 
 
 def fit_peaks(x, y, model=DEFAULT_PEAK_MODEL, init_taus=None, maxfev=3000) -> PeakFit:
@@ -173,18 +280,36 @@ def fit_peaks(x, y, model=DEFAULT_PEAK_MODEL, init_taus=None, maxfev=3000) -> Pe
         raise ValueError("至少需要一个峰位初值（init_taus）")
 
     max_value = float(np.max(y)) if y.size else 1.0
-    p0, lower, upper = _initial_params(x, y, model, init_taus, max_value)
-    function = multi_zarc if model == "ZARC (Cole-Cole)" else multi_pseudo_voigt
-    stride = 3 if model == "ZARC (Cole-Cole)" else 4
+    function = {
+        "ZARC (Cole-Cole)": multi_zarc,
+        "Cole-Davidson (CD)": multi_cole_davidson,
+    }.get(model, multi_pseudo_voigt)
+    stride = _PARAMS_PER_PEAK[model]
 
-    try:
-        popt, pcov = curve_fit(function, x, y, p0=p0, bounds=(lower, upper), maxfev=maxfev)
-        perr = np.sqrt(np.diag(pcov)) if pcov is not None else np.zeros_like(popt)
-        success, message = True, ""
-    except Exception as exc:  # 拟合失败：退回初值，但如实标记
+    best = None
+    failure_message = ""
+    for p0, lower, upper in _initial_candidates(x, y, model, init_taus, max_value):
+        try:
+            candidate, covariance = curve_fit(
+                function, x, y, p0=p0, bounds=(lower, upper), maxfev=maxfev)
+        except Exception as exc:          # 单个起点失败不影响其它起点
+            failure_message = f"峰形拟合未收敛: {exc}"
+            continue
+        residual = y - function(x, *candidate)
+        ss_res = float(np.sum(residual ** 2))
+        if best is None or ss_res < best[0]:
+            best = (ss_res, candidate, covariance)
+
+    if best is None:                      # 所有起点都失败：退回初值，但如实标记
+        p0, lower, upper = _initial_candidates(x, y, model, init_taus, max_value)[0]
         popt = np.array(p0, dtype=float)
         perr = np.zeros_like(popt)
-        success, message = False, f"峰形拟合未收敛: {exc}"
+        success = False
+        message = failure_message or "峰形拟合未收敛"
+    else:
+        _, popt, pcov = best
+        perr = np.sqrt(np.diag(pcov)) if pcov is not None else np.zeros_like(popt)
+        success, message = True, ""
 
     names = PARAM_NAMES[model]
     order = np.argsort(popt[1::stride])
@@ -198,6 +323,21 @@ def fit_peaks(x, y, model=DEFAULT_PEAK_MODEL, init_taus=None, maxfev=3000) -> Pe
             params=params, curve=curve,
             area=float(np.sum(curve) * (x[1] - x[0])), errors=errors,
         ))
+
+    if model == "Cole-Davidson (CD)" and success:
+        # CD 的分布只存在于 τ<τ₀ 一侧；若网格没覆盖住尾部，曲线积分会明显小于 R
+        truncated = [
+            (index + 1, component.area, component.params["R"])
+            for index, component in enumerate(components)
+            if component.params["R"] > 0
+            and component.area < 0.9 * component.params["R"]
+        ]
+        if truncated:
+            note = ", ".join(f"峰{i}: ∫γ={area:.3g} < R={res:.3g}" for i, area, res in truncated)
+            message = (message + " | " if message else "") + (
+                f"CD 分布被网格截断（{note}）；这通常意味着该过程的弛豫时间分布伸出了可测频段，"
+                "面积不能当作电阻用"
+            )
 
     total = np.sum([component.curve for component in components], axis=0)
     residual = y - total
