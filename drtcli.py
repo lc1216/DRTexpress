@@ -27,6 +27,7 @@ from core.io import read_eis
 from core.kk import lin_kk, suggest_point_drops
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.presets import PresetStore
+from core.project import compare_projects, plan_rerun, verify_project, write_manifest
 from core.resume import load_progress, merge_rows, merge_skipped
 from core.robustness import assess_peak_stability
 from core.math_engine import MIN_FREQ_POINTS
@@ -48,6 +49,25 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_cmd.add_argument("files", nargs="+", help="EIS 文件路径")
 
     sub.add_parser("presets", help="列出自带的参数预设（含用户自定义）")
+
+    project_cmd = sub.add_parser("project", help="项目目录的验证 / 重跑 / 对比")
+    project_sub = project_cmd.add_subparsers(dest="project_command", required=True)
+
+    verify_cmd = project_sub.add_parser("verify", help="检查项目是否自洽、参数是否与记录一致")
+    verify_cmd.add_argument("directory")
+    verify_cmd.add_argument("--config", help="对照的模板（可选）")
+    verify_cmd.add_argument("--preset", help="对照的预设名（可选）")
+
+    rerun_cmd = project_sub.add_parser("rerun", help="用项目记录的配置与输入重跑一遍")
+    rerun_cmd.add_argument("directory")
+    rerun_cmd.add_argument("--output", help="输出目录（默认写到 <directory>_rerun）")
+    rerun_cmd.add_argument("--jobs", type=int, default=1)
+    rerun_cmd.add_argument("--quiet", action="store_true")
+
+    compare_cmd = project_sub.add_parser("compare", help="逐谱逐列对比两个项目")
+    compare_cmd.add_argument("first")
+    compare_cmd.add_argument("second")
+    compare_cmd.add_argument("--tolerance", type=float, default=1e-9)
 
     invert_cmd = sub.add_parser("invert", help="按模板或预设批量反演并输出 CSV + 汇总表")
     invert_cmd.add_argument("--config", help="*_Parameters.txt 模板路径（与 --preset 二选一）")
@@ -188,6 +208,65 @@ def _resolve_config(args):
         return None, f"无法读取模板 {args.config}: {exc}"
 
 
+def _cmd_project(args) -> int:
+    if args.project_command == "verify":
+        config = None
+        if args.preset:
+            try:
+                config = PresetStore().get(args.preset).config
+            except KeyError as exc:
+                print(f"[FATAL] {exc}", file=sys.stderr)
+                return EXIT_FATAL
+        elif args.config:
+            try:
+                config = DRTConfig.from_file(args.config)
+            except Exception as exc:
+                print(f"[FATAL] 无法读取模板 {args.config}: {exc}", file=sys.stderr)
+                return EXIT_FATAL
+        try:
+            report = verify_project(args.directory, config=config)
+        except Exception as exc:
+            print(f"[FATAL] {type(exc).__name__}: {exc}", file=sys.stderr)
+            return EXIT_FATAL
+        for line in report.summary().splitlines():
+            print(line)
+        if report.manifest is not None:
+            print(f"  项目生成于 {report.manifest.created_utc}"
+                  f"（git {report.manifest.git_revision}），"
+                  f"完成 {report.manifest.counts.get('ok', 0)} 个谱")
+        return EXIT_OK if report.ok else EXIT_PARTIAL
+
+    if args.project_command == "compare":
+        try:
+            report = compare_projects(args.first, args.second, tolerance=args.tolerance)
+        except Exception as exc:
+            print(f"[FATAL] {type(exc).__name__}: {exc}", file=sys.stderr)
+            return EXIT_FATAL
+        print(report.summary())
+        return EXIT_OK if report.identical else EXIT_PARTIAL
+
+    if args.project_command == "rerun":
+        try:
+            plan = plan_rerun(args.directory)
+        except Exception as exc:
+            print(f"[FATAL] {type(exc).__name__}: {exc}", file=sys.stderr)
+            return EXIT_FATAL
+        if plan.missing_inputs:
+            print(f"[WARN] 有 {len(plan.missing_inputs)} 个输入文件已不存在: "
+                  f"{', '.join(plan.missing_inputs[:5])}", file=sys.stderr)
+        inputs = [path for path in plan.inputs if os.path.isfile(path)]
+        if not inputs:
+            print("[FATAL] 项目的输入文件都不存在了，无法重跑", file=sys.stderr)
+            return EXIT_FATAL
+        output = args.output or (os.path.abspath(args.directory).rstrip("\\/") + "_rerun")
+        print(f"[RERUN] 用项目记录的参数重跑 {len(inputs)} 个谱 → {output}")
+        return _invert_files(plan.config, inputs, output, prefix="", jobs=args.jobs,
+                             quiet=args.quiet, resume=False, robustness=False)
+
+    print(f"[FATAL] 未知的 project 子命令: {args.project_command}", file=sys.stderr)
+    return EXIT_FATAL
+
+
 def _cmd_invert(args) -> int:
     config, problem = _resolve_config(args)
     if config is None:
@@ -199,7 +278,16 @@ def _cmd_invert(args) -> int:
         print("[FATAL] 没有找到可处理的 EIS 文件（目录内需以 eis 开头）", file=sys.stderr)
         return EXIT_FATAL
 
-    os.makedirs(args.output, exist_ok=True)
+    return _invert_files(config, files, args.output, prefix=args.prefix, jobs=args.jobs,
+                         quiet=args.quiet, resume=bool(getattr(args, "resume", False)),
+                         robustness=bool(getattr(args, "robustness", False)))
+
+
+def _invert_files(config, files, output, prefix="", jobs=1, quiet=False,
+                  resume=False, robustness=False) -> int:
+    args = type("Args", (), {"output": output, "prefix": prefix, "quiet": quiet,
+                             "jobs": jobs, "resume": resume, "robustness": robustness})()
+    os.makedirs(output, exist_ok=True)
     rows, skipped = [], []
 
     resumed_rows, resumed_skipped = [], []
@@ -250,6 +338,8 @@ def _cmd_invert(args) -> int:
     rows = merge_rows(resumed_rows, rows)
     skipped = merge_skipped(resumed_skipped, skipped)
     written = write_summary_workbook(rows, skipped, summary_path)
+    write_manifest(output, config, files, summary_path=written,
+                   ok_count=len(rows), skipped=skipped)
     write_session_files(args.output, config, outputs=[written] if written else [])
     if stop_flag.is_set():
         print(f"[INTERRUPTED] 已中断：成功 {len(rows)} / 未处理或跳过 {len(skipped)}；"
@@ -297,6 +387,8 @@ def main(argv=None) -> int:
         return _cmd_invert(args)
     if args.command == "presets":
         return _cmd_presets(args)
+    if args.command == "project":
+        return _cmd_project(args)
     return EXIT_FATAL
 
 

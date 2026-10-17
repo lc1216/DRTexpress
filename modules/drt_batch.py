@@ -19,6 +19,7 @@ from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.inversion import invert
 from core.io import read_eis
 from core.parallel import InversionJob, invert_file, run_jobs
+from core.project import write_manifest
 from core.reporting import summary_row, write_session_files, write_summary_workbook
 from core.resume import load_progress, merge_rows, merge_skipped
 
@@ -264,6 +265,14 @@ class BatchDRTWorker(QThread):
                 self.out_dir, self.config,
                 outputs=[summary_path] if summary_path else [],
             )
+            # 项目清单：让这个目录可验证、可重跑、可对比
+            write_manifest(
+                self.out_dir, self.config, self.files, summary_path=summary_path,
+                ok_count=success_count, skipped=skipped,
+                curve_paths=[os.path.join(self.out_dir, name) for name in
+                             sorted(os.listdir(self.out_dir))
+                             if name.endswith("_DRT.csv") or name.endswith(".csv")],
+            )
 
         except Exception as e:
             self.error.emit(f"流水线终止错误: {str(e)}")
@@ -384,6 +393,13 @@ class ModDrtBatch(QWidget):
             "配置与上次不同时会自动整批重跑（避免把不同参数的结果混在一起）"
         )
 
+        self.btn_verify_project = QPushButton("✅ Verify Project")
+        self.btn_verify_project.setMaximumWidth(140)
+        self.btn_verify_project.setToolTip(
+            "检查输出目录的项目清单：参数是否与记录一致、产物是否齐全、清单版本是否兼容"
+        )
+        self.btn_verify_project.clicked.connect(self._verify_project)
+
         self.btn_cancel_drt = QPushButton("⏹ Cancel")
         self.btn_cancel_drt.setEnabled(False)
         self.btn_cancel_drt.setMaximumWidth(90)
@@ -391,6 +407,7 @@ class ModDrtBatch(QWidget):
             "取消批处理：已提交的文件会跑完，未开始的不再处理；已完成的谱仍会写出汇总表"
         )
         self.btn_cancel_drt.clicked.connect(self._cancel_batch)
+        hb_drt_opt.addWidget(self.btn_verify_project)
         hb_drt_opt.addWidget(self.cb_resume)
         hb_drt_opt.addWidget(self.lbl_jobs)
         hb_drt_opt.addWidget(self.spin_jobs)
@@ -820,6 +837,22 @@ class ModDrtBatch(QWidget):
                 self._apply_scientific_grid(self.ax, "DRT Ridge Plot Profile", x_col, f"{y_col} + Cascade Offset")
                 
             self.canvas.draw()
+
+    def _verify_project(self):
+        """检查输出目录是不是一个自洽的项目（不重跑，只核对记录与产物）。"""
+        from core.project import verify_project
+
+        out_dir = self.edit_drt_dir.text().strip()
+        if not out_dir:
+            self.log_ready.emit("⚠️ 请先指定输出目录（DRT Output Directory）。")
+            return
+        try:
+            report = verify_project(out_dir, config=self.get_active_config())
+        except Exception as exc:
+            self.log_ready.emit(f"❌ 项目验证失败: {type(exc).__name__}: {exc}")
+            return
+        for line in report.summary().splitlines():
+            self.log_ready.emit(f"📂 {line}")
 
     def _cancel_batch(self):
         if getattr(self, "batch_worker", None) is not None:

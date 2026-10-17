@@ -33,10 +33,20 @@ python drtcli.py invert --config <模板.txt> --input <文件或目录>... --out
 #    实测 6 谱：--jobs 1 = 28.1 s，--jobs 4 = 11.5 s（2.44×，线程池退回路线）
 ```
 
-每次批量输出目录里都会写两份**复现记录**：
+每次批量输出目录里都会写三份**复现记录**（前两份给人看/给程序读，第三份让目录变成"项目"）：
 
 * `Session_Info.txt`：UTC 时间、git 提交号、python/numpy/scipy 等版本、本次生效的配置、产物清单；
-* `Session_Parameters.txt`：可直接被程序读回的配置模板（下次 `--config` 直接用它即可复现）。
+* `Session_Parameters.txt`：可直接被程序读回的配置模板（下次 `--config` 直接用它即可复现）；
+* `Project_Manifest.json`：机器可读的**项目清单**（配置 + 指纹、输入文件绝对路径、产物、计数、
+  git 提交、环境）—— 于是这个目录可以被**验证 / 重跑 / 对比**：
+
+```powershell
+drtcli project verify  <目录> [--config 模板 | --preset 名字]   # 参数是否一致、产物是否齐全、版本是否兼容
+drtcli project rerun   <目录> [--output 新目录] [--jobs N]      # 用记录的配置与输入一键重跑
+drtcli project compare <目录A> <目录B> [--tolerance 1e-9]       # 逐谱逐列对比"改了参数结果变没变"
+```
+  说明：`verify` 里 git 提交变了只给**警告**（结果可能不同，但不是错误）；清单记的是文件名与路径，
+  **不是数据内容哈希** —— 底层谱文件被改过的话验证不会发现。
 
 面积归一化：在模板里设置 `Area_cm2`（电极面积，0 = 关闭）后，汇总表会**追加**
 `R_inf_Ohm_cm2` / `R_Peak_i_Ohm_cm2` / `R_Total_Pol_Ohm_cm2` 等列，DRT 曲线文件追加
