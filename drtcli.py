@@ -26,6 +26,7 @@ from core.inversion import invert
 from core.io import read_eis
 from core.kk import lin_kk, suggest_point_drops
 from core.parallel import InversionJob, invert_file, run_jobs
+from core.presets import PresetStore
 from core.resume import load_progress, merge_rows, merge_skipped
 from core.robustness import assess_peak_stability
 from core.math_engine import MIN_FREQ_POINTS
@@ -46,8 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_cmd = sub.add_parser("inspect", help="读取 EIS 文件并打印解析判断（编码/列映射/符号）")
     inspect_cmd.add_argument("files", nargs="+", help="EIS 文件路径")
 
-    invert_cmd = sub.add_parser("invert", help="按模板批量反演并输出 CSV + 汇总表")
-    invert_cmd.add_argument("--config", required=True, help="*_Parameters.txt 模板路径")
+    sub.add_parser("presets", help="列出自带的参数预设（含用户自定义）")
+
+    invert_cmd = sub.add_parser("invert", help="按模板或预设批量反演并输出 CSV + 汇总表")
+    invert_cmd.add_argument("--config", help="*_Parameters.txt 模板路径（与 --preset 二选一）")
+    invert_cmd.add_argument("--preset", help="使用某个参数预设（名字见 drtcli presets）")
     invert_cmd.add_argument("--input", nargs="+", required=True, help="EIS 文件或目录（可多个）")
     invert_cmd.add_argument("--output", required=True, help="输出目录")
     invert_cmd.add_argument("--prefix", default="", help="输出文件名前缀")
@@ -151,14 +155,43 @@ def _process_one(job):
     return index, name, row, None, list(eis.notes) + stability_note
 
 
-def _cmd_invert(args) -> int:
+def _cmd_presets(args) -> int:
+    store = PresetStore()
+    presets = store.list()
+    print(f"可用参数预设（{len(presets)} 个；用户预设目录: {store.path}）:")
+    for preset in presets:
+        origin = "内置" if preset.builtin else "用户"
+        print(f"  · {preset.name}  [{origin}]")
+        if preset.description:
+            print(f"      {preset.description}")
+    if store.last_error:
+        print(f"[WARN] {store.last_error}", file=sys.stderr)
+    return EXIT_OK
+
+
+def _resolve_config(args):
+    """返回 (config, 错误信息)。--config 与 --preset 二选一。"""
+    if args.config and args.preset:
+        return None, "同时给了 --config 与 --preset，请只用一个"
+    if args.preset:
+        try:
+            return PresetStore().get(args.preset).config, ""
+        except KeyError as exc:
+            return None, str(exc)
+    if not args.config:
+        return None, "必须给出 --config 或 --preset 之一"
     try:
-        config = DRTConfig.from_file(args.config)
+        return DRTConfig.from_file(args.config), ""
     except ConfigError as exc:
-        print(f"[FATAL] 模板不可用: {exc}", file=sys.stderr)
-        return EXIT_FATAL
+        return None, f"模板不可用: {exc}"
     except Exception as exc:
-        print(f"[FATAL] 无法读取模板 {args.config}: {exc}", file=sys.stderr)
+        return None, f"无法读取模板 {args.config}: {exc}"
+
+
+def _cmd_invert(args) -> int:
+    config, problem = _resolve_config(args)
+    if config is None:
+        print(f"[FATAL] {problem}", file=sys.stderr)
         return EXIT_FATAL
 
     files = _collect_inputs(args.input)
@@ -262,6 +295,8 @@ def main(argv=None) -> int:
         return _cmd_inspect(args)
     if args.command == "invert":
         return _cmd_invert(args)
+    if args.command == "presets":
+        return _cmd_presets(args)
     return EXIT_FATAL
 
 

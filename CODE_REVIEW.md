@@ -1622,3 +1622,61 @@ GUI 批量两次运行（1 路 vs 3 路）的汇总表每一列、以及每条�
 ---
 
 *B 组第三片报告完。B 组还剩：参数预设、Session 升级为项目。*
+
+---
+
+# 24. 阶段五（B 组第四片）：参数预设
+
+## 24.1 交付
+
+* `core/presets.py`：
+  * 三个**内置预设**（锂电-常规 / 高阻·固态-稳健 / 投稿-严格不确定度），每个带一段适用说明；
+  * `PresetStore`：用户预设存 `%APPDATA%/DRTexpress/presets.json`（可用参数覆盖路径），
+    JSON 里直接放**既有配置序列化的文本** —— 不发明新格式，天然带 `Schema_Version` 校验；
+  * 同名时**用户预设覆盖内置**；删除只对用户预设生效（内置删不掉）。
+* 面板：`Preset` 下拉 + `💾 Save Preset`；核心是 `ControlPanel.apply_config()`
+  —— `get_config()` 的逆操作。
+* CLI：`drtcli presets` 列出全部；`drtcli invert --preset "名字"`（与 `--config` 二选一，
+  同时给会报错退出）。
+
+## 24.2 关键设计：套用预设必须**整套生效**，且失败要可见
+
+`get_config()` 只读 27 个有控件的字段，而 `DRTConfig` 还有若干**界面上没有控件**的字段
+（`peak_deconv_enabled` / `peak_tau_positions` / `area_cm2`）。`apply_config()` 因此：
+
+1. 把有控件的字段写回控件；
+2. 把**没有控件的字段**存进 `_preset_overrides`，由 `get_config()` 最后套用
+   （界面上的修改仍然优先 —— 有测试钉住"先套预设、再改界面，改动生效而其余字段仍来自预设"）；
+3. **核对结果并如实上报**：逐字段比较 `get_config()` 与预设，把不一致写进
+   `_apply_failures` 并通过 `preset_applied` 信号提示"预设未完全套用：…"。
+
+## 24.3 实现过程中抓到的三个真问题
+
+1. **静默吞掉 TypeError（最不该犯的错）**：我用 `spin.setValue(float(value))` 设置 `QSpinBox`，
+   PyQt6 抛 `TypeError: setValue(self, val: int)`；而我当时写了 `except Exception: pass` ——
+   结果是"预设看起来套用了，但格子密度等整数字段根本没变"。现在按控件类型区分 int/float，
+   并且**任何异常都记进 `_apply_failures` 上报**。这正是本项目反复强调的"不要静默失败"。
+2. **界面范围与 schema 不一致**：`spin_density` 上限是 50，而 schema 允许 5~100，
+   于是内置预设里的 `density=60` 会被**静默夹到 50**。已把控件范围对齐 schema（5~100）。
+3. **"界面表达不出来"必须报告而不是忽略**：贝叶斯模式下 `_toggle_dynamic_ui` 会**强制**
+   `framework='Discrete Regularization'` 并禁用该下拉（既有产品规则）。这类预设值无法表达，
+   现在会明确提示，并保留界面规则优先的行为（有专门测试覆盖）。
+
+另外为频段边界加了一条**窄的**语义等价规则：预设要求的 `f_max` 比控件上限更大时
+（配置默认 1e9 vs 控件 1e7），对任何真实数据都等价于"不裁剪"，不该报成套用失败 ——
+这是唯一一处例外，写在代码注释里。
+
+还有一次是**我自己的错**：`Publication` 预设与测试里的配置都写了
+`peak_deconv_enabled=True` 却不给 `peak_tau_positions`，被 §T2.1 定下的校验拦下
+（"启用分峰追踪却没给峰位时间常数"）。校验是对的，改预设与测试。
+
+## 24.4 验收
+
+`tests/test_presets.py` 19 项（内置预设合法性/区分度、存储往返、同名覆盖、坏文件与旧版本
+Schema 容错、删除语义、`apply_config` 整套生效、界面修改优先、下拉套用、保存预设、
+"表达不出来要报告"、CLI 列表/使用/冲突与未知名字）；
+全量 **304 → 323 项**通过。
+
+---
+
+*B 组第四片报告完。B 组只剩：Session 升级为项目。*

@@ -3,12 +3,13 @@ import numpy as np
 from PyQt6.QtWidgets import (QWidget, QGridLayout, QPushButton, QComboBox, 
                              QCheckBox, QLabel, QTextEdit, QHBoxLayout, 
                              QVBoxLayout, QGroupBox, QSpinBox, QDoubleSpinBox, 
-                             QLineEdit, QAbstractSpinBox)
+                             QLineEdit, QAbstractSpinBox, QInputDialog, QMessageBox)
 from PyQt6.QtCore import pyqtSignal, Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from core.config import DRTConfig
 from core.config import available_ci_methods, available_noise_models
+from core.presets import PresetStore
 from core.peaks import PEAK_MODELS, pseudo_voigt_func
 
 PANEL_QSS = """
@@ -65,7 +66,8 @@ class ControlPanel(QWidget):
     export_custom_requested = pyqtSignal()
     export_figure_requested = pyqtSignal()
     export_all_requested = pyqtSignal()
-    assess_robustness_requested = pyqtSignal()  # 触发自定义多文件选择导出
+    assess_robustness_requested = pyqtSignal()
+    preset_applied = pyqtSignal(str)  # 触发自定义多文件选择导出
 
     def __init__(self):
         super().__init__()
@@ -213,7 +215,7 @@ class ControlPanel(QWidget):
 
         hb_grid = QHBoxLayout(); hb_grid.setSpacing(4)
         hb_grid.addWidget(QLabel("Grid Density:"))
-        self.spin_density = QSpinBox(); self.spin_density.setRange(5, 50); self.spin_density.setValue(20); self.spin_density.setMaximumWidth(50)
+        self.spin_density = QSpinBox(); self.spin_density.setRange(5, 100); self.spin_density.setValue(20); self.spin_density.setMaximumWidth(50)
         hb_grid.addWidget(self.spin_density)
         hb_grid.addWidget(QLabel("Tau Ext:"))
         self.spin_tau_ext = QDoubleSpinBox(); self.spin_tau_ext.setRange(10, 10000); self.spin_tau_ext.setValue(1000); self.spin_tau_ext.setMaximumWidth(60)
@@ -281,6 +283,20 @@ class ControlPanel(QWidget):
         
         self.spin_peaks = QSpinBox(); self.spin_peaks.setRange(1, 20); self.spin_peaks.setValue(3); self.spin_peaks.setMaximumWidth(45)
         peak_layout.addWidget(self.spin_peaks, 0, 3)
+
+        # 参数预设：一键套用常见场景的起点参数（内置 + 用户自定义）
+        peak_layout.addWidget(QLabel("Preset:"), 3, 0)
+        self.preset_store = PresetStore()
+        self.dd_preset = QComboBox()
+        self.dd_preset.addItem("— 选择预设 —")
+        self._reload_presets()
+        self.dd_preset.currentTextChanged.connect(self._apply_selected_preset)
+        peak_layout.addWidget(self.dd_preset, 3, 1)
+
+        self.btn_save_preset = QPushButton("💾 Save Preset")
+        self.btn_save_preset.setToolTip("把当前面板上的参数存成预设（存在用户目录，可复用）")
+        self.btn_save_preset.clicked.connect(self._save_preset)
+        peak_layout.addWidget(self.btn_save_preset, 3, 2, 1, 2)
 
         # 噪声模型：默认等方差高斯；Huber 对坏频点降权（EIS 里常有一两个跳点）
         peak_layout.addWidget(QLabel("Noise Model:"), 2, 0)
@@ -442,9 +458,149 @@ class ControlPanel(QWidget):
             'y_max': self.spin_y_max.value()
         }
 
+    # 界面上**有控件**的字段；不在此列的字段（如 peak_deconv_enabled / area_cm2）
+    # 由 apply_config() 存进 _preset_overrides，保证"选了预设就整套生效"。
+    _UI_FIELDS = (
+        "use_L0", "use_C0", "use_diff", "mode", "framework", "data_used", "bayes_method",
+        "ard_max_iter", "ard_tol", "reg_kernel", "sparsity_alpha", "deriv_order", "use_edge",
+        "basis_type", "rbf_shape", "rbf_val", "use_gcv", "lam_manual", "density", "tau_ext",
+        "f_min", "f_max", "ci_method", "peak_model", "peak_n_selection", "noise_model", "huber_k",
+    )
+
+    def _reload_presets(self):
+        """重建预设下拉项（内置 + 用户名，同名以用户为准）。"""
+        current = self.dd_preset.currentText() if hasattr(self, "dd_preset") else ""
+        if hasattr(self, "dd_preset"):
+            self.dd_preset.blockSignals(True)
+            self.dd_preset.clear()
+            self.dd_preset.addItem("— 选择预设 —")
+            for preset in self.preset_store.list():
+                self.dd_preset.addItem(preset.name)
+            self.dd_preset.setCurrentText(current if current else "— 选择预设 —")
+            self.dd_preset.blockSignals(False)
+
+    def _apply_selected_preset(self, name: str):
+        if not name or name.startswith("—"):
+            return
+        try:
+            preset = self.preset_store.get(name)
+        except KeyError:
+            return
+        self.apply_config(preset.config)
+        self.preset_applied.emit(f"已套用预设「{name}」")
+
+    def _save_preset(self):
+        """把当前面板参数存成用户预设（同名覆盖）。"""
+        name, accepted = QInputDialog.getText(self, "Save Preset", "预设名称:")
+        name = (name or "").strip()
+        if not accepted or not name:
+            return
+        config = self.get_config()
+        problems = config.validate()
+        if problems:
+            QMessageBox.critical(self, "Invalid Configuration",
+                                 "当前参数未通过校验，未保存：\n• " + "\n• ".join(problems))
+            return
+        try:
+            self.preset_store.save(name, config, "用户自定义")
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Failed", f"保存预设失败：{exc}")
+            return
+        self._reload_presets()
+        self.dd_preset.setCurrentText(name)
+
+    def apply_config(self, config: DRTConfig):
+        """把一份配置写回界面控件（get_config 的逆操作）。
+
+        顺序有讲究：先设 mode —— 它会触发 `_toggle_dynamic_ui` 重建"随着模式变化"的下拉项
+        （如置信区间方法），随后再设 ci_method 才不会被清空。
+        """
+        import dataclasses
+
+        self.dd_mode.setCurrentText(config.mode)
+        self.dd_fw.setCurrentText(config.framework)
+        self.dd_data.setCurrentText(config.data_used)
+        self.dd_bayes_method.setCurrentText(config.bayes_method)
+        self.cb_L0.setChecked(bool(config.use_L0))
+        self.cb_C0.setChecked(bool(config.use_C0))
+        self.cb_diff.setChecked(bool(config.use_diff))
+        self.dd_kernel.setCurrentText(config.reg_kernel)
+        self.dd_deriv.setCurrentText(config.deriv_order)
+        self.cb_edge.setChecked(bool(config.use_edge))
+        self.dd_basis.setCurrentText(config.basis_type)
+        self.dd_rbf_shape.setCurrentText(config.rbf_shape)
+        self.cb_gcv.setChecked(bool(config.use_gcv))
+        self.dd_ci.setCurrentText(config.ci_method)
+        self.dd_peak_model.setCurrentText(config.peak_model)
+        self.dd_peak_count.setCurrentText(config.peak_n_selection)
+        self.dd_noise_model.setCurrentText(config.noise_model)
+
+        failures = []
+        for widget, field, value in (
+            (self.spin_ard_iter, "ard_max_iter", config.ard_max_iter),
+            (self.spin_ard_tol, "ard_tol", config.ard_tol),
+            (self.spin_alpha, "sparsity_alpha", config.sparsity_alpha),
+            (self.spin_rbf_val, "rbf_val", config.rbf_val),
+            (self.spin_lam, "lam_manual", config.lam_manual),
+            (self.spin_density, "density", config.density),
+            (self.spin_tau_ext, "tau_ext", config.tau_ext),
+            (self.spin_f_min, "f_min", config.f_min),
+            (self.spin_f_max, "f_max", config.f_max),
+            (self.spin_huber_k, "huber_k", config.huber_k),
+        ):
+            try:
+                # QSpinBox 只接受 int：传 float 会抛 TypeError（这里曾静默吞掉，导致值根本没设上）
+                if isinstance(widget, QSpinBox):
+                    widget.setValue(int(round(float(value))))
+                else:
+                    widget.setValue(float(value))
+            except Exception as exc:
+                failures.append(f"{field}: {type(exc).__name__}: {exc}")
+
+        overrides = {field.name: getattr(config, field.name)
+                     for field in dataclasses.fields(config)
+                     if field.name not in self._UI_FIELDS}
+        self._preset_overrides = overrides
+
+        # 让"随模式变化"的界面刷新一次（会重建置信区间下拉、并可能禁用/强制某些控件），
+        # 之后再补设一次易被它覆盖的项。
+        self._toggle_dynamic_ui()
+        if self.dd_fw.isEnabled():
+            self.dd_fw.setCurrentText(config.framework)
+        self.dd_ci.setCurrentText(config.ci_method)
+
+        # 3) 如实核对：界面上表达不出来的设置必须报告，而不是让用户以为全部套用了
+        applied = self.get_config()
+        for field in self._UI_FIELDS:
+            wanted, got = getattr(config, field), getattr(applied, field)
+            # 频段边界的窄例外：预设给的上限比控件上限更大时，对任何真实数据都等价于"不裁剪"
+            # （配置默认 f_max=1e9，而控件上限 1e7）—— 这种情况不该被报成"套用失败"。
+            if field == "f_max" and float(wanted) >= float(self.spin_f_max.maximum()) \
+                    and float(got) == float(self.spin_f_max.maximum()):
+                continue
+            if field == "f_min" and float(wanted) <= float(self.spin_f_min.minimum()) \
+                    and float(got) == float(self.spin_f_min.minimum()):
+                continue
+            if isinstance(wanted, float) or isinstance(got, float):
+                try:
+                    same = abs(float(wanted) - float(got)) <= 1e-12 * max(1.0, abs(float(wanted)))
+                except (TypeError, ValueError):
+                    same = wanted == got
+            else:
+                same = wanted == got
+            if not same:
+                failures.append(f"{field}: 界面无法表示预设值（预设 {wanted!r}，实际 {got!r}）")
+
+        self._apply_failures = failures
+        if failures:
+            self.preset_applied.emit("⚠️ 预设未完全套用：" + "；".join(failures[:3]))
+        else:
+            self.preset_applied.emit("")
+        self.axis_update_requested.emit()
+
     def get_config(self) -> DRTConfig:
         """把当前界面状态读成一份反演配置（单谱与批量共用同一份事实来源）。"""
-        return DRTConfig(
+        config = DRTConfig(
             use_L0=self.cb_L0.isChecked(),
             use_C0=self.cb_C0.isChecked(),
             use_diff=self.cb_diff.isChecked(),
@@ -473,6 +629,10 @@ class ControlPanel(QWidget):
             noise_model=self.dd_noise_model.currentText(),
             huber_k=float(self.spin_huber_k.value()),
         )
+        # 预设里"界面上没有控件"的字段（界面上的修改优先）
+        if getattr(self, "_preset_overrides", None):
+            config = config.replace(**self._preset_overrides)
+        return config
 
     def _emit_params(self):
         self.run_inversion_requested.emit(self.get_config())

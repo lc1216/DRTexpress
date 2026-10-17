@@ -199,6 +199,9 @@ class ModDrtSingle(QWidget):
         self.ctrl_panel.export_custom_requested.connect(self._open_export_dialog)
         self.ctrl_panel.export_figure_requested.connect(self._export_current_figure)
         self.ctrl_panel.assess_robustness_requested.connect(self._assess_robustness)
+        # 预设套用结果（成功或界面表达不出来的提示）直接进平台日志
+        self.ctrl_panel.preset_applied.connect(
+            lambda message: self.log_ready.emit(message) if message else None)
         self.ctrl_panel.export_all_requested.connect(self._export_all_figures)
         self.ctrl_panel.axis_update_requested.connect(self._refresh_plot)
         self.plot_panel.dd_view.currentTextChanged.connect(self._refresh_plot)
