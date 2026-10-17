@@ -566,6 +566,14 @@ class ModDrtBatch(QWidget):
         self.dd_curve_style.currentIndexChanged.connect(self._render_current_view)
         plot_grid.addWidget(self.dd_curve_style, 5, 1, 1, 3)
 
+        # 网格：热图默认不画虚线网格（用户要求），需要时可在这里打开
+        self.cb_show_grid = QCheckBox("显示虚线网格 (Grid)")
+        self.cb_show_grid.setChecked(False)
+        self.cb_show_grid.setToolTip(
+            "默认关闭：2D 热图上的虚线网格会盖住色块。需要时可勾选。")
+        self.cb_show_grid.stateChanged.connect(self._render_current_view)
+        plot_grid.addWidget(self.cb_show_grid, 6, 0, 1, 4)
+
         plot_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         plot_buttons.rejected.connect(self._plot_settings_dialog.reject)
         plot_buttons.clicked.connect(lambda _: self._plot_settings_dialog.accept())
@@ -785,10 +793,20 @@ class ModDrtBatch(QWidget):
     def _offset_suffix(self, step: float) -> str:
         return f" (+ k×{step:g} $\\Omega$)" if step > 0 else ""
 
-    def _apply_scientific_grid(self, ax, title, xlabel, ylabel, is_3d=False):
-        ax.grid(True, which='major', color='gray', linestyle='--', linewidth=0.8, alpha=0.5)
-        if not is_3d:
-            ax.grid(True, which='minor', color='gray', linestyle=':', linewidth=0.5, alpha=0.2)
+    def _show_grid(self) -> bool:
+        """是否画网格：由 Plot Settings 的开关决定（默认关 —— 热图不该被网格盖住）。"""
+        box = getattr(self, "cb_show_grid", None)
+        return True if box is None else bool(box.isChecked())
+
+    def _apply_scientific_grid(self, ax, title, xlabel, ylabel, is_3d=False, show_grid=None):
+        if show_grid is None:
+            show_grid = self._show_grid()
+        if show_grid:
+            ax.grid(True, which='major', color='gray', linestyle='--', linewidth=0.8, alpha=0.5)
+            if not is_3d:
+                ax.grid(True, which='minor', color='gray', linestyle=':', linewidth=0.5, alpha=0.2)
+        else:
+            ax.grid(False)
             for spine in ax.spines.values():
                 spine.set_linewidth(1.0)
         ax.set_title(title, fontweight='bold')
