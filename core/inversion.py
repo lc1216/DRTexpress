@@ -61,6 +61,9 @@ class DRTResult:
     coefficients: Optional[np.ndarray] = None  # 求解出的原始系数（基函数框架下 γ = Φθ）
     peaks: dict = field(default_factory=dict)
     diagnostics: dict = field(default_factory=dict)
+    # 参与拟合的实测阻抗。派生分析（如电容谱 C* = 1/(jω(Z−R_s))）需要它，
+    # 否则调用方得另行传数据，结果对象就不自洽了。
+    z_exp: Optional[np.ndarray] = None
 
     @property
     def C_0(self) -> float:
@@ -242,7 +245,7 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
     diagnostics.update(ci_info)
 
     return DRTResult(
-        freq=freq, tau=tau_vec, gamma=gamma, z_fit=z_fit,
+        freq=freq, tau=tau_vec, gamma=gamma, z_fit=z_fit, z_exp=z_exp,
         R_inf=float(R_inf), L_0=float(L_0), C_inv=float(C_inv), R_diff=float(R_diff),
         lam=float(lam_opt), n_points_used=n_points_used, n_points_dropped=n_points_dropped,
         gamma_lower=gamma_lower, gamma_upper=gamma_upper,

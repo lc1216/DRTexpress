@@ -19,6 +19,8 @@ import re
 
 import pandas as pd
 
+from core.capacitance import capacitance_summary
+
 _STAGE_PATTERN = re.compile(r'eis[\-_]?([pn])?[\-_]?(\d+)', re.IGNORECASE)
 _ANY_NUMBER = re.compile(r'(\d+)')
 
@@ -68,6 +70,16 @@ def summary_row(result, filename, sequence: int, area_cm2: float = 0.0, stabilit
         row["Downweighted_Points"] = int(result.diagnostics["n_downweighted"])
     if result.peaks:
         row.update(result.peaks)
+
+    # 电容（DCT）：低频电容与各弛豫过程的等效并联电容（core.capacitance）
+    capacitance = capacitance_summary(result)
+    if capacitance:
+        row.update(capacitance)
+        if area_cm2 and area_cm2 > 0:
+            # 比电容（F/cm²）；质量比电容由原位模块按活性物质质量计算
+            for key in list(capacitance):
+                if key.startswith("C_") and key.endswith("_F"):
+                    row[f"{key}_per_cm2"] = capacitance[key] / area_cm2
 
     row["Area_cm2"] = float(area_cm2 or 0.0)
     if area_cm2 and area_cm2 > 0:

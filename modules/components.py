@@ -678,7 +678,8 @@ class PlotPanel(QWidget):
         self.dd_view.addItems([
             'Nyquist Plot (EIS Data)', 'Relaxation Time (DRT)', 'Peak Deconvolution', 
             'Equivalent Circuit (ECM Parameters)',
-            'Bode Plot (Mag)', 'Bode Plot (Phase)', 'K-K Validation Residuals'
+            'Bode Plot (Mag)', 'Bode Plot (Phase)', 'K-K Validation Residuals',
+            'Capacitance Distribution (DCT)'
         ])
         self.dd_view.setStyleSheet("font-size: 13px; font-weight: bold; padding: 4px 8px; margin: 4px 6px;")
         layout.addWidget(self.dd_view)
@@ -923,6 +924,9 @@ class PlotPanel(QWidget):
             self.ax.set_ylabel("Phase Angle ($^{\\circ}$)", fontweight='bold')
             self.ax.legend()
 
+        elif view_mode == 'Capacitance Distribution (DCT)':
+            self._render_capacitance_view(data_state)
+
         elif view_mode == 'K-K Validation Residuals':
             kk = getattr(data_state, 'kk_result', None)
             if kk is not None:
@@ -961,6 +965,44 @@ class PlotPanel(QWidget):
             self.ax.set_ylim(axis_cfg['y_min'], axis_cfg['y_max'])
 
         self.canvas.draw()
+
+    def _render_capacitance_view(self, data_state):
+        """电容时间分布（DCT）：复电容 C'(τ)、C''(τ) 与各弛豫过程的等效电容。
+
+        关系式见 core/capacitance.py：C* = 1/(jω(Z − R_s))（**必须减去串联电阻**），
+        峰级 C = τ/R（R 取该峰分段积分面积）。峰级电容是"每个过程各自"的，不是整电极电容。
+        """
+        from core.capacitance import complex_capacitance, peak_capacitances
+
+        freq = getattr(data_state, "freq", None)
+        z_exp = getattr(data_state, "Z_exp", None)
+        if freq is None or z_exp is None or data_state.gamma is None:
+            self.ax.text(0.5, 0.5, "Load data and run the inversion first\nto see the capacitance distribution",
+                         ha='center', va='center', transform=self.ax.transAxes, color='gray', fontsize=11)
+            return
+
+        series = float(getattr(data_state, "R_inf", 0.0) or 0.0)
+        spectrum = complex_capacitance(freq, z_exp, series_resistance=series)
+        self.ax.semilogx(spectrum.tau, spectrum.c_real, '-', color='#0072BD', linewidth=2.0,
+                         label="C' (F)")
+        self.ax.semilogx(spectrum.tau, spectrum.c_imag, '--', color='#D95319', linewidth=1.6,
+                         label="C'' (F)")
+
+        peaks = peak_capacitances(data_state.tau_vec, data_state.gamma)
+        if peaks:
+            self.ax.semilogx([peak.tau for peak in peaks], [peak.capacitance for peak in peaks],
+                             linestyle='none', marker='o', markersize=8, markerfacecolor='none',
+                             markeredgewidth=1.8, color='#2E7D32',
+                             label=f"Process C (n={len(peaks)})")
+            for order, peak in enumerate(peaks, start=1):
+                self.ax.annotate(f"C{order}={peak.capacitance:.3g} F",
+                                 xy=(peak.tau, peak.capacitance), textcoords="offset points",
+                                 xytext=(6, 6), fontsize=9, color='#2E7D32')
+
+        self.ax.set_xlabel("$\\tau = 1/(2\\pi f)$ (s)", fontweight='bold')
+        self.ax.set_ylabel("Capacitance (F)", fontweight='bold')
+        self.ax.axhline(0.0, color='gray', linewidth=0.8, alpha=0.5)
+        self.ax.legend(loc='best')
 
     def _render_peak_deconv_view(self):
         self.ax.clear()
