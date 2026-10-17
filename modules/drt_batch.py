@@ -502,7 +502,9 @@ class ModDrtBatch(QWidget):
         self.dd_render_style.blockSignals(True)
         self.dd_render_style.clear()
         if view_text == "EIS Data Overlay":
-            self.dd_render_style.addItems(["Plane Curve (平面曲线)", "3D Waterfall Point-Line (三维瀑布点线)"])
+            self.dd_render_style.addItems(["Plane Curve (平面曲线)",
+                                            "Nyquist Overlay (序列彩色叠加)",
+                                            "3D Waterfall Point-Line (三维瀑布点线)"])
         else:
             self.dd_render_style.addItems(["Plane Curve (平面曲线)", "2D Map (二维图)", "Ridge Plot (山脉图)"])
         self.dd_render_style.blockSignals(False)
@@ -706,6 +708,54 @@ class ModDrtBatch(QWidget):
             y_label = self.dd_eis_y.currentText()
             curves, _ = self._load_overlay_curves(files)
             total_lines = len(curves)
+
+            if "Nyquist Overlay" in style:
+                # 原位 EIS 演化的标准画法：-Z'' vs Z'，按序列用统一色阶叠加 + 色标
+                self.fig.subplots_adjust(left=0.14, right=0.86, top=0.92, bottom=0.14)
+                self.ax = self.fig.add_subplot(111)
+                colour_map = plt.get_cmap(cmap_key)
+                drawn = 0
+                for idx, v in enumerate(curves):
+                    try:
+                        z_real = np.asarray(v[1], dtype=float)          # Z'/ohm
+                        z_imag = np.asarray(v[5], dtype=float)          # -Z''/ohm
+                        if not np.isfinite(z_imag).any() or np.allclose(z_imag, 0.0):
+                            z_imag = -np.asarray(v[2], dtype=float)     # 退化为 -Z''
+                        mask = np.isfinite(z_real) & np.isfinite(z_imag)
+                        if mask.sum() < 2:
+                            continue
+                        step = max(1, int(mask.sum() // 12))
+                        self.ax.plot(z_real[mask], z_imag[mask], '-',
+                                     marker='o', markersize=2.2, markevery=step,
+                                     linewidth=1.4, alpha=0.85,
+                                     color=colour_map(idx / max(1, total_lines - 1)))
+                        drawn += 1
+                    except Exception:
+                        continue
+
+                if drawn == 0:
+                    self.ax.text(0.5, 0.5,
+                                 "No Nyquist curves drawn:\nno usable Z' / Z'' columns in these files",
+                                 ha='center', va='center', transform=self.ax.transAxes,
+                                 color='#D95319', fontsize=11)
+                    self.ax.set_title("Nyquist Overlay (0 spectra)", fontweight='bold')
+                    self.canvas.draw()
+                    return
+
+                # 色标：序列（时间）方向
+                from matplotlib.cm import ScalarMappable
+                from matplotlib.colors import Normalize
+                sm = ScalarMappable(norm=Normalize(vmin=1, vmax=max(2, total_lines)),
+                                    cmap=colour_map)
+                sm.set_array([])
+                bar = self.fig.colorbar(sm, ax=self.ax, fraction=0.035, pad=0.02)
+                bar.set_label("Sequence / Time index", fontweight='bold')
+                self.ax.set_aspect('equal', adjustable='box')   # 等比例但不改数据范围
+                self.ax.margins(0.05)
+                self._apply_scientific_grid(
+                    self.ax, f"Nyquist Overlay ({drawn} spectra)", "Z' ($\\Omega$)", "-Z'' ($\\Omega$)")
+                self.canvas.draw()
+                return
 
             if "3D Waterfall Point-Line" in style and total_lines >= 3:
                 self.fig.subplots_adjust(left=0.05, right=0.95, top=0.95, bottom=0.05)

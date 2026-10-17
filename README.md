@@ -230,6 +230,14 @@ drtcli project compare <目录A> <目录B> [--tolerance 1e-9]       # 逐谱逐�
 
 * 点击 **`🏔️ 3. Run Peak Deconvolution`**，系统采用多重伪 Voigt（Pseudo-Voigt）函数执行非线性拟合，并对各峰面积积分提炼极化阻抗。
 
+#### 批量预览的 Nyquist 序列叠加
+
+批量模块的 `Render Style` 里有 **`Nyquist Overlay (序列彩色叠加)`**：
+把预览目录里的所有 EIS 谱按文件顺序画成 `-Z''` vs `Z'` 的叠加图，颜色沿序列渐变
+（色阶由 `Colormap` 选项决定），带 `Sequence / Time index` 色标、等比例坐标与沿曲线的标记点
+—— 这是看"阻抗随循环/时间怎么演化"的标准画法。
+颜色按**文件顺序**（文件名里的数字）排列；若文件名不体现时间顺序，颜色也不代表时间。
+
 #### 分峰模型与峰数选择（可选）
 
 * **Peak Shape**：默认 `Pseudo-Voigt`（经验峰形，行为与此前一致）；
