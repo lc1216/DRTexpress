@@ -34,7 +34,7 @@ drtcli = "drtcli:main"
 
 [tool.setuptools]
 py-modules = ["main", "drtcli"]
-packages = ["core", "modules"]
+packages = ["core", "modules", "style"]
 
 # ---------------------------------------------------------------- 静态检查
 # 装了 ruff 之后：`ruff check .`（本仓库另有 stdlib 版检查：`python tools/lint_probe.py`）

@@ -2660,3 +2660,70 @@ CD 的 γ 在 τ→τ₀ 处有 **`1/(τ₀−τ)^β` 的可积发散**。朴素
 ---
 
 *点保留报告完。*
+
+---
+
+# 40. 颜色/色标代码迁入新包 `style/`，并支持色标范围钳制
+
+## 40.1 需求（四条）
+
+1. 模仿参考热图：色标可设范围（例如 0~20），**高于上限用上限颜色、低于下限用下限颜色**（默认行为）；
+2. 也可**手动设置**范围；
+3. **超出范围的颜色**可用**取色器或 RGB 数值**指定；
+4. 这些颜色与曲线样式的代码**放到一个新文件夹**，用 .py 放置。
+
+## 40.2 新包结构
+
+```
+style/
+  __init__.py     # 统一导出
+  colors.py       # 色阶目录 / 颜色解析 / 范围钳制 / 越界颜色   （不依赖 Qt）
+  curves.py       # 曲线样式（线宽/透明度/标记点）+ 按序列取色   （不依赖 Qt）
+```
+
+迁移走的代码：色阶目录（原来 10 行 `addItem` 写死在 `modules/drt_batch.py`）、
+按序列取色 `cmap(idx/(n-1))`、曲线线宽/标记点设置。
+
+`style/` 里**不放 Qt**：界面只负责把控件值传进来，逻辑全部可单测
+（`tests/test_style.py` 27 项不需要 QApplication）。
+
+## 40.3 钳制语义（关键）
+
+* `color_limits(values, cmap, vmin, vmax, under, over)` 一次算出范围、色阶、`extend` 与越界点数；
+* **默认**：`under`/`over` 留空 → 取色阶自身的首/末色，`extend='neither'`
+  —— 就是"超出范围用边界颜色"，不画箭头；
+* **自定义**：填了 `under`/`over` → `extend='both'`，colorbar 两端出现箭头，
+  越界颜色按用户给的颜色画；
+* 颜色输入支持 `#RRGGBB`、`R,G,B`（0~255 或 0~1 都行）、`#RRGGBBAA`、matplotlib 颜色名；
+  解析失败返回 `None`（当作用默认）。
+* 日志会报 `色标 color 0 ~ 20（低于下限 N 点、高于上限 M 点按边界颜色）`，
+  让"被压到边界"的样本数可见。
+
+热图侧的接法：`contourf(levels=linspace(vmin, vmax, 101), cmap=..., vmin=..., vmax=..., extend=...)`
+—— 因为 levels 只覆盖 [vmin, vmax]，**超出范围的值自然落到边界颜色**，
+配合 `set_under/set_over` 与 `extend` 就得到参考图的观感。
+
+## 40.4 验证
+
+* `tests/test_style.py` **27 项**：颜色解析（HEX/RGB/0~1/名称/垃圾输入）、范围解析
+  （自动/显式/反向交换/全 NaN）、默认 `under/over` 等于色阶首末色、**超出范围取边界颜色**
+  （用 `Normalize(clip=True)` 直接比对 0→55 与 50→50 的颜色相等）、越界计数、
+  `extend` 规则、色阶目录、序列取色、默认不做标记稀疏化、`apply_curve_style` 属性、`sample_curve`。
+* `tests/test_batch_color_range.py` **6 项**（界面接线）：控件存在且默认自动范围、
+  手动 0~20 时 `levels` 恰好是 [0, 20]、自动范围覆盖真实最大值、
+  文本设越界色（`#00ff00` / `0,0,255`）后 `cmap.get_under/get_over` 正确且 `extend=='both'`、
+  留空时 `extend=='neither'` 且等于色阶首末色、日志报范围。
+* 出图核对：合成 6 条 DRT（峰值远超 20）→ 热图色标 0~20，超出的 100 个点呈饱和红（上限色），
+  日志 `色标 color 0 ~ 20（高于上限 100 点按边界颜色）` ✓。
+
+## 40.5 诚实边界
+
+* 目前接好的是 **2D 热图**（`levels + vmin/vmax + extend`）与 **Nyquist 叠加的取色/色标**；
+  `3D Waterfall` 与 `Ridge Plot` 仍用原始色阶（要统一的话是下一步）。
+* `style/curves.py` 的样式预置已就位（含"默认每点都标"），
+  但平面/Nyquist 叠加的线条仍以既有参数绘制，只有取色走新包 —— 完整切换留待下一步。
+* 取色器走 `QColorDialog`，测试里不触发（headless 会阻塞）；只测文本→颜色的路径。
+
+---
+
+*样式包报告完。*

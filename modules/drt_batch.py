@@ -7,7 +7,9 @@ import numpy as np
 import pandas as pd
 from PyQt6.QtWidgets import (QWidget, QCheckBox, QSpinBox, QVBoxLayout, QHBoxLayout, QPushButton, 
                              QLabel, QFileDialog, QMessageBox, QGroupBox, 
-                             QComboBox, QLineEdit, QDoubleSpinBox, QGridLayout)
+                             QComboBox, QLineEdit, QDoubleSpinBox, QGridLayout,
+                             QColorDialog)
+from PyQt6.QtGui import QColor
 from PyQt6.QtCore import pyqtSignal, QThread
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
@@ -15,6 +17,9 @@ import matplotlib.pyplot as plt
 
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.io import read_eis
+from style.colors import (COLORMAP_CHOICES, build_cmap, color_limits, format_color,
+                          parse_color)
+from style.curves import CURVE_STYLES, CurveStyle, apply_curve_style, sequence_colors
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.project import write_manifest
 from core.reporting import summary_row, write_session_files, write_summary_workbook
@@ -467,16 +472,9 @@ class ModDrtBatch(QWidget):
         
         grid_ctrl.addWidget(QLabel("<b>Colormap:</b>"), 0, 4)
         self.dd_cmap = QComboBox()
-        self.dd_cmap.addItem("Coolwarm (冷暖红蓝渐变)", "coolwarm")
-        self.dd_cmap.addItem("Jet (经典彩虹色)", "jet")
-        self.dd_cmap.addItem("Rainbow (多彩霓虹色)", "rainbow")
-        self.dd_cmap.addItem("Seismic (极化深演红蓝)", "seismic")
-        self.dd_cmap.addItem("Viridis (高对比学术翠绿)", "viridis")
-        self.dd_cmap.addItem("Plasma (炫光极光黄紫)", "plasma")
-        self.dd_cmap.addItem("Inferno (暗夜炽热熔岩)", "inferno")
-        self.dd_cmap.addItem("Spectral (对称光谱蓝绿红)", "Spectral")
-        self.dd_cmap.addItem("RdYlBu (经典红黄深蓝)", "RdYlBu")
-        self.dd_cmap.addItem("Ocean (渐进蔚蓝深海)", "ocean")
+        # 色阶目录集中在 style/colors.py（原来写死在这里）
+        for label, key in COLORMAP_CHOICES:
+            self.dd_cmap.addItem(label, key)
         self.dd_cmap.currentIndexChanged.connect(self._render_current_view)
         grid_ctrl.addWidget(self.dd_cmap, 0, 5)
         
@@ -504,6 +502,60 @@ class ModDrtBatch(QWidget):
         )
         self.cb_equal_aspect.stateChanged.connect(self._render_current_view)
         grid_ctrl.addWidget(self.cb_equal_aspect, 2, 0, 1, 2)
+
+        # ---- 色标范围与"超出范围的颜色"（逻辑在 style/colors.py） ----
+        self.cb_cbar_manual = QCheckBox("手动色标范围")
+        self.cb_cbar_manual.setToolTip(
+            "勾选后按下面的最小/最大值定色标；超出范围的值用边界颜色渲染"
+            "（高于最大值 = 最大值颜色，低于最小值 = 最小值颜色），这是默认行为。")
+        self.cb_cbar_manual.stateChanged.connect(self._render_current_view)
+        grid_ctrl.addWidget(self.cb_cbar_manual, 3, 0)
+
+        hb_cbar = QHBoxLayout()
+        self.spin_cbar_min = QDoubleSpinBox(); self.spin_cbar_min.setRange(-1e9, 1e9)
+        self.spin_cbar_min.setDecimals(2); self.spin_cbar_min.setValue(0.0)
+        self.spin_cbar_min.setMaximumWidth(90)
+        self.spin_cbar_max = QDoubleSpinBox(); self.spin_cbar_max.setRange(-1e9, 1e9)
+        self.spin_cbar_max.setDecimals(2); self.spin_cbar_max.setValue(20.0)
+        self.spin_cbar_max.setMaximumWidth(90)
+        self.spin_cbar_min.valueChanged.connect(self._render_current_view)
+        self.spin_cbar_max.valueChanged.connect(self._render_current_view)
+        hb_cbar.addWidget(QLabel("min"))
+        hb_cbar.addWidget(self.spin_cbar_min)
+        hb_cbar.addWidget(QLabel("max"))
+        hb_cbar.addWidget(self.spin_cbar_max)
+        grid_ctrl.addLayout(hb_cbar, 3, 1, 1, 3)
+
+        self.edit_under = QLineEdit()
+        self.edit_under.setPlaceholderText("低于下限的颜色（HEX / R,G,B，空=色阶首色）")
+        self.edit_under.editingFinished.connect(self._render_current_view)
+        btn_pick_under = QPushButton("🎨"); btn_pick_under.setMaximumWidth(34)
+        btn_pick_under.setToolTip("用取色器选择低于范围的颜色")
+        btn_pick_under.clicked.connect(lambda: self._pick_color(self.edit_under))
+
+        self.edit_over = QLineEdit()
+        self.edit_over.setPlaceholderText("高于上限的颜色（HEX / R,G,B，空=色阶末色）")
+        self.edit_over.editingFinished.connect(self._render_current_view)
+        btn_pick_over = QPushButton("🎨"); btn_pick_over.setMaximumWidth(34)
+        btn_pick_over.setToolTip("用取色器选择高于范围的颜色")
+        btn_pick_over.clicked.connect(lambda: self._pick_color(self.edit_over))
+
+        hb_under = QHBoxLayout()
+        hb_under.addWidget(QLabel("under")); hb_under.addWidget(self.edit_under)
+        hb_under.addWidget(btn_pick_under)
+        grid_ctrl.addLayout(hb_under, 4, 0, 1, 3)
+
+        hb_over = QHBoxLayout()
+        hb_over.addWidget(QLabel("over")); hb_over.addWidget(self.edit_over)
+        hb_over.addWidget(btn_pick_over)
+        grid_ctrl.addLayout(hb_over, 4, 3, 1, 3)
+
+        grid_ctrl.addWidget(QLabel("<b>Curve Style:</b>"), 5, 0)
+        self.dd_curve_style = QComboBox()
+        for style_name in CURVE_STYLES:
+            self.dd_curve_style.addItem(style_name)
+        self.dd_curve_style.currentIndexChanged.connect(self._render_current_view)
+        grid_ctrl.addWidget(self.dd_curve_style, 5, 1, 1, 3)
 
         grid_ctrl.addWidget(QLabel("<b>Ratio (H:W):</b>"), 2, 2)
         hb_aspect = QHBoxLayout()
@@ -535,6 +587,30 @@ class ModDrtBatch(QWidget):
             self.dd_render_style.addItems(["Plane Curve (平面曲线)", "2D Map (二维图)", "Ridge Plot (山脉图)"])
         self.dd_render_style.blockSignals(False)
         self._render_current_view()
+
+    def _pick_color(self, target: QLineEdit):
+        """取色器选颜色，写回文本框（HEX）；空值表示用色阶自身的边界色。"""
+        current = parse_color(target.text()) or (0.0, 0.0, 0.0, 1.0)
+        chosen = QColorDialog.getColor(QColor.fromRgbF(*current), self, "选择超出范围的颜色")
+        if chosen.isValid():
+            target.setText(format_color(chosen.getRgbF()))
+            self._render_current_view()
+
+    def _color_limits_for(self, values):
+        """按控件状态算本次绘图的色标配置（范围 + 越界颜色 + extend）。"""
+        vmin = vmax = None
+        if getattr(self, "cb_cbar_manual", None) is not None and self.cb_cbar_manual.isChecked():
+            vmin = float(self.spin_cbar_min.value())
+            vmax = float(self.spin_cbar_max.value())
+        return color_limits(
+            values, self.dd_cmap.currentData(), vmin=vmin, vmax=vmax,
+            under=self.edit_under.text() if hasattr(self, "edit_under") else None,
+            over=self.edit_over.text() if hasattr(self, "edit_over") else None,
+        )
+
+    def _curve_style(self) -> CurveStyle:
+        name = self.dd_curve_style.currentText() if hasattr(self, "dd_curve_style") else None
+        return CURVE_STYLES.get(name, CurveStyle())
 
     def _y_offset_step(self) -> float:
         """电流的纵向偏移步长；未勾选时返回 0。"""
@@ -770,7 +846,7 @@ class ModDrtBatch(QWidget):
                 # 原位 EIS 演化的标准画法：-Z'' vs Z'，按序列用统一色阶叠加 + 色标
                 self.fig.subplots_adjust(left=0.14, right=0.86, top=0.92, bottom=0.14)
                 self.ax = self.fig.add_subplot(111)
-                colour_map = plt.get_cmap(cmap_key)
+                sequence_palette = sequence_colors(max(1, total_lines), cmap_key)
                 offset_step = self._y_offset_step()
                 drawn = 0
                 for idx, v in enumerate(curves):
@@ -785,10 +861,10 @@ class ModDrtBatch(QWidget):
                         y_shift = idx * offset_step
                         # 每个频点都画标记（用户明确要求：不要把点稀疏化）。
                         # 之前用 markevery=step 每 ~12 点才标一个，看起来像"点被删了"。
-                        self.ax.plot(z_real[mask], z_imag[mask] + y_shift, '-',
-                                     marker='o', markersize=2.4,
-                                     linewidth=1.2, alpha=0.85,
-                                     color=colour_map(idx / max(1, total_lines - 1)))
+                        line, = self.ax.plot(
+                            z_real[mask], z_imag[mask] + y_shift, '-',
+                            color=sequence_palette[min(idx, len(sequence_palette) - 1)])
+                        apply_curve_style(line, self._curve_style())
                         drawn += 1
                     except Exception:
                         continue
@@ -802,11 +878,12 @@ class ModDrtBatch(QWidget):
                     self.canvas.draw()
                     return
 
-                # 色标：序列（时间）方向
+                # 色标：序列（时间）方向；色阶来自 style.colors（含 under/over 边界色）
                 from matplotlib.cm import ScalarMappable
                 from matplotlib.colors import Normalize
+                bar_cmap = build_cmap(cmap_key)
                 sm = ScalarMappable(norm=Normalize(vmin=1, vmax=max(2, total_lines)),
-                                    cmap=colour_map)
+                                    cmap=bar_cmap)
                 sm.set_array([])
                 bar = self.fig.colorbar(sm, ax=self.ax, fraction=0.035, pad=0.02)
                 bar.set_label("Sequence / Time index", fontweight='bold')
@@ -839,10 +916,11 @@ class ModDrtBatch(QWidget):
                 self.ax = self.fig.add_subplot(111)
 
                 offset_step = self._y_offset_step()
+                plane_palette = sequence_colors(max(1, total_lines), cmap_key)
                 for idx, v in enumerate(curves):
-                    line_color = plt.get_cmap(cmap_key)(idx / max(1, total_lines - 1))
-                    self.ax.plot(v[x_idx], v[y_idx] + idx * offset_step, '-',
-                                 color=line_color, linewidth=1.5, alpha=0.8)
+                    line, = self.ax.plot(v[x_idx], v[y_idx] + idx * offset_step, '-',
+                                         color=plane_palette[min(idx, len(plane_palette) - 1)])
+                    apply_curve_style(line, self._curve_style())
 
                 if x_idx == 0: 
                     self.ax.set_xscale('log')
@@ -926,11 +1004,17 @@ class ModDrtBatch(QWidget):
                 y_mesh_indices = np.arange(z_matrix.shape[0])
                 X_mesh, Y_mesh = np.meshgrid(x_mesh, y_mesh_indices)
 
-                contour_plot = self.ax.contourf(X_mesh, Y_mesh, z_matrix, levels=100, cmap=cmap_key)
+                # 色标范围钳制：超出 [vmin, vmax] 用边界颜色（默认），也可手动设范围与越界色
+                limits = self._color_limits_for(z_matrix)
+                levels = np.linspace(limits.vmin, limits.vmax, 101)
+                contour_plot = self.ax.contourf(
+                    X_mesh, Y_mesh, z_matrix, levels=levels, cmap=limits.cmap,
+                    vmin=limits.vmin, vmax=limits.vmax, extend=limits.extend)
 
                 cbar_ax = self.fig.add_axes([0.85, 0.15, 0.03, 0.77])
                 cbar = self.fig.colorbar(contour_plot, cbar_ax)
                 cbar.set_label(y_col, fontweight='bold')
+                self.log_ready.emit(f"ℹ️ 色标 {limits.describe()}")
 
                 if x_col in ["Tau_s", "Freq_Hz"]:
                     self.ax.set_xscale('log')
