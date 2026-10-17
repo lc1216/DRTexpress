@@ -19,7 +19,7 @@ from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.io import read_eis
 from style.colors import (COLORMAP_CHOICES, build_cmap, color_limits, format_color,
                           parse_color)
-from style.axes import AxisLimits, apply_axis_limits
+from style.axes import AxisLimits, apply_axis_limits, voltage_profile
 from style.curves import CURVE_STYLES, CurveStyle, apply_curve_style, sequence_colors
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.project import write_manifest
@@ -623,31 +623,50 @@ class ModDrtBatch(QWidget):
         self.spin_axis_y_max.setValue(55.0); self.spin_axis_y_max.setMaximumWidth(100)
         axis_grid.addWidget(self.spin_axis_y_max, 3, 3)
 
-        self.cb_axis_y_log10 = QCheckBox("Y 按 log10 输入")
-        self.cb_axis_y_log10.setToolTip("纵轴通常是线性（序号/γ），保持不勾即可")
-        axis_grid.addWidget(self.cb_axis_y_log10, 4, 0, 1, 4)
-
         for _spin in (self.spin_axis_x_min, self.spin_axis_x_max,
                       self.spin_axis_y_min, self.spin_axis_y_max):
             _spin.valueChanged.connect(self._render_current_view)
-        for _box in (self.cb_axis_x_log10, self.cb_axis_y_log10):
+        for _box in (self.cb_axis_x_log10,):
             _box.stateChanged.connect(self._render_current_view)
 
-        axis_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        axis_buttons.rejected.connect(self._axis_dialog.reject)
-        axis_buttons.clicked.connect(lambda _: self._axis_dialog.accept())
-        axis_grid.addWidget(axis_buttons, 5, 0, 1, 4)
+        # 纵轴改用电压：原位 DRT 热图的常规画法（参考图纵轴是 Potential）
+        self.cb_axis_voltage = QCheckBox("纵轴用电压（初 → 末 → 初）")
+        self.cb_axis_voltage.setToolTip(
+            "勾选后纵轴由时间序号换成电位，按 电压初→电压末→电压初 的三角扫描映射")
+        self.cb_axis_voltage.stateChanged.connect(self._render_current_view)
+        axis_grid.addWidget(self.cb_axis_voltage, 4, 0, 1, 4)
 
-        plot_grid.addWidget(QLabel("<b>Ratio (H:W):</b>"), 2, 2)
+        hb_volt = QHBoxLayout()
+        self.spin_v_start = QDoubleSpinBox(); self.spin_v_start.setRange(-10.0, 10.0)
+        self.spin_v_start.setDecimals(2); self.spin_v_start.setValue(1.5); self.spin_v_start.setMaximumWidth(90)
+        self.spin_v_end = QDoubleSpinBox(); self.spin_v_end.setRange(-10.0, 10.0)
+        self.spin_v_end.setDecimals(2); self.spin_v_end.setValue(4.3); self.spin_v_end.setMaximumWidth(90)
+        self.spin_v_back = QDoubleSpinBox(); self.spin_v_back.setRange(-10.0, 10.0)
+        self.spin_v_back.setDecimals(2); self.spin_v_back.setValue(1.5); self.spin_v_back.setMaximumWidth(90)
+        for _spin in (self.spin_v_start, self.spin_v_end, self.spin_v_back):
+            _spin.valueChanged.connect(self._render_current_view)
+        hb_volt.addWidget(QLabel("初")); hb_volt.addWidget(self.spin_v_start)
+        hb_volt.addWidget(QLabel("末")); hb_volt.addWidget(self.spin_v_end)
+        hb_volt.addWidget(QLabel("回")); hb_volt.addWidget(self.spin_v_back)
+        hb_volt.addStretch(1)
+        axis_grid.addLayout(hb_volt, 5, 0, 1, 4)
+
+        # 画框比例（从 Plot Settings 移过来）——控件在本段之后才创建，
+        # 所以这里**先创建**它们再放进 axis_grid（否则 UnboundLocalError）
         hb_aspect = QHBoxLayout()
         self.spin_aspect_h = QDoubleSpinBox(); self.spin_aspect_h.setRange(0.1, 10.0); self.spin_aspect_h.setValue(3.0); self.spin_aspect_h.setSingleStep(0.5); self.spin_aspect_h.setDecimals(1)
         self.spin_aspect_w = QDoubleSpinBox(); self.spin_aspect_w.setRange(0.1, 10.0); self.spin_aspect_w.setValue(4.0); self.spin_aspect_w.setSingleStep(0.5); self.spin_aspect_w.setDecimals(1)
         self.spin_aspect_h.valueChanged.connect(self._render_current_view)
         self.spin_aspect_w.valueChanged.connect(self._render_current_view)
         hb_aspect.addWidget(self.spin_aspect_h); hb_aspect.addWidget(QLabel(":")); hb_aspect.addWidget(self.spin_aspect_w)
-        # Ratio 控件与上面的标签同列（标签在 1,2，控件横跨 1,3）
-        plot_grid.addLayout(hb_aspect, 2, 3)
-        
+        axis_grid.addWidget(QLabel("<b>Ratio (H:W):</b>"), 6, 0)
+        axis_grid.addLayout(hb_aspect, 6, 1, 1, 3)
+
+        axis_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        axis_buttons.rejected.connect(self._axis_dialog.reject)
+        axis_buttons.clicked.connect(lambda _: self._axis_dialog.accept())
+        axis_grid.addWidget(axis_buttons, 7, 0, 1, 4)
+
         right_layout.addLayout(grid_ctrl)
         
         self.fig = Figure()
@@ -680,15 +699,38 @@ class ModDrtBatch(QWidget):
         return AxisLimits(
             x_min=float(self.spin_axis_x_min.value()), x_max=float(self.spin_axis_x_max.value()),
             y_min=float(self.spin_axis_y_min.value()), y_max=float(self.spin_axis_y_max.value()),
-            log10_x=self.cb_axis_x_log10.isChecked(), log10_y=self.cb_axis_y_log10.isChecked(),
+            log10_x=self.cb_axis_x_log10.isChecked(), log10_y=False,
+            use_voltage_y=getattr(self, "cb_axis_voltage", None) is not None
+            and self.cb_axis_voltage.isChecked(),
+            voltage_start=float(self.spin_v_start.value()) if hasattr(self, "spin_v_start") else 1.5,
+            voltage_end=float(self.spin_v_end.value()) if hasattr(self, "spin_v_end") else 4.3,
+            voltage_back=float(self.spin_v_back.value()) if hasattr(self, "spin_v_back") else 1.5,
         )
+
+    def _voltage_axis(self):
+        """纵轴是否用电压、以及 初/末/回 三个电位。与"手动坐标范围"开关**无关**。
+
+        （踩过：第一版把电压设置塞进 `_axis_limits()`，而该函数在自动模式下返回 None，
+        于是勾了"纵轴用电压"也没反应。）
+        """
+        if getattr(self, "cb_axis_voltage", None) is None:
+            return False, 1.5, 4.3, 1.5
+        return (self.cb_axis_voltage.isChecked(),
+                float(self.spin_v_start.value()),
+                float(self.spin_v_end.value()),
+                float(self.spin_v_back.value()))
 
     def _refresh_axis_button(self, *_):
         limits = self._axis_limits()
-        if limits is None:
-            self.btn_axis_range.setText("📐 Axes: auto")
+        parts = []
+        if limits is not None:
+            parts.append(limits.describe())
         else:
-            self.btn_axis_range.setText("📐 Axes: " + limits.describe())
+            parts.append("auto")
+        enabled, v_start, v_end, v_back = self._voltage_axis()
+        if enabled:
+            parts.append(f"V {v_start:g}→{v_end:g}→{v_back:g}")
+        self.btn_axis_range.setText("📐 Axes: " + " | ".join(parts))
 
     def _open_plot_settings(self):
         self._refresh_plot_settings_button()
@@ -1129,8 +1171,15 @@ class ModDrtBatch(QWidget):
                     self._apply_scientific_grid(self.ax, "DRT 2D Contour Map", x_col, "Chronological Step Index (p -> n)")
                     return
 
-                y_mesh_indices = np.arange(z_matrix.shape[0])
-                X_mesh, Y_mesh = np.meshgrid(x_mesh, y_mesh_indices)
+                v_enabled, v_start, v_end, v_back = self._voltage_axis()
+                if v_enabled:
+                    # 纵轴用电位：按 初→末→初 三角扫描映射（原位 DRT 热图的常规画法）
+                    y_axis_values = voltage_profile(z_matrix.shape[0], v_start, v_end, v_back)
+                    y_axis_label = "Potential (V)"
+                else:
+                    y_axis_values = np.arange(z_matrix.shape[0])
+                    y_axis_label = "Chronological Step Index (p -> n)"
+                X_mesh, Y_mesh = np.meshgrid(x_mesh, y_axis_values)
 
                 # 色标范围钳制：超出 [vmin, vmax] 用边界颜色（默认），也可手动设范围与越界色
                 limits = self._color_limits_for(z_matrix)
@@ -1146,7 +1195,7 @@ class ModDrtBatch(QWidget):
 
                 if x_col in ["Tau_s", "Freq_Hz"]:
                     self.ax.set_xscale('log')
-                self._apply_scientific_grid(self.ax, "DRT 2D Contour Map", x_col, "Chronological Step Index (p -> n)")
+                self._apply_scientific_grid(self.ax, "DRT 2D Contour Map", x_col, y_axis_label)
                 
             elif "Ridge Plot" in style:
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)

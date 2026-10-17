@@ -15,10 +15,11 @@ from modules.drt_batch import ModDrtBatch
 
 MOVED_WIDGETS = (
     "cb_y_offset", "spin_y_offset", "cb_equal_aspect",
-    "spin_aspect_h", "spin_aspect_w",
     "cb_cbar_manual", "spin_cbar_min", "spin_cbar_max",
     "edit_under", "edit_over", "dd_curve_style",
 )
+# 注意：spin_aspect_h / spin_aspect_w（Ratio H:W）已按用户要求再移入 Axis Range 弹窗，
+# 因此不在本列表里 —— 它们的归属由 tests/test_voltage_axis.py 覆盖。
 STAYS_ON_PANEL = ("dd_panel_view", "dd_render_style")
 # 注意：dd_cmap 已按用户要求迁入 Plot Settings 弹窗，不再属于第一行
 

@@ -2837,3 +2837,49 @@ under/over 颜色、Curve Style），要求**收成一个控件**、点击弹窗
 ---
 
 *坐标范围报告完。*
+
+---
+
+# 43. Ratio 移入 Axis、删掉 Y-log10、新增电压轴（初→末→初）
+
+## 43.1 三处调整
+
+1. `Ratio (H:W)` 的两个数值框从 Plot Settings 移到 **Axis Range** 弹窗（放在最后一行）；
+2. 删掉 Axis Range 里的 **`Y 按 log10 输入`**（纵轴基本是序号/γ/电位，做对数输入没意义）；
+3. Axis Range 新增 **电压轴**：`纵轴用电压（初 → 末 → 初）` 勾选项 + 三个数值框，
+   默认 **1.5V - 4.3V - 1.5V**。勾上后 2D 热图的纵轴从"时间序号"换成 **`Potential (V)`**
+   —— 正是参考图那种 `1.5 → 4.3 → 1.5` 的三角扫描，热图因此呈现"折返"的形状。
+
+## 43.2 逻辑放在 `style/axes.py`
+
+* `voltage_profile(n, v_start, v_end, v_back)`：前半段 `linspace(v_start, v_end)`（含折返点），
+  后半段 `linspace(v_end, v_back)`（去掉重复的折返点），长度恰为 n；
+  实测 `n=5 → [1.5, 2.9, 4.3, 2.9, 1.5]`，`n=10 → 1.5 … 4.3 … 1.5` ✓；
+* `voltage_axis_limits(profile)`：给纵轴显示范围兜底（空数据退回 0~1）；
+* `AxisLimits` 增加 `use_voltage_y / voltage_start / voltage_end / voltage_back`。
+
+## 43.3 三个我自己踩的坑
+
+1. **`hb_aspect` 在创建之前就被引用**：Ratio 控件原本在 Plot Settings 段落里创建，
+   而 Axis 弹窗那段在它之前，直接 `UnboundLocalError`。改法：在 Axis 弹窗里**先创建**
+   `hb_aspect` 与两个数值框，再加入布局。
+2. **电压开关被"手动范围"挡住**：第一版把电压设置塞进 `_axis_limits()`，
+   而该函数在"手动坐标范围"未勾选时返回 `None`，于是勾了"纵轴用电压"毫无反应
+   （实测 `ylabel` 仍是 Step Index）。改法：新增独立的 `_voltage_axis()` 助手，
+   电压模式与手动范围**互不依赖**。
+3. **锚点撞车**：`"DRT 2D Contour Map"` 那行标题在文件里有 3 处（空数据分支也用了），
+   断言直接挡住写入 —— 加上 `set_xscale` 上下文才唯一定位。
+
+## 43.4 验证
+
+* `tests/test_voltage_axis.py` **11 项**：三角扫描形状（`[1.5,2.9,4.3,2.9,1.5]`）、
+  默认值、自定义"回"值、前半段单调升/后半段单调降、n=0/1/2 边界、`voltage_axis_limits`、
+  Ratio 两个数值框在 Axis 弹窗且不在 Plot Settings、
+  `cb_axis_y_log10` **已不存在**、电压控件默认 1.5/4.3/1.5、
+  开启后 `ylabel == "Potential (V)"` 且 `ylim ≈ (1.5, 4.3)`、按钮显示 `V 1.5→4.3→1.5`、
+  **电压模式与手动范围开关无关**、关掉后回到 Step Index。
+* 同步了两条旧测试（`Y-log10` 删除、`Ratio` 迁出 Plot Settings —— 都是本次要求）。
+
+---
+
+*电压轴报告完。*

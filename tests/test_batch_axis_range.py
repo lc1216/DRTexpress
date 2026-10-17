@@ -67,10 +67,12 @@ def test_axis_button_and_dialog_exist(qapp):
     assert "auto" in module.btn_axis_range.text().lower()
 
     assert isinstance(module._axis_dialog, QDialog)
+    # 注意：cb_axis_y_log10 已按用户要求删除；Ratio(H:W) 的两个数值框移到了本弹窗
     for name in ("cb_axis_manual", "spin_axis_x_min", "spin_axis_x_max",
-                 "spin_axis_y_min", "spin_axis_y_max",
-                 "cb_axis_x_log10", "cb_axis_y_log10"):
+                 "spin_axis_y_min", "spin_axis_y_max", "cb_axis_x_log10",
+                 "spin_aspect_h", "spin_aspect_w"):
         assert hasattr(module, name), name
+    assert not hasattr(module, "cb_axis_y_log10"), "Y 按 log10 的控件应当已删除"
 
 
 def test_manual_range_is_applied_to_the_map(qapp, tmp_workdir):
@@ -81,7 +83,6 @@ def test_manual_range_is_applied_to_the_map(qapp, tmp_workdir):
     module.cb_axis_x_log10.setChecked(True)
     module.spin_axis_y_min.setValue(0.0)
     module.spin_axis_y_max.setValue(30.0)
-    module.cb_axis_y_log10.setChecked(False)
 
     module._render_current_view()
 

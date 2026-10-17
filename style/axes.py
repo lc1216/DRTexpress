@@ -29,6 +29,11 @@ class AxisLimits:
     y_max: Optional[float] = None
     log10_x: bool = True
     log10_y: bool = False
+    # 纵轴改用电压（原位 DRT 热图）：按 初-末-初 三角扫描把序号映射成电位
+    use_voltage_y: bool = False
+    voltage_start: float = 1.5
+    voltage_end: float = 4.3
+    voltage_back: Optional[float] = 1.5
 
     @property
     def has_x(self) -> bool:
@@ -101,3 +106,39 @@ def apply_axis_limits(ax, limits: Optional[AxisLimits]) -> bool:
         changed = changed or bool(np.allclose(ax.get_ylim(), pair_y, rtol=1e-9, atol=0.0))
 
     return changed
+
+
+# ---------------------------------------------------------------- 电压轴
+def voltage_profile(n_points: int, v_start: float = 1.5, v_end: float = 4.3,
+                    v_back: Optional[float] = None) -> np.ndarray:
+    """把"时间序号"映射成电位：先由 `v_start` 充/放到 `v_end`，再回到 `v_back`。
+
+    这正是原位 DRT 热图的纵轴含义（参考图里标的是 `Potential (V vs. Na/Na+)`，
+    色标走 1.5 → 4.3 再回 1.5）。默认 `v_back = v_start`（1.5V-4.3V-1.5V）。
+
+    分段：前半段上升（含折返点），后半段下降；两段都用线性插值，
+    因此产出的长度为 `n_points`、首尾分别等于 `v_start` 与 `v_back`。
+    """
+    count = int(n_points)
+    if count <= 0:
+        return np.zeros(0, dtype=float)
+    if count == 1:
+        return np.array([float(v_start)], dtype=float)
+
+    back = float(v_start if v_back is None else v_back)
+    turn = count // 2                      # 折返点索引（含）
+    rising = np.linspace(float(v_start), float(v_end), turn + 1)
+    falling = np.linspace(float(v_end), back, count - turn)[1:]
+    return np.concatenate([rising, falling])
+
+
+def voltage_axis_limits(profile: np.ndarray) -> Tuple[float, float]:
+    """电压轴的显示范围：取 profile 的 min/max（空数组时退回 0~1）。"""
+    array = np.asarray(profile, dtype=float).ravel()
+    finite = array[np.isfinite(array)]
+    if finite.size == 0:
+        return 0.0, 1.0
+    low, high = float(np.min(finite)), float(np.max(finite))
+    if high <= low:
+        high = low + 1.0
+    return low, high
