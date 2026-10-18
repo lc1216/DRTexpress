@@ -186,11 +186,17 @@ class TextStyle:
     size: float = 11.0
     tick_width_x: float = 0.8
     tick_width_y: float = 0.8
+    tick_length_x: float = 3.5
+    tick_length_y: float = 3.5
     spine_width: float = 1.0
+    show_title: bool = True
+    show_x_label: bool = True
+    show_y_label: bool = True
 
     def describe(self) -> str:
         return (f"{self.family} {self.size:g}pt，刻度 X{self.tick_width_x:g}/"
-                f"Y{self.tick_width_y:g}，边框 {self.spine_width:g}")
+                f"Y{self.tick_width_y:g}，长度 {self.tick_length_x:g}/{self.tick_length_y:g}，"
+                f"边框 {self.spine_width:g}")
 
 
 def apply_text_and_frame(ax, style: Optional[TextStyle]) -> bool:
@@ -206,21 +212,53 @@ def apply_text_and_frame(ax, style: Optional[TextStyle]) -> bool:
     size = max(1.0, float(style.size))
     tick_x = max(0.1, float(style.tick_width_x))
     tick_y = max(0.1, float(style.tick_width_y))
+    length_x = max(0.0, float(style.tick_length_x))
+    length_y = max(0.0, float(style.tick_length_y))
     spine = max(0.1, float(style.spine_width))
 
-    ax.title.set_fontsize(size)
-    ax.title.set_fontfamily(family)
-    for axis in (ax.xaxis, ax.yaxis):
-        axis.label.set_fontsize(size)
-        axis.label.set_fontfamily(family)
+    # 标题 / 轴标签：可分别隐藏（用户要求"图片里的几个标签可以控制是否显示"）
+    ax.title.set_visible(bool(style.show_title))
+    if style.show_title:
+        ax.title.set_fontsize(size)
+        ax.title.set_fontfamily(family)
 
-    # 刻度：粗细可分别控制；标签字号按同一个 size
-    ax.tick_params(axis="x", width=tick_x, labelsize=size, labelfontfamily=family)
-    ax.tick_params(axis="y", width=tick_y, labelsize=size, labelfontfamily=family)
-    ax.tick_params(which="minor", axis="x", width=tick_x)
-    ax.tick_params(which="minor", axis="y", width=tick_y)
+    for axis, visible in ((ax.xaxis, style.show_x_label), (ax.yaxis, style.show_y_label)):
+        axis.label.set_visible(bool(visible))
+        if visible:
+            axis.label.set_fontsize(size)
+            axis.label.set_fontfamily(family)
+
+    # 刻度：粗细与**长度**都可分别控制；标签字号按同一个 size
+    ax.tick_params(axis="x", width=tick_x, length=length_x, labelsize=size,
+                   labelfontfamily=family)
+    ax.tick_params(axis="y", width=tick_y, length=length_y, labelsize=size,
+                   labelfontfamily=family)
+    ax.tick_params(which="minor", axis="x", width=tick_x, length=length_x * 0.6)
+    ax.tick_params(which="minor", axis="y", width=tick_y, length=length_y * 0.6)
 
     for spine_object in ax.spines.values():
         spine_object.set_linewidth(spine)
 
     return True
+
+
+def folded_tick_positions(n_points: int, bottom_shift: float = 0.0,
+                          top_shift: float = 0.0) -> list:
+    """折叠轴的三个刻度位置，允许把**下边沿**上移、**上边沿**下移（位置单位）。
+
+    用户要求"纵轴上边沿和下边沿的电压标签上下移动，并且分别控制"：
+    * `bottom_shift > 0`  → 下边沿标签往上挪；
+    * `top_shift > 0`     → 上边沿标签往下挪；
+    中点固定在 `(n-1)/2`，且结果按升序返回、夹在轴范围内。
+    """
+    count = int(n_points)
+    if count < 2:
+        return [0.0]
+    span = float(count - 1)
+    # 关键：偏移上限只能到 45% 跨度。否则边沿标签会贴到中点、三点重合，
+    # matplotlib 会抛 "FixedLocator locations (2) != labels (3)"（实测踩过）。
+    limit = 0.45 * span
+    low = float(np.clip(bottom_shift, 0.0, limit))
+    high = float(np.clip(top_shift, 0.0, limit))
+    mid = span / 2.0
+    return [low, mid, span - high]

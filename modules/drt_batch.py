@@ -20,7 +20,8 @@ from core.io import read_eis
 from style.colors import (COLORMAP_CHOICES, build_cmap, color_limits, format_color,
                           parse_color)
 from style.axes import (AxisLimits, TextStyle, apply_axis_limits,
-                        apply_text_and_frame, available_font_families, voltage_profile)
+                        apply_text_and_frame, available_font_families,
+                        folded_tick_positions)
 from style.curves import CURVE_STYLES, CurveStyle, apply_curve_style, sequence_colors
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.project import write_manifest
@@ -712,11 +713,60 @@ class ModDrtBatch(QWidget):
         self.spin_spine_width.valueChanged.connect(self._render_current_view)
         axis_grid.addWidget(self.spin_spine_width, 9, 1)
 
+        # ---- 刻度长度（X / Y 分别控制） ----
+        axis_grid.addWidget(QLabel("X 刻度长度"), 10, 0)
+        self.spin_tick_len_x = QDoubleSpinBox()
+        self.spin_tick_len_x.setRange(0.0, 30.0); self.spin_tick_len_x.setDecimals(1)
+        self.spin_tick_len_x.setSingleStep(0.5); self.spin_tick_len_x.setValue(3.5)
+        self.spin_tick_len_x.setMaximumWidth(90)
+        self.spin_tick_len_x.valueChanged.connect(self._render_current_view)
+        axis_grid.addWidget(self.spin_tick_len_x, 10, 1)
+        axis_grid.addWidget(QLabel("Y 刻度长度"), 10, 2)
+        self.spin_tick_len_y = QDoubleSpinBox()
+        self.spin_tick_len_y.setRange(0.0, 30.0); self.spin_tick_len_y.setDecimals(1)
+        self.spin_tick_len_y.setSingleStep(0.5); self.spin_tick_len_y.setValue(3.5)
+        self.spin_tick_len_y.setMaximumWidth(90)
+        self.spin_tick_len_y.valueChanged.connect(self._render_current_view)
+        axis_grid.addWidget(self.spin_tick_len_y, 10, 3)
+
+        # ---- 标签显隐（标题 / 横轴标签 / 纵轴标签） ----
+        hb_labels = QHBoxLayout()
+        self.cb_show_title = QCheckBox("显示标题")
+        self.cb_show_title.setChecked(True)
+        self.cb_show_xlabel = QCheckBox("显示横轴标签")
+        self.cb_show_xlabel.setChecked(True)
+        self.cb_show_ylabel = QCheckBox("显示纵轴标签")
+        self.cb_show_ylabel.setChecked(True)
+        for _box in (self.cb_show_title, self.cb_show_xlabel, self.cb_show_ylabel):
+            _box.stateChanged.connect(self._render_current_view)
+            hb_labels.addWidget(_box)
+        hb_labels.addStretch(1)
+        axis_grid.addLayout(hb_labels, 11, 0, 1, 4)
+
+        # ---- 纵轴上下边沿电压标签的上下移动（分别控制） ----
+        axis_grid.addWidget(QLabel("上边沿标签下移"), 12, 0)
+        self.spin_top_label_shift = QDoubleSpinBox()
+        self.spin_top_label_shift.setRange(0.0, 1000.0); self.spin_top_label_shift.setDecimals(2)
+        self.spin_top_label_shift.setSingleStep(0.5); self.spin_top_label_shift.setValue(0.0)
+        self.spin_top_label_shift.setMaximumWidth(90)
+        self.spin_top_label_shift.setToolTip("单位与纵轴一致（位置）；0 表示贴着上边沿")
+        self.spin_top_label_shift.valueChanged.connect(self._render_current_view)
+        axis_grid.addWidget(self.spin_top_label_shift, 12, 1)
+        axis_grid.addWidget(QLabel("下边沿标签上移"), 12, 2)
+        self.spin_bottom_label_shift = QDoubleSpinBox()
+        self.spin_bottom_label_shift.setRange(0.0, 1000.0); self.spin_bottom_label_shift.setDecimals(2)
+        self.spin_bottom_label_shift.setSingleStep(0.5); self.spin_bottom_label_shift.setValue(0.0)
+        self.spin_bottom_label_shift.setMaximumWidth(90)
+        self.spin_bottom_label_shift.setToolTip("单位与纵轴一致（位置）；0 表示贴着下边沿")
+        self.spin_bottom_label_shift.valueChanged.connect(self._render_current_view)
+        axis_grid.addWidget(self.spin_bottom_label_shift, 12, 3)
+
         axis_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         axis_buttons.rejected.connect(self._axis_dialog.reject)
         axis_buttons.clicked.connect(lambda _: self._axis_dialog.accept())
         # 注意：行号必须不与上面任何控件重叠（重叠会让控件点不到）
-        axis_grid.addWidget(axis_buttons, 10, 0, 1, 4)
+        # 行号必须与上面任何控件都不重叠（重叠会让控件点不到）
+        axis_grid.addWidget(axis_buttons, 13, 0, 1, 4)
 
         right_layout.addLayout(grid_ctrl)
         
@@ -768,6 +818,13 @@ class ModDrtBatch(QWidget):
             tick_width_x=float(self.spin_tick_width_x.value()) if hasattr(self, "spin_tick_width_x") else 0.8,
             tick_width_y=float(self.spin_tick_width_y.value()) if hasattr(self, "spin_tick_width_y") else 0.8,
             spine_width=float(self.spin_spine_width.value()) if hasattr(self, "spin_spine_width") else 1.0,
+            tick_length_x=(float(self.spin_tick_len_x.value())
+                           if hasattr(self, "spin_tick_len_x") else 3.5),
+            tick_length_y=(float(self.spin_tick_len_y.value())
+                           if hasattr(self, "spin_tick_len_y") else 3.5),
+            show_title=(self.cb_show_title.isChecked() if hasattr(self, "cb_show_title") else True),
+            show_x_label=(self.cb_show_xlabel.isChecked() if hasattr(self, "cb_show_xlabel") else True),
+            show_y_label=(self.cb_show_ylabel.isChecked() if hasattr(self, "cb_show_ylabel") else True),
         )
 
     def _voltage_axis(self):
@@ -1281,12 +1338,15 @@ class ModDrtBatch(QWidget):
 
                 if v_enabled and n_steps >= 2:
                     # 折叠轴：位置 0 → 电压初；位置中点 → 电压末；位置末 → 电压回
-                    # 只标三处：下边沿、折返点、上边沿（用户要求：中间电压不显示）
-                    stops = sorted({0, n_steps // 2, n_steps - 1})
-                    voltages = voltage_profile(n_steps, v_start, v_end, v_back)
+                    # 只标三处：下边沿、折返点、上边沿（中间电压不显示）；
+                    # 上下边沿的标签位置可分别上下移动（style/axes.folded_tick_positions）
+                    bottom_shift = (float(self.spin_bottom_label_shift.value())
+                                    if hasattr(self, "spin_bottom_label_shift") else 0.0)
+                    top_shift = (float(self.spin_top_label_shift.value())
+                                 if hasattr(self, "spin_top_label_shift") else 0.0)
+                    stops = folded_tick_positions(n_steps, bottom_shift, top_shift)
                     self.ax.set_yticks(stops)
-                    self.ax.set_yticklabels([f"{voltages[max(0, min(stop, n_steps - 1))]:g}"
-                                             for stop in stops])
+                    self.ax.set_yticklabels([f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
                 
             elif "Ridge Plot" in style:
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)
