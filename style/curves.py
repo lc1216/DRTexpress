@@ -16,27 +16,74 @@ import numpy as np
 from style.colors import DEFAULT_COLORMAP
 
 
+# 标记形状：标签 -> (matplotlib marker, 是否"球体近似")
+#
+# "球体（近似）"用实心圆 + 更深的描边 + 半透明高光实现 —— matplotlib 的标记
+# 不支持真正的渐变球面，这里明确是**近似**，不假装是三维球。
+MARKER_CHOICES = (
+    ("无标记", None),
+    ("圆点", "o"),
+    ("球体（近似）", "sphere"),
+    ("方块", "s"),
+    ("三角", "^"),
+    ("菱形", "D"),
+    ("叉", "x"),
+    ("十字", "+"),
+)
+
+
+def resolve_marker(choice) -> Optional[str]:
+    """把下拉里的标签（或直接给的 marker 字符）解析成 matplotlib marker。"""
+    if choice is None:
+        return None
+    text = str(choice)
+    for label, marker in MARKER_CHOICES:
+        if text == label:
+            return "o" if marker == "sphere" else marker
+    return text or None
+
+
+def is_sphere_marker(choice) -> bool:
+    """是否用了"球体（近似）"（需要额外的描边/高光处理）。"""
+    return str(choice or "") == "球体（近似）"
+
+
 @dataclass(frozen=True)
 class CurveStyle:
-    """一条曲线的画法。
+    """一条曲线的画法：**线与点分开控制**。
+
+    * 线：`linewidth` / `linestyle` / `alpha`
+    * 点：`marker` / `markersize` / `markeredgewidth`（球体近似会自动加描边）
 
     `markevery=None` 表示**每个点都画标记**（本项目默认不做稀疏化 —— 用户明确要求
     "每个点都要"，曾被 `markevery=点数//12` 误伤过）。
     """
 
     linewidth: float = 1.2
+    linestyle: str = "-"
     alpha: float = 0.85
     marker: Optional[str] = "o"
     markersize: float = 2.4
+    markeredgewidth: float = 0.0
     markevery: Optional[int] = None
 
     def as_plot_kwargs(self) -> dict:
         kwargs = {
-            "linewidth": self.linewidth,
-            "alpha": self.alpha,
-            "marker": self.marker,
-            "markersize": self.markersize,
+            "linewidth": max(0.0, float(self.linewidth)),
+            "linestyle": self.linestyle or "-",
+            "alpha": float(np.clip(self.alpha, 0.05, 1.0)),
+            # matplotlib 要求"无标记"用字符串 "None"；直接传 Python None 会抛
+            # ValueError: Unrecognized marker style None（实测踩过）
+            "marker": resolve_marker(self.marker) or "None",
+            "markersize": max(0.0, float(self.markersize)),
         }
+        edge = max(0.0, float(self.markeredgewidth))
+        if is_sphere_marker(self.marker):
+            # 球体近似：加深描边，让每个点看起来有"球"的轮廓
+            kwargs["markeredgecolor"] = "#333333"
+            kwargs["markeredgewidth"] = max(edge, 0.35)
+        elif edge > 0:
+            kwargs["markeredgewidth"] = edge
         if self.markevery:
             kwargs["markevery"] = int(self.markevery)
         return kwargs
@@ -65,11 +112,17 @@ def sequence_colors(count: int, colormap: str = DEFAULT_COLORMAP) -> list:
 
 
 def apply_curve_style(line, style: CurveStyle):
-    """把样式应用到已画出的 Line2D（就地修改）。"""
-    line.set_linewidth(style.linewidth)
-    line.set_alpha(style.alpha)
-    line.set_marker(style.marker if style.marker else "None")
-    line.set_markersize(style.markersize)
+    """把样式应用到已画出的 Line2D（就地修改；线与点分别设置）。"""
+    kwargs = style.as_plot_kwargs()
+    line.set_linewidth(kwargs["linewidth"])
+    line.set_linestyle(kwargs["linestyle"])
+    line.set_alpha(kwargs["alpha"])
+    line.set_marker(kwargs["marker"])
+    line.set_markersize(kwargs["markersize"])
+    if "markeredgewidth" in kwargs:
+        line.set_markeredgewidth(kwargs["markeredgewidth"])
+    if "markeredgecolor" in kwargs:
+        line.set_markeredgecolor(kwargs["markeredgecolor"])
     if style.markevery:
         line.set_markevery(int(style.markevery))
     return line

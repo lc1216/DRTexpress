@@ -22,7 +22,8 @@ from style.colors import (COLORMAP_CHOICES, build_cmap, color_limits, format_col
 from style.axes import (AxisLimits, TextStyle, apply_axis_limits,
                         apply_text_and_frame, available_font_families,
                         folded_tick_positions)
-from style.curves import CURVE_STYLES, CurveStyle, apply_curve_style, sequence_colors
+from style.curves import (CURVE_STYLES, MARKER_CHOICES, CurveStyle, apply_curve_style,
+                          sequence_colors)
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.project import write_manifest
 from core.reporting import summary_row, write_session_files, write_summary_workbook
@@ -468,10 +469,8 @@ class ModDrtBatch(QWidget):
         self.dd_panel_view.currentTextChanged.connect(self._update_render_style_options)
         grid_ctrl.addWidget(self.dd_panel_view, 0, 1)
         
-        grid_ctrl.addWidget(QLabel("<b>Render Style:</b>"), 0, 2)
         self.dd_render_style = QComboBox()
         self.dd_render_style.currentTextChanged.connect(self._render_current_view)
-        grid_ctrl.addWidget(self.dd_render_style, 0, 3)
         
         self.dd_cmap = QComboBox()
         # 色阶目录集中在 style/colors.py（原来写死在这里）
@@ -495,7 +494,6 @@ class ModDrtBatch(QWidget):
             "开启后自动退出等比例坐标（纵轴不再是纯 -Z''）。"
         )
         self.cb_y_offset.stateChanged.connect(self._render_current_view)
-        plot_grid.addWidget(self.cb_y_offset, 1, 0)
 
         self.spin_y_offset = QDoubleSpinBox()
         self.spin_y_offset.setRange(0.0, 1e6); self.spin_y_offset.setDecimals(1)
@@ -503,7 +501,6 @@ class ModDrtBatch(QWidget):
         self.spin_y_offset.setMaximumWidth(90)
         self.spin_y_offset.setToolTip("相邻谱的纵向间隔 Δ（Ω）")
         self.spin_y_offset.valueChanged.connect(self._render_current_view)
-        plot_grid.addWidget(self.spin_y_offset, 1, 1)
 
         self.cb_equal_aspect = QCheckBox("等比例坐标 (Equal aspect)")
         self.cb_equal_aspect.setChecked(True)
@@ -561,12 +558,10 @@ class ModDrtBatch(QWidget):
         hb_over.addWidget(btn_pick_over)
         plot_grid.addLayout(hb_over, 4, 3, 1, 3)
 
-        plot_grid.addWidget(QLabel("<b>Curve Style:</b>"), 5, 0)
         self.dd_curve_style = QComboBox()
         for style_name in CURVE_STYLES:
             self.dd_curve_style.addItem(style_name)
         self.dd_curve_style.currentIndexChanged.connect(self._render_current_view)
-        plot_grid.addWidget(self.dd_curve_style, 5, 1, 1, 3)
 
         # 网格：热图默认不画虚线网格（用户要求），需要时可在这里打开
         self.cb_show_grid = QCheckBox("显示虚线网格 (Grid)")
@@ -584,17 +579,93 @@ class ModDrtBatch(QWidget):
         plot_grid.addWidget(plot_buttons, 7, 0, 1, 4)
 
         # 第一行的按钮：点开就是刚才那些设置
+        # ---- 曲线控制弹窗（Render Style / 纵向偏移 / Curve Style 都搬进来了）----
+        self._curve_dialog = QDialog(self)
+        self._curve_dialog.setWindowTitle("Curve Settings")
+        curve_grid = QGridLayout(self._curve_dialog)
+        curve_grid.setContentsMargins(10, 10, 10, 10)
+        curve_grid.setSpacing(8)
+
+        curve_grid.addWidget(QLabel("<b>Render Style</b>"), 0, 0)
+        curve_grid.addWidget(self.dd_render_style, 0, 1, 1, 3)
+
+        curve_grid.addWidget(self.cb_y_offset, 1, 0)
+        curve_grid.addWidget(self.spin_y_offset, 1, 1)
+
+        # 线：粗细 / 线型 / 透明度
+        curve_grid.addWidget(QLabel("线宽"), 2, 0)
+        self.spin_line_width = QDoubleSpinBox()
+        self.spin_line_width.setRange(0.0, 20.0); self.spin_line_width.setDecimals(2)
+        self.spin_line_width.setSingleStep(0.2); self.spin_line_width.setValue(1.2)
+        self.spin_line_width.setMaximumWidth(90)
+        self.spin_line_width.valueChanged.connect(self._render_current_view)
+        curve_grid.addWidget(self.spin_line_width, 2, 1)
+
+        curve_grid.addWidget(QLabel("线型"), 2, 2)
+        self.dd_line_style = QComboBox()
+        for label, value in (("实线", "-"), ("虚线", "--"), ("点线", ":"), ("点划线", "-.")):
+            self.dd_line_style.addItem(label, value)
+        self.dd_line_style.currentIndexChanged.connect(self._render_current_view)
+        curve_grid.addWidget(self.dd_line_style, 2, 3)
+
+        curve_grid.addWidget(QLabel("透明度"), 3, 0)
+        self.spin_alpha = QDoubleSpinBox()
+        self.spin_alpha.setRange(0.05, 1.0); self.spin_alpha.setDecimals(2)
+        self.spin_alpha.setSingleStep(0.05); self.spin_alpha.setValue(0.85)
+        self.spin_alpha.setMaximumWidth(90)
+        self.spin_alpha.valueChanged.connect(self._render_current_view)
+        curve_grid.addWidget(self.spin_alpha, 3, 1)
+
+        # 点：形状（含"球体（近似）"）/ 大小 / 边宽 —— 与线分开控制
+        curve_grid.addWidget(QLabel("标记形状"), 3, 2)
+        self.dd_marker_shape = QComboBox()
+        for label, _ in MARKER_CHOICES:
+            self.dd_marker_shape.addItem(label)
+        self.dd_marker_shape.currentIndexChanged.connect(self._render_current_view)
+        curve_grid.addWidget(self.dd_marker_shape, 3, 3)
+
+        curve_grid.addWidget(QLabel("标记大小"), 4, 0)
+        self.spin_marker_size = QDoubleSpinBox()
+        self.spin_marker_size.setRange(0.0, 40.0); self.spin_marker_size.setDecimals(1)
+        self.spin_marker_size.setSingleStep(0.5); self.spin_marker_size.setValue(2.4)
+        self.spin_marker_size.setMaximumWidth(90)
+        self.spin_marker_size.valueChanged.connect(self._render_current_view)
+        curve_grid.addWidget(self.spin_marker_size, 4, 1)
+
+        curve_grid.addWidget(QLabel("标记边宽"), 4, 2)
+        self.spin_marker_edge = QDoubleSpinBox()
+        self.spin_marker_edge.setRange(0.0, 10.0); self.spin_marker_edge.setDecimals(2)
+        self.spin_marker_edge.setSingleStep(0.1); self.spin_marker_edge.setValue(0.0)
+        self.spin_marker_edge.setMaximumWidth(90)
+        self.spin_marker_edge.valueChanged.connect(self._render_current_view)
+        curve_grid.addWidget(self.spin_marker_edge, 4, 3)
+
+        curve_grid.addWidget(QLabel("<b>Curve Style</b>"), 5, 0)
+        curve_grid.addWidget(self.dd_curve_style, 5, 1, 1, 3)
+        self.dd_curve_style.currentIndexChanged.connect(self._apply_curve_preset)
+
+        curve_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        curve_buttons.rejected.connect(self._curve_dialog.reject)
+        curve_buttons.clicked.connect(lambda _: self._curve_dialog.accept())
+        curve_grid.addWidget(curve_buttons, 6, 0, 1, 4)
+
+        self.btn_curve_settings = QPushButton("📈 Curve")
+        self.btn_curve_settings.setToolTip(
+            "曲线外观：Render Style / 纵向偏移 / 线宽线型 / 标记形状（含球体近似）")
+        self.btn_curve_settings.clicked.connect(self._open_curve_settings)
+        grid_ctrl.addWidget(self.btn_curve_settings, 0, 6)
+
         self.btn_plot_settings = QPushButton("⚙️ Plot Settings")
         self.btn_plot_settings.setToolTip(
             "纵向偏移 / 等比例坐标 / 画框比例 / 色标范围 / 越界颜色 / 曲线样式")
         self.btn_plot_settings.clicked.connect(self._open_plot_settings)
-        grid_ctrl.addWidget(self.btn_plot_settings, 0, 4, 1, 2)
+        grid_ctrl.addWidget(self.btn_plot_settings, 0, 4)
 
         # 坐标范围：X/Y 的显示上下限（点击弹窗设置）
         self.btn_axis_range = QPushButton("📐 Axes: auto")
         self.btn_axis_range.setToolTip("设置横轴/纵轴的显示范围（对数轴可按 log10 输入）")
         self.btn_axis_range.clicked.connect(self._open_axis_range)
-        grid_ctrl.addWidget(self.btn_axis_range, 0, 6)
+        grid_ctrl.addWidget(self.btn_axis_range, 0, 5)
 
         self._axis_dialog = QDialog(self)
         self._axis_dialog.setWindowTitle("Axis Range")
@@ -852,6 +923,23 @@ class ModDrtBatch(QWidget):
             parts.append(f"V {v_start:g}→{v_end:g}→{v_back:g}")
         self.btn_axis_range.setText("📐 Axes: " + " | ".join(parts))
 
+    def _open_curve_settings(self):
+        self._curve_dialog.exec()
+
+    def _apply_curve_preset(self, *_):
+        """预设只是快捷方式：把预设值填进线/点控件，最终以控件为准。"""
+        name = self.dd_curve_style.currentText() if hasattr(self, "dd_curve_style") else None
+        preset = CURVE_STYLES.get(name)
+        if preset is None or not hasattr(self, "spin_line_width"):
+            return
+        self.spin_line_width.setValue(preset.linewidth)
+        self.spin_marker_size.setValue(preset.markersize or 0.0)
+        self.spin_alpha.setValue(preset.alpha)
+        marker_label = "无标记" if not preset.marker else "圆点"
+        index = self.dd_marker_shape.findText(marker_label)
+        if index >= 0:
+            self.dd_marker_shape.setCurrentIndex(index)
+
     def _open_plot_settings(self):
         self._refresh_plot_settings_button()
         self._plot_settings_dialog.exec()
@@ -893,8 +981,22 @@ class ModDrtBatch(QWidget):
         )
 
     def _curve_style(self) -> CurveStyle:
-        name = self.dd_curve_style.currentText() if hasattr(self, "dd_curve_style") else None
-        return CURVE_STYLES.get(name, CurveStyle())
+        """线与点**分开**控制：线宽/线型/透明度 与 标记形状/大小/边宽各管各的。"""
+        def _value(widget_name, fallback):
+            widget = getattr(self, widget_name, None)
+            return float(widget.value()) if widget is not None else fallback
+
+        marker_label = (self.dd_marker_shape.currentText()
+                        if hasattr(self, "dd_marker_shape") else "圆点")
+        line_style = self.dd_line_style.currentData() if hasattr(self, "dd_line_style") else "-"
+        return CurveStyle(
+            linewidth=_value("spin_line_width", 1.2),
+            linestyle=line_style or "-",
+            alpha=_value("spin_alpha", 0.85),
+            marker=marker_label,
+            markersize=_value("spin_marker_size", 2.4),
+            markeredgewidth=_value("spin_marker_edge", 0.0),
+        )
 
     def _y_offset_step(self) -> float:
         """电流的纵向偏移步长；未勾选时返回 0。"""

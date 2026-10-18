@@ -14,14 +14,17 @@ from PyQt6.QtWidgets import QDialog
 from modules.drt_batch import ModDrtBatch
 
 MOVED_WIDGETS = (
-    "cb_y_offset", "spin_y_offset", "cb_equal_aspect",
+    "cb_equal_aspect",
     "cb_cbar_manual", "spin_cbar_min", "spin_cbar_max",
-    "edit_under", "edit_over", "dd_curve_style",
+    "edit_under", "edit_over",
 )
+# 注意：cb_y_offset / spin_y_offset / dd_curve_style 已按用户要求再移入**曲线弹窗**
+# （见 tests/test_curve_dialog.py），不在本列表里。
 # 注意：spin_aspect_h / spin_aspect_w（Ratio H:W）已按用户要求再移入 Axis Range 弹窗，
 # 因此不在本列表里 —— 它们的归属由 tests/test_voltage_axis.py 覆盖。
-STAYS_ON_PANEL = ("dd_panel_view", "dd_render_style")
-# 注意：dd_cmap 已按用户要求迁入 Plot Settings 弹窗，不再属于第一行
+STAYS_ON_PANEL = ("dd_panel_view",)
+# 注意：dd_cmap 已迁入 Plot Settings 弹窗；dd_render_style 已迁入**曲线弹窗**，
+# 都不再属于第一行（第一行现在是 Display View + 三个按钮）。
 
 
 def _has_ancestor(widget, ancestor) -> bool:
