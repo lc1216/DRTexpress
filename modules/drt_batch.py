@@ -645,10 +645,17 @@ class ModDrtBatch(QWidget):
         curve_grid.addWidget(self.dd_curve_style, 5, 1, 1, 3)
         self.dd_curve_style.currentIndexChanged.connect(self._apply_curve_preset)
 
+        self.cb_marker_edge = QCheckBox("标记有边")
+        self.cb_marker_edge.setChecked(True)
+        self.cb_marker_edge.setToolTip("取消勾选后标记不描边（球体近似也会去掉暗边）")
+        self.cb_marker_edge.stateChanged.connect(self._render_current_view)
+        curve_grid.addWidget(self.cb_marker_edge, 6, 0, 1, 2)
+
         curve_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         curve_buttons.rejected.connect(self._curve_dialog.reject)
         curve_buttons.clicked.connect(lambda _: self._curve_dialog.accept())
-        curve_grid.addWidget(curve_buttons, 6, 0, 1, 4)
+        # 行号不重叠（Close 从第 6 行下移到第 7 行）
+        curve_grid.addWidget(curve_buttons, 7, 0, 1, 4)
 
         self.btn_curve_settings = QPushButton("📈 Curve")
         self.btn_curve_settings.setToolTip(
@@ -809,7 +816,13 @@ class ModDrtBatch(QWidget):
         self.cb_show_xlabel.setChecked(True)
         self.cb_show_ylabel = QCheckBox("显示纵轴标签")
         self.cb_show_ylabel.setChecked(True)
-        for _box in (self.cb_show_title, self.cb_show_xlabel, self.cb_show_ylabel):
+        # 刻度**数字**的显隐（与轴标题不同 —— 用户要求纵轴数字可关）
+        self.cb_show_xtick_labels = QCheckBox("显示横轴刻度数字")
+        self.cb_show_xtick_labels.setChecked(True)
+        self.cb_show_ytick_labels = QCheckBox("显示纵轴刻度数字")
+        self.cb_show_ytick_labels.setChecked(True)
+        for _box in (self.cb_show_title, self.cb_show_xlabel, self.cb_show_ylabel,
+                     self.cb_show_xtick_labels, self.cb_show_ytick_labels):
             _box.stateChanged.connect(self._render_current_view)
             hb_labels.addWidget(_box)
         hb_labels.addStretch(1)
@@ -897,6 +910,10 @@ class ModDrtBatch(QWidget):
             show_title=(self.cb_show_title.isChecked() if hasattr(self, "cb_show_title") else True),
             show_x_label=(self.cb_show_xlabel.isChecked() if hasattr(self, "cb_show_xlabel") else True),
             show_y_label=(self.cb_show_ylabel.isChecked() if hasattr(self, "cb_show_ylabel") else True),
+            show_tick_labels_x=(self.cb_show_xtick_labels.isChecked()
+                                if hasattr(self, "cb_show_xtick_labels") else True),
+            show_tick_labels_y=(self.cb_show_ytick_labels.isChecked()
+                                if hasattr(self, "cb_show_ytick_labels") else True),
         )
 
     def _voltage_axis(self):
@@ -997,6 +1014,8 @@ class ModDrtBatch(QWidget):
             marker=marker_label,
             markersize=_value("spin_marker_size", 2.4),
             markeredgewidth=_value("spin_marker_edge", 0.0),
+            show_edge=(self.cb_marker_edge.isChecked()
+                       if hasattr(self, "cb_marker_edge") else True),
         )
 
     def _y_offset_step(self) -> float:
@@ -1022,11 +1041,14 @@ class ModDrtBatch(QWidget):
                 ax.grid(True, which='minor', color='gray', linestyle=':', linewidth=0.5, alpha=0.2)
         else:
             ax.grid(False)
-            for spine in ax.spines.values():
-                spine.set_linewidth(1.0)
         ax.set_title(title, fontweight='bold')
         ax.set_xlabel(xlabel, fontweight='bold')
         ax.set_ylabel(ylabel, fontweight='bold')
+
+        # 字体 / 刻度（粗细·长度·数字显隐）/ 边框粗细 —— 必须放在所有 return **之前**。
+        # 之前它排在"等比例"分支后面，而该分支会提前 return，
+        # 导致开了等比例时字体/刻度设置全部被静默跳过（用户报告"纵轴数字关不掉"）。
+        apply_text_and_frame(ax, self._text_style())
         
         h_val = self.spin_aspect_h.value()
         w_val = self.spin_aspect_w.value()
@@ -1048,9 +1070,7 @@ class ModDrtBatch(QWidget):
             else:
                 ax.set_box_aspect(h_val / w_val)
 
-        # 字体 / 刻度粗细 / 边框粗细（style/axes.py）—— 2D 与 3D 都套用
-        apply_text_and_frame(ax, self._text_style())
-
+        # 字体 / 刻度粗细 / 边框粗细已在函数开头应用（见上方注释）
         if not is_3d:
             # 手动坐标范围（style/axes.py）：对数轴按 log10 输入换算成数据值。
             # 电压折叠轴的纵轴单位是"位置"，所以这时不套用手动 Y 范围（只套用 X）。

@@ -192,6 +192,9 @@ class TextStyle:
     show_title: bool = True
     show_x_label: bool = True
     show_y_label: bool = True
+    # 刻度**数字**（tick labels）的显隐，与轴标题（axis label）不是一回事
+    show_tick_labels_x: bool = True
+    show_tick_labels_y: bool = True
 
     def describe(self) -> str:
         return (f"{self.family} {self.size:g}pt，刻度 X{self.tick_width_x:g}/"
@@ -229,10 +232,11 @@ def apply_text_and_frame(ax, style: Optional[TextStyle]) -> bool:
             axis.label.set_fontfamily(family)
 
     # 刻度：粗细与**长度**都可分别控制；标签字号按同一个 size
+    # labelbottom / labelleft 控制刻度**数字**是否显示（用户要求纵轴数字可关）
     ax.tick_params(axis="x", width=tick_x, length=length_x, labelsize=size,
-                   labelfontfamily=family)
+                   labelfontfamily=family, labelbottom=bool(style.show_tick_labels_x))
     ax.tick_params(axis="y", width=tick_y, length=length_y, labelsize=size,
-                   labelfontfamily=family)
+                   labelfontfamily=family, labelleft=bool(style.show_tick_labels_y))
     ax.tick_params(which="minor", axis="x", width=tick_x, length=length_x * 0.6)
     ax.tick_params(which="minor", axis="y", width=tick_y, length=length_y * 0.6)
 

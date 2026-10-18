@@ -84,6 +84,7 @@ class CurveStyle:
     marker: Optional[str] = "o"
     markersize: float = 2.4
     markeredgewidth: float = 0.0
+    show_edge: bool = True          # 标记是否描边（用户要求可关）
     markevery: Optional[int] = None
 
     def as_plot_kwargs(self) -> dict:
@@ -97,7 +98,11 @@ class CurveStyle:
             "markersize": max(0.0, float(self.markersize)),
         }
         edge = max(0.0, float(self.markeredgewidth))
-        if is_sphere_marker(self.marker):
+        if not self.show_edge:
+            # 用户关掉"标记有边"：连球体的暗边也一起去掉
+            kwargs["markeredgewidth"] = 0.0
+            kwargs["markeredgecolor"] = "none"
+        elif is_sphere_marker(self.marker):
             # 球体近似：加深描边，让每个点看起来有"球"的轮廓
             kwargs["markeredgecolor"] = "#333333"
             kwargs["markeredgewidth"] = max(edge, 0.35)
@@ -184,9 +189,13 @@ def draw_curve_with_style(ax, x, y, color, style: CurveStyle, zorder: float = 3.
     diameter = max(1.0, float(kwargs["markersize"]))
     area = diameter * diameter * 1.6
     # 1) 底盘 + 压暗描边（球的外缘/阴影）
-    ax.scatter(x, y, s=area, facecolors=color, edgecolors=shade_color(color),
-               linewidths=max(0.35, float(kwargs.get("markeredgewidth", 0.0))),
-               alpha=kwargs["alpha"], zorder=zorder + 0.1)
+    if kwargs.get("markeredgecolor") == "none":
+        ax.scatter(x, y, s=area, facecolors=color, edgecolors="none",
+                   alpha=kwargs["alpha"], zorder=zorder + 0.1)
+    else:
+        ax.scatter(x, y, s=area, facecolors=color, edgecolors=shade_color(color),
+                   linewidths=max(0.35, float(kwargs.get("markeredgewidth", 0.0))),
+                   alpha=kwargs["alpha"], zorder=zorder + 0.1)
     # 2) 高光：小一点、偏左上 —— 与底盘合成球面明暗
     #    第一版把白芯放在正中且太大，看起来像"甜甜圈"（实测），故缩小并偏移。
     shift = 0.20 * diameter / 72.0          # 点 -> 英寸（figure.dpi_scale_trans 用的是英寸）

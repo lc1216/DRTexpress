@@ -3224,3 +3224,61 @@ set_ticks, does not match the number of labels (3)
   只是"圆盘 + 暗边 + 偏移高光"的经典 trick；
 * 每点会多两次 `scatter`，55 条谱线 × 几十点仍很轻（实测出图无卡顿），
   但如果点数上万，建议改用二维标记。
+
+---
+
+# 50. 纵轴刻度数字显隐、标记描边开关，以及一个被"等比例"挡住的缺陷
+
+## 50.1 需求
+
+1. 加控件控制**纵轴的数字**是否显示；
+2. 加控件控制**点标记是否有边**。
+
+## 50.2 实现
+
+* `style/axes.TextStyle` 增加 `show_tick_labels_x` / `show_tick_labels_y`，
+  在 `apply_text_and_frame` 里通过 `tick_params(labelbottom=…, labelleft=…)` 生效。
+  **刻度数字与轴标题是两件事**：关掉数字不影响 `ylabel`，这条有专门测试；
+* `style/curves.CurveStyle` 增加 `show_edge`：
+  * 关掉时 `markeredgewidth=0.0` 且 `markeredgecolor="none"`；
+  * **球体（3D 近似）也跟着关** —— 否则"无边框"的球还留着一圈暗边；
+* 界面：Axis 弹窗第 11 行加两个勾选框（显示横轴刻度数字 / 显示纵轴刻度数字）；
+  Curve 弹窗第 6 行加 `标记有边`（Close 下移到第 7 行，避免重叠）。
+
+## 50.3 关键缺陷：等比例分支提前 `return`，外观设置被静默跳过
+
+用户报告"关掉纵轴数字没反应"。查下来不是开关本身的问题，而是
+`_apply_scientific_grid` 的结构：
+
+```python
+if not is_3d and equal_aspect and ...:
+    ax.set_aspect('equal', adjustable='box')
+    return                       # ← 这里直接返回
+...
+apply_text_and_frame(ax, self._text_style())   # ← 字体/刻度/边框全在它后面
+```
+
+**等比例默认是开着的**，所以正常情况下这条 `return` 每次都会命中，
+导致字体、刻度粗细/长度/数字、边框粗细**全部不生效**。用户截图里正是等比例开着的状态。
+
+修法：把 `apply_text_and_frame` 提到函数开头（设置完标题/轴标题之后、任何 `return` 之前）。
+
+顺带发现第二个问题：网格关闭分支里有
+`for spine in ax.spines.values(): spine.set_linewidth(1.0)` ——
+它会把用户设的**边框粗细覆盖成 1.0**。已删除。
+
+## 50.4 验证
+
+`tests/test_tick_labels_and_edges.py` **9 项**：
+
+* 纯逻辑：刻度数字按轴独立、**数字与轴标题互不影响**、`show_edge=False` 时
+  边宽 0 且颜色 `none`、球体跟随同一开关、三维球无边框时不画暗边；
+* 界面：三个新控件存在且默认勾选、纵轴数字关掉后 `label1` 不可见而横轴仍可见、
+  **等比例开启时字体 15pt / 边框 4.0 / 纵轴数字隐藏全部生效（针对上述缺陷的回归测试）**、
+  标记描边关掉后线属性为 `0.0` / `none`。
+
+## 50.5 诚实边界
+
+* 刻度数字的显隐作用于**当前图**（`tick_params`），不写全局 rcParams；
+* "标记有边"是一个总开关：它优先于"标记边宽"（边宽 > 0 但关了边 = 没有边）。
+  这样只有一处真相，避免两个控件打架。
