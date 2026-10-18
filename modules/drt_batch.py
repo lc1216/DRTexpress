@@ -22,7 +22,8 @@ from style.colors import (COLORMAP_CHOICES, build_cmap, color_limits, format_col
 from style.axes import (AxisLimits, TextStyle, apply_axis_limits,
                         apply_text_and_frame, available_font_families,
                         folded_tick_positions)
-from style.curves import (CURVE_STYLES, MARKER_CHOICES, CurveStyle, apply_curve_style,
+from style.curves import (CURVE_STYLES, MARKER_CHOICES, CurveStyle,
+                          draw_curve_with_style,
                           sequence_colors)
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.project import write_manifest
@@ -1272,10 +1273,12 @@ class ModDrtBatch(QWidget):
                         y_shift = idx * offset_step
                         # 每个频点都画标记（用户明确要求：不要把点稀疏化）。
                         # 之前用 markevery=step 每 ~12 点才标一个，看起来像"点被删了"。
-                        line, = self.ax.plot(
-                            z_real[mask], z_imag[mask] + y_shift, '-',
-                            color=sequence_palette[min(idx, len(sequence_palette) - 1)])
-                        apply_curve_style(line, self._curve_style())
+                        # 统一走 style.curves 的绘制入口：标记选"球体（3D 近似）"时
+                        # 会用三层叠加伪造球面明暗（matplotlib 的 marker 本身没有明暗）。
+                        draw_curve_with_style(
+                            self.ax, z_real[mask], z_imag[mask] + y_shift,
+                            sequence_palette[min(idx, len(sequence_palette) - 1)],
+                            self._curve_style())
                         drawn += 1
                     except Exception:
                         continue
@@ -1329,9 +1332,10 @@ class ModDrtBatch(QWidget):
                 offset_step = self._y_offset_step()
                 plane_palette = sequence_colors(max(1, total_lines), cmap_key)
                 for idx, v in enumerate(curves):
-                    line, = self.ax.plot(v[x_idx], v[y_idx] + idx * offset_step, '-',
-                                         color=plane_palette[min(idx, len(plane_palette) - 1)])
-                    apply_curve_style(line, self._curve_style())
+                    draw_curve_with_style(
+                        self.ax, v[x_idx], v[y_idx] + idx * offset_step,
+                        plane_palette[min(idx, len(plane_palette) - 1)],
+                        self._curve_style())
 
                 if x_idx == 0: 
                     self.ax.set_xscale('log')

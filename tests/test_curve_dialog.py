@@ -30,14 +30,14 @@ def _has_ancestor(widget, ancestor) -> bool:
 def test_marker_choices_include_a_sphere_approximation():
     labels = [label for label, _ in MARKER_CHOICES]
 
-    assert "球体（近似）" in labels, labels
-    assert resolve_marker("球体（近似）") == "o"
-    assert is_sphere_marker("球体（近似）") is True
+    assert "球体（二维近似）" in labels, labels
+    assert resolve_marker("球体（二维近似）") == "o"
+    assert is_sphere_marker("球体（二维近似）") is True
     assert is_sphere_marker("方块") is False
 
 
 def test_sphere_style_adds_a_dark_edge():
-    kwargs = CurveStyle(marker="球体（近似）", markersize=8.0).as_plot_kwargs()
+    kwargs = CurveStyle(marker="球体（二维近似）", markersize=8.0).as_plot_kwargs()
 
     assert kwargs["marker"] == "o"
     assert kwargs["markeredgecolor"] == "#333333"
@@ -65,7 +65,7 @@ def test_apply_curve_style_sets_linestyle_and_edges():
 
     (line,) = Figure().add_subplot(111).plot([0, 1], [0, 1])
 
-    apply_curve_style(line, CurveStyle(linewidth=2.0, linestyle=":", marker="球体（近似）",
+    apply_curve_style(line, CurveStyle(linewidth=2.0, linestyle=":", marker="球体（二维近似）",
                                        markersize=7.0))
 
     assert line.get_linestyle() == ":"
@@ -144,7 +144,7 @@ def test_rendering_uses_line_and_marker_settings(qapp, tmp_workdir):
     module.spin_line_width.setValue(4.0)
     module.dd_line_style.setCurrentIndex(1)                       # 虚线
     module.dd_marker_shape.setCurrentIndex(
-        module.dd_marker_shape.findText("球体（近似）"))
+        module.dd_marker_shape.findText("球体（二维近似）"))
     module.spin_marker_size.setValue(9.0)
 
     module._render_current_view()

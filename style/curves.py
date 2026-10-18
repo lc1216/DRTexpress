@@ -21,14 +21,17 @@ from style.colors import DEFAULT_COLORMAP
 # "球体（近似）"用实心圆 + 更深的描边 + 半透明高光实现 —— matplotlib 的标记
 # 不支持真正的渐变球面，这里明确是**近似**，不假装是三维球。
 MARKER_CHOICES = (
+    # ---- 二维标记 ----
     ("无标记", None),
     ("圆点", "o"),
-    ("球体（近似）", "sphere"),
+    ("球体（二维近似）", "sphere"),
     ("方块", "s"),
     ("三角", "^"),
     ("菱形", "D"),
     ("叉", "x"),
     ("十字", "+"),
+    # ---- 三维标记（用多层叠加伪造球面明暗，见 draw_curve_with_style）----
+    ("球体（3D 近似）", "sphere3d"),
 )
 
 
@@ -37,15 +40,31 @@ def resolve_marker(choice) -> Optional[str]:
     if choice is None:
         return None
     text = str(choice)
+    # 兼容旧标签：早期版本只叫"球体（近似）"，配置/脚本里可能还留着
+    if text == "球体（近似）":
+        return "o"
     for label, marker in MARKER_CHOICES:
         if text == label:
-            return "o" if marker == "sphere" else marker
+            return "o" if marker in ("sphere", "sphere3d") else marker
     return text or None
 
 
 def is_sphere_marker(choice) -> bool:
-    """是否用了"球体（近似）"（需要额外的描边/高光处理）。"""
-    return str(choice or "") == "球体（近似）"
+    """二维球体近似（圆点 + 深色描边）。"""
+    return str(choice or "") in ("球体（近似）", "球体（二维近似）")
+
+
+def is_sphere3d_marker(choice) -> bool:
+    """三维球体近似（多层叠加伪造明暗；见 `draw_curve_with_style`）。"""
+    return str(choice or "") == "球体（3D 近似）"
+
+
+def shade_color(color, factor: float = 0.55):
+    """把颜色压暗（用于球的边缘/阴影）。"""
+    import matplotlib.colors as mcolors
+
+    rgba = mcolors.to_rgba(color)
+    return (rgba[0] * factor, rgba[1] * factor, rgba[2] * factor, rgba[3])
 
 
 @dataclass(frozen=True)
@@ -140,3 +159,38 @@ def sample_curve(x, y, max_points: Optional[int] = None):
         return x, y, False
     index = np.linspace(0, x.size - 1, int(max_points)).astype(int)
     return x[index], y[index], True
+
+
+def draw_curve_with_style(ax, x, y, color, style: CurveStyle, zorder: float = 3.0):
+    """按样式画一条曲线，返回主图元。
+
+    * 普通标记：一条 `plot` 线（线型/线宽/标记全按样式）；
+    * **球体（3D 近似）**：matplotlib 的 marker 没有明暗，所以用三层叠加伪造球面：
+      底盘（本曲线颜色）+ 压暗描边（球的边缘/阴影）+ 白色小内芯（高光）。
+      这是**视觉近似**，不是真正的三维球体渲染 —— 但对几十条谱线很划算。
+    """
+    if not is_sphere3d_marker(style.marker):
+        line, = ax.plot(x, y, color=color, zorder=zorder)
+        apply_curve_style(line, style)
+        return line
+
+    kwargs = style.as_plot_kwargs()
+    # 线：不带标记
+    ax.plot(x, y, color=color, linewidth=kwargs["linewidth"],
+            linestyle=kwargs["linestyle"], alpha=kwargs["alpha"], zorder=zorder)
+    # 球：面积单位是 pt²（markersize 是直径 pt）
+    from matplotlib.transforms import ScaledTranslation
+
+    diameter = max(1.0, float(kwargs["markersize"]))
+    area = diameter * diameter * 1.6
+    # 1) 底盘 + 压暗描边（球的外缘/阴影）
+    ax.scatter(x, y, s=area, facecolors=color, edgecolors=shade_color(color),
+               linewidths=max(0.35, float(kwargs.get("markeredgewidth", 0.0))),
+               alpha=kwargs["alpha"], zorder=zorder + 0.1)
+    # 2) 高光：小一点、偏左上 —— 与底盘合成球面明暗
+    #    第一版把白芯放在正中且太大，看起来像"甜甜圈"（实测），故缩小并偏移。
+    shift = 0.20 * diameter / 72.0          # 点 -> 英寸（figure.dpi_scale_trans 用的是英寸）
+    highlight = ax.transData + ScaledTranslation(-shift, shift, ax.figure.dpi_scale_trans)
+    ax.scatter(x, y, s=area * 0.13, facecolors="white", edgecolors="none",
+               alpha=0.72, transform=highlight, zorder=zorder + 0.2)
+    return ax
