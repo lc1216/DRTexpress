@@ -142,3 +142,85 @@ def voltage_axis_limits(profile: np.ndarray) -> Tuple[float, float]:
     if high <= low:
         high = low + 1.0
     return low, high
+
+
+# ---------------------------------------------------------------- 字体与边框
+# 常用字体（不保证系统都装了：装了就用，没装会回退并报告，不崩）
+FONT_FAMILIES = (
+    "DejaVu Sans",
+    "Times New Roman",
+    "Arial",
+    "Helvetica",
+    "Microsoft YaHei",       # 中文
+    "SimHei",                # 中文黑体
+    "SimSun",                # 中文宋体
+    "Courier New",
+)
+_DEFAULT_FONT = "DejaVu Sans"
+
+
+def available_font_families() -> list:
+    """列出当前 matplotlib 真正能用的字体（顺序与 FONT_FAMILIES 一致）。"""
+    from matplotlib import font_manager
+
+    names = {entry.name for entry in font_manager.fontManager.ttflist}
+    usable = [name for name in FONT_FAMILIES if name in names]
+    return usable or [_DEFAULT_FONT]
+
+
+def resolve_font(family: Optional[str]) -> str:
+    """把用户选的字体名解析成实际可用的名字；不可用则回退到默认字体。"""
+    if not family:
+        return _DEFAULT_FONT
+    from matplotlib import font_manager
+
+    names = {entry.name for entry in font_manager.fontManager.ttflist}
+    return family if family in names else _DEFAULT_FONT
+
+
+@dataclass(frozen=True)
+class TextStyle:
+    """字体 / 刻度 / 边框的外观设置（逻辑放在 style 包，界面只负责传值）。"""
+
+    family: str = _DEFAULT_FONT
+    size: float = 11.0
+    tick_width_x: float = 0.8
+    tick_width_y: float = 0.8
+    spine_width: float = 1.0
+
+    def describe(self) -> str:
+        return (f"{self.family} {self.size:g}pt，刻度 X{self.tick_width_x:g}/"
+                f"Y{self.tick_width_y:g}，边框 {self.spine_width:g}")
+
+
+def apply_text_and_frame(ax, style: Optional[TextStyle]) -> bool:
+    """把字体大小/粗细应用到坐标轴；返回是否生效。
+
+    覆盖：标题、轴标签、刻度标签字号、X/Y 刻度线粗细（可分别设）、四条边框粗细。
+    字号与粗细一律夹到正数（0 会让 matplotlib 报警或画不出东西）。
+    """
+    if style is None:
+        return False
+
+    family = resolve_font(style.family)
+    size = max(1.0, float(style.size))
+    tick_x = max(0.1, float(style.tick_width_x))
+    tick_y = max(0.1, float(style.tick_width_y))
+    spine = max(0.1, float(style.spine_width))
+
+    ax.title.set_fontsize(size)
+    ax.title.set_fontfamily(family)
+    for axis in (ax.xaxis, ax.yaxis):
+        axis.label.set_fontsize(size)
+        axis.label.set_fontfamily(family)
+
+    # 刻度：粗细可分别控制；标签字号按同一个 size
+    ax.tick_params(axis="x", width=tick_x, labelsize=size, labelfontfamily=family)
+    ax.tick_params(axis="y", width=tick_y, labelsize=size, labelfontfamily=family)
+    ax.tick_params(which="minor", axis="x", width=tick_x)
+    ax.tick_params(which="minor", axis="y", width=tick_y)
+
+    for spine_object in ax.spines.values():
+        spine_object.set_linewidth(spine)
+
+    return True

@@ -19,7 +19,8 @@ from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.io import read_eis
 from style.colors import (COLORMAP_CHOICES, build_cmap, color_limits, format_color,
                           parse_color)
-from style.axes import AxisLimits, apply_axis_limits, voltage_profile
+from style.axes import (AxisLimits, TextStyle, apply_axis_limits,
+                        apply_text_and_frame, available_font_families, voltage_profile)
 from style.curves import CURVE_STYLES, CurveStyle, apply_curve_style, sequence_colors
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.project import write_manifest
@@ -672,10 +673,50 @@ class ModDrtBatch(QWidget):
         axis_grid.addWidget(QLabel("<b>Ratio (H:W):</b>"), 6, 0)
         axis_grid.addLayout(hb_aspect, 6, 1, 1, 3)
 
+        # ---- 字体（种类 + 大小） ----
+        axis_grid.addWidget(QLabel("<b>字体</b>"), 7, 0)
+        self.dd_font_family = QComboBox()
+        for family in available_font_families():
+            self.dd_font_family.addItem(family)
+        self.dd_font_family.currentIndexChanged.connect(self._render_current_view)
+        axis_grid.addWidget(self.dd_font_family, 7, 1)
+        axis_grid.addWidget(QLabel("字号"), 7, 2)
+        self.spin_font_size = QDoubleSpinBox()
+        self.spin_font_size.setRange(1.0, 48.0); self.spin_font_size.setDecimals(1)
+        self.spin_font_size.setValue(11.0); self.spin_font_size.setMaximumWidth(90)
+        self.spin_font_size.valueChanged.connect(self._render_current_view)
+        axis_grid.addWidget(self.spin_font_size, 7, 3)
+
+        # ---- 刻度粗细（X / Y 分别控制） ----
+        axis_grid.addWidget(QLabel("X 刻度粗细"), 8, 0)
+        self.spin_tick_width_x = QDoubleSpinBox()
+        self.spin_tick_width_x.setRange(0.1, 10.0); self.spin_tick_width_x.setDecimals(2)
+        self.spin_tick_width_x.setSingleStep(0.2); self.spin_tick_width_x.setValue(0.8)
+        self.spin_tick_width_x.setMaximumWidth(90)
+        self.spin_tick_width_x.valueChanged.connect(self._render_current_view)
+        axis_grid.addWidget(self.spin_tick_width_x, 8, 1)
+        axis_grid.addWidget(QLabel("Y 刻度粗细"), 8, 2)
+        self.spin_tick_width_y = QDoubleSpinBox()
+        self.spin_tick_width_y.setRange(0.1, 10.0); self.spin_tick_width_y.setDecimals(2)
+        self.spin_tick_width_y.setSingleStep(0.2); self.spin_tick_width_y.setValue(0.8)
+        self.spin_tick_width_y.setMaximumWidth(90)
+        self.spin_tick_width_y.valueChanged.connect(self._render_current_view)
+        axis_grid.addWidget(self.spin_tick_width_y, 8, 3)
+
+        # ---- 边框粗细 ----
+        axis_grid.addWidget(QLabel("边框粗细"), 9, 0)
+        self.spin_spine_width = QDoubleSpinBox()
+        self.spin_spine_width.setRange(0.1, 10.0); self.spin_spine_width.setDecimals(2)
+        self.spin_spine_width.setSingleStep(0.2); self.spin_spine_width.setValue(1.0)
+        self.spin_spine_width.setMaximumWidth(90)
+        self.spin_spine_width.valueChanged.connect(self._render_current_view)
+        axis_grid.addWidget(self.spin_spine_width, 9, 1)
+
         axis_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         axis_buttons.rejected.connect(self._axis_dialog.reject)
         axis_buttons.clicked.connect(lambda _: self._axis_dialog.accept())
-        axis_grid.addWidget(axis_buttons, 7, 0, 1, 4)
+        # 注意：行号必须不与上面任何控件重叠（重叠会让控件点不到）
+        axis_grid.addWidget(axis_buttons, 10, 0, 1, 4)
 
         right_layout.addLayout(grid_ctrl)
         
@@ -715,6 +756,18 @@ class ModDrtBatch(QWidget):
             voltage_start=float(self.spin_v_start.value()) if hasattr(self, "spin_v_start") else 1.5,
             voltage_end=float(self.spin_v_end.value()) if hasattr(self, "spin_v_end") else 4.3,
             voltage_back=float(self.spin_v_back.value()) if hasattr(self, "spin_v_back") else 1.5,
+        )
+
+    def _text_style(self) -> TextStyle:
+        """字体/刻度/边框外观；控件缺失时退回默认值。"""
+        family = (self.dd_font_family.currentText()
+                  if getattr(self, "dd_font_family", None) is not None else None)
+        return TextStyle(
+            family=family or "DejaVu Sans",
+            size=float(self.spin_font_size.value()) if hasattr(self, "spin_font_size") else 11.0,
+            tick_width_x=float(self.spin_tick_width_x.value()) if hasattr(self, "spin_tick_width_x") else 0.8,
+            tick_width_y=float(self.spin_tick_width_y.value()) if hasattr(self, "spin_tick_width_y") else 0.8,
+            spine_width=float(self.spin_spine_width.value()) if hasattr(self, "spin_spine_width") else 1.0,
         )
 
     def _voltage_axis(self):
@@ -834,6 +887,9 @@ class ModDrtBatch(QWidget):
                 ax.set_box_aspect((w_val, w_val * 0.75, h_val))
             else:
                 ax.set_box_aspect(h_val / w_val)
+
+        # 字体 / 刻度粗细 / 边框粗细（style/axes.py）—— 2D 与 3D 都套用
+        apply_text_and_frame(ax, self._text_style())
 
         if not is_3d:
             # 手动坐标范围（style/axes.py）：对数轴按 log10 输入换算成数据值。
