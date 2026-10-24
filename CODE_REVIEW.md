@@ -3337,3 +3337,53 @@ apply_text_and_frame(ax, self._text_style())   # ← 字体/刻度/边框全在�
   没有提供"中间色位置可调"（如果以后需要，加一个位置滑条即可）；
 * 颜色按钮的取色依赖 `QColorDialog`，headless 环境下无法自动化点击，
   测试里直接写 `_custom_colors` 状态来验证渲染链路。
+
+---
+
+# 52. 修复：双色/三色渐变在 2D 热图上没生效
+
+## 52.1 现象
+
+用户在 Plot Settings 里选了 **双色渐变**（青 → 品红），按钮颜色也改好了，
+但 **2D 热图**的色块与色标仍然是原来的内置色阶。
+
+## 52.2 根因：漏了一条色阶构造路径
+
+自定义渐变是在第 51 节接入的，当时只覆盖了三处：
+
+* `sequence_colors(...)`：Nyquist 叠加 / 平面曲线取色 ✔
+* `build_cmap(cmap_key)`：Nyquist 的 colorbar ✔
+
+**2D 热图走的是另一条路**：
+
+```
+_color_limits_for(values)  →  color_limits(values, colormap, under, over)
+                            →  build_cmap(colormap, under, over)     ← 没传 colors
+```
+
+`color_limits` 内部自己调用 `build_cmap`，而它当时**没有 `colors` 参数**，
+所以 `custom2/custom3` 到了这一层就退化成 `plt.get_cmap("custom2")` ——
+这个名字不存在，`build_cmap` 的兜底把它变成了默认色阶（coolwarm）。
+表面看就是"设了自定义渐变但图没变"。
+
+## 52.3 修法
+
+* `style/colors.color_limits(..., colors=None)` 增加参数并转发给 `build_cmap`；
+* `modules/drt_batch._color_limits_for` 传入 `colors=self._custom_colors_arg()`。
+
+## 52.4 验证
+
+新增回归测试 `test_2d_map_also_uses_the_custom_gradient`：
+
+* 选 `custom2`、颜色设为青/品红，渲染 2D 热图；
+* 断言 `ax.collections[0].get_cmap().name == "custom2"`；
+* 断言色阶两端分别是 `(0,1,1)` 青 与 `(1,0,1)` 品红。
+
+出图核对：热图与色标均为 青 → 品红。
+
+## 52.5 反思：为什么第 51 节没发现
+
+当时的测试只覆盖了 **Nyquist 叠加**（曲线取色）与色阶函数本身，
+没有覆盖 **2D 热图**这条独立的构造路径 —— 而它恰恰是用户最常看的那张图。
+教训：给"全局色阶"加能力时，要逐个列出**所有**构造色阶的入口（曲线取色、colorbar、
+热图、三维瀑布、山脉图），而不是改到第一个能跑的位置就收工。

@@ -144,3 +144,39 @@ def test_rendering_uses_the_custom_gradient(qapp, tmp_workdir):
     last = module.ax.lines[-1].get_color()
     assert _rgba(first) == pytest.approx((1.0, 0.0, 0.0), abs=0.05)
     assert _rgba(last) == pytest.approx((0.0, 0.0, 1.0), abs=0.05)
+
+
+def test_2d_map_also_uses_the_custom_gradient(qapp, tmp_workdir):
+    """回归：2D 热图的色阶走 `_color_limits_for` → `color_limits` 这条路。
+
+    曾经漏了把 `colors` 传下去，于是"设了双色渐变但 2D 图还是旧颜色"（用户报告）。
+    """
+    work = tmp_workdir / "drt"
+    work.mkdir(parents=True, exist_ok=True)
+    tau = np.logspace(-5, 2, 30)
+    for index in range(5):
+        gamma = 25.0 * np.exp(-0.5 * ((np.log(tau) + 2 - 0.15 * index) / 0.6) ** 2) + 2.0
+        rows = ["Tau_s,Gamma_Ohm"] + [
+            f"{t:.6g},{value:.6g}" for t, value in zip(tau, gamma)]
+        (work / f"EIS-p-{index + 1}_drt.csv").write_text(chr(10).join(rows) + chr(10),
+                                                         encoding="utf-8")
+
+    module = ModDrtBatch()
+    module.resize(1300, 900)
+    module.edit_drt_dir.setText(str(work))
+    module.dd_panel_view.setCurrentText("DRT Results Overlay")
+    styles = [module.dd_render_style.itemText(i) for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(styles) if "2D Map" in text))
+    module.dd_drt_y.setCurrentText("Gamma_Ohm")
+    module.dd_cmap.setCurrentIndex(module.dd_cmap.findData("custom2"))
+    module._custom_colors = ["#00FFFF", "#FF00FF", "#F2F2F2"]
+    module._refresh_custom_color_buttons()
+
+    module._render_current_view()
+
+    quad_mesh = module.ax.collections[0]
+    cmap = quad_mesh.get_cmap()
+    assert getattr(cmap, "name", "") == "custom2", "2D 热图应当用自定义渐变"
+    assert _rgba(cmap(0.0)) == pytest.approx((0.0, 1.0, 1.0), abs=0.02)   # 青
+    assert _rgba(cmap(1.0)) == pytest.approx((1.0, 0.0, 1.0), abs=0.02)   # 品红

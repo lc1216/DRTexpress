@@ -213,11 +213,14 @@ class ColorLimits:
 def color_limits(values, colormap: str = DEFAULT_COLORMAP,
                  vmin: Optional[float] = None, vmax: Optional[float] = None,
                  under: Optional[str] = None, over: Optional[str] = None,
-                 extend: Optional[str] = None) -> ColorLimits:
+                 extend: Optional[str] = None, colors=None) -> ColorLimits:
     """一次算好色标所需的一切（范围、色阶、extend、越界点数）。
 
     `extend`：None 时自动判断 —— 只有**自定义**了 under/over 才加箭头
     （默认钳制不画箭头，因为边界颜色本来就是色阶自身的首末色）。
+
+    `colors`：仅在自定义渐变（custom2/custom3）时使用，必须转发给 `build_cmap`，
+    否则 2D 热图会拿不到用户选的渐变颜色（曾经漏过，用户报告"二维颜色没被应用"）。
     """
     array = np.asarray(values, dtype=float).ravel()
     finite = array[np.isfinite(array)]
@@ -233,6 +236,6 @@ def color_limits(values, colormap: str = DEFAULT_COLORMAP,
         raise ValueError(f"extend 只能是 neither/min/max/both，收到 {extend!r}")
 
     return ColorLimits(
-        vmin=low, vmax=high, cmap=build_cmap(colormap, under, over),
+        vmin=low, vmax=high, cmap=build_cmap(colormap, under, over, colors),
         extend=extend, clamped_low=clamped_low, clamped_high=clamped_high,
     )

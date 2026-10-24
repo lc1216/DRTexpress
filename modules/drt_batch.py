@@ -1056,6 +1056,9 @@ class ModDrtBatch(QWidget):
             values, self.dd_cmap.currentData(), vmin=vmin, vmax=vmax,
             under=self.edit_under.text() if hasattr(self, "edit_under") else None,
             over=self.edit_over.text() if hasattr(self, "edit_over") else None,
+            # 自定义渐变（双色/三色）的颜色必须从这里传下去，
+            # 否则 2D 热图用的还是内置色阶（用户报告过"二维颜色没被应用"）
+            colors=self._custom_colors_arg(),
         )
 
     def _curve_style(self) -> CurveStyle:
