@@ -3282,3 +3282,58 @@ apply_text_and_frame(ax, self._text_style())   # ← 字体/刻度/边框全在�
 * 刻度数字的显隐作用于**当前图**（`tick_params`），不写全局 rcParams；
 * "标记有边"是一个总开关：它优先于"标记边宽"（边宽 > 0 但关了边 = 没有边）。
   这样只有一处真相，避免两个控件打架。
+
+---
+
+# 51. 自定义渐变：双色（两端）与三色（两端 + 中间）
+
+## 51.1 需求
+
+> 对 Coolwarm 增加两个模式，双色渐变，和三色渐变。双色渐变可以选择两种颜色作为颜色bar
+> 的两端，三色渐变则是选择三种颜色，分别在两端和中间。
+
+## 51.2 实现
+
+`style/colors.py`：
+
+* `COLORMAP_CHOICES` 追加两项：`双色渐变（自定义两端）` → `custom2`、
+  `三色渐变（自定义两端+中间）` → `custom3`；
+* `CUSTOM_CMAP_KEYS` / `is_custom_cmap()`；
+* `DEFAULT_CUSTOM_COLORS`：默认取 coolwarm 的两端 `#3B4CC0 → #B40426`，中间 `#F2F2F2`；
+* `resolve_custom_colors(colors)`：把文本解析成 RGBA，**解析失败的项退回默认色**
+  （用户手输错颜色不会让整张图崩），且固定返回 3 项，界面不用关心缺项；
+* `build_custom_cmap(colors, name)`：`LinearSegmentedColormap.from_list`
+  * 双色 → `[(0, c1), (1, c2)]`
+  * 三色 → `[(0, c1), (0.5, c2), (1, c3)]`
+* `build_cmap(..., colors=None)`：`custom2/custom3` 时现场构造，其余照旧；
+  **under/over 逻辑不变**（自定义渐变的越界色仍然工作，有测试）。
+
+`style/curves.py`：`sequence_colors(..., colors=None)` 改走 `build_cmap`，
+所以"序列彩色叠加"在自定义渐变下也取到正确的颜色。
+
+界面（Plot Settings，第 1 行 —— 纵向偏移与 Curve Style 搬走后空出来的那行）：
+
+* 三个固定大小的取色按钮（起点 / 中间 / 终点）+ 一句提示；
+* 默认**禁用**并提示"选双色/三色渐变后可用"；
+* 选 `custom2` → 前两个可用、第三个禁用；选 `custom3` → 三个全开；
+* 取色用 `QColorDialog`（与 under/over 同一套），选完立即重画。
+
+## 51.3 验证
+
+`tests/test_custom_cmap.py` **10 项**：
+
+* 纯逻辑：目录里有两种自定义模式、`is_custom_cmap` 判定、双色渐变两端就是所选两色且中点介于两者、
+  三色渐变 `0/0.5/1` 分别等于红/绿/蓝、非法颜色回退默认而不抛错、
+  `sequence_colors` 跟着自定义渐变取色、**under/over 仍生效**；
+* 界面：下拉里有 `custom2/custom3`、三个按钮默认禁用、选 `custom2` 时第三个别禁用、
+  选 `custom3` 时全开、`_custom_colors_arg()` 在普通/双色/三色下分别是 `None/2 项/3 项`、
+  渲染后首末曲线颜色正是所选的红与蓝。
+
+出图核对：三色渐变下色标呈 红 → 绿 → 蓝，三条谱线依次取红/绿/蓝。
+
+## 51.4 诚实边界
+
+* 渐变用 `LinearSegmentedColormap` 线性插值，中间色固定落在 0.5 ——
+  没有提供"中间色位置可调"（如果以后需要，加一个位置滑条即可）；
+* 颜色按钮的取色依赖 `QColorDialog`，headless 环境下无法自动化点击，
+  测试里直接写 `_custom_colors` 状态来验证渲染链路。

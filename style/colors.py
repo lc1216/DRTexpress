@@ -34,8 +34,15 @@ COLORMAP_CHOICES: Tuple[Tuple[str, str], ...] = (
     ("Spectral (对称光谱蓝绿红)", "Spectral"),
     ("RdYlBu (经典红黄深蓝)", "RdYlBu"),
     ("Ocean (深海渐变)", "ocean"),
+    # 自定义渐变：颜色由界面的三个取色按钮决定
+    ("双色渐变（自定义两端）", "custom2"),
+    ("三色渐变（自定义两端+中间）", "custom3"),
 )
 DEFAULT_COLORMAP = "coolwarm"
+
+# 自定义渐变的键与默认颜色（默认取 coolwarm 的两端 + 中间放浅灰白）
+CUSTOM_CMAP_KEYS = ("custom2", "custom3")
+DEFAULT_CUSTOM_COLORS = ("#3B4CC0", "#B40426", "#F2F2F2")
 
 
 def colormap_keys() -> list:
@@ -123,15 +130,57 @@ def resolve_range(values, vmin: Optional[float] = None, vmax: Optional[float] = 
 
 
 # ------------------------------------------------------- 色阶 + 超出范围颜色
+def is_custom_cmap(key: Optional[str]) -> bool:
+    """是否为"自定义渐变"（双色/三色），颜色由外部传入。"""
+    return str(key or "") in CUSTOM_CMAP_KEYS
+
+
+def resolve_custom_colors(colors=None) -> list:
+    """把用户给的 2/3 个颜色文本解析成 RGBA 列表；解析失败的项退回默认色。
+
+    返回**固定 3 个**（双色渐变只用前两个）—— 界面无需关心缺项。
+    """
+    resolved = []
+    for index, default in enumerate(DEFAULT_CUSTOM_COLORS):
+        raw = colors[index] if colors is not None and index < len(colors) else None
+        parsed = parse_color(raw)
+        resolved.append(parsed if parsed is not None else parse_color(default))
+    return resolved
+
+
+def build_custom_cmap(colors=None, name: str = "custom"):
+    """按 2 或 3 个颜色建渐变：两个颜色就是两端；三个颜色则中间那个落在 0.5 处。"""
+    from matplotlib.colors import LinearSegmentedColormap
+
+    first, second, third = resolve_custom_colors(colors)
+    if name == "custom3" or (colors is not None and len(colors) >= 3):
+        stops = [(0.0, first), (0.5, second is not None and second or first), (1.0, third)]
+        # 三个颜色时语义是"两端 + 中间"：colors[0] 起点、colors[1] 中间、colors[2] 终点
+        stops = [(0.0, first), (0.5, second), (1.0, third)]
+    else:
+        stops = [(0.0, first), (1.0, second)]
+    return LinearSegmentedColormap.from_list(name or "custom", stops)
+
+
 def build_cmap(key: str = DEFAULT_COLORMAP,
                under: Optional[str] = None,
-               over: Optional[str] = None):
+               over: Optional[str] = None,
+               colors=None):
     """取色阶，并把"超出范围的颜色"设好。
 
     `under`/`over` 不给时，默认取色阶自身的首/末色 —— 这样"高于上限用上限颜色、
     低于下限用下限颜色"，也就是用户要的默认钳制行为。
+
+    `key` 为 `custom2` / `custom3` 时用 `colors` 现场构造渐变
+    （双色：两端；三色：起点 / 中间 / 终点）。
     """
-    base = plt.get_cmap(key or DEFAULT_COLORMAP)
+    if is_custom_cmap(key):
+        try:
+            base = build_custom_cmap(colors, name=key)
+        except Exception:
+            base = plt.get_cmap(DEFAULT_COLORMAP)
+    else:
+        base = plt.get_cmap(key or DEFAULT_COLORMAP)
     cmap = base.copy()
 
     under_rgba = parse_color(under)

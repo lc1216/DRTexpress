@@ -1,0 +1,146 @@
+"""自定义渐变：双色（两端）与三色（两端 + 中间）。
+
+用户要求："对 Coolwarm 增加两个模式，双色渐变，和三色渐变。双色渐变可以选择两种颜色
+作为颜色bar的两端，三色渐变则是选择三种颜色，分别在两端和中间。"
+"""
+
+import numpy as np
+import pytest
+
+from modules.drt_batch import ModDrtBatch
+from style.colors import (
+    COLORMAP_CHOICES,
+    DEFAULT_CUSTOM_COLORS,
+    build_cmap,
+    colormap_keys,
+    is_custom_cmap,
+    resolve_custom_colors,
+)
+from style.curves import sequence_colors
+
+RED = "#ff0000"
+GREEN = "#00ff00"
+BLUE = "#0000ff"
+
+
+def _rgba(color) -> tuple:
+    return tuple(round(float(value), 2) for value in color[:3])
+
+
+# ---------------------------------------------------------------- 纯逻辑
+def test_catalogue_offers_two_custom_modes():
+    keys = colormap_keys()
+    labels = [label for label, _ in COLORMAP_CHOICES]
+
+    assert "custom2" in keys and "custom3" in keys
+    assert any("双色渐变" in label for label in labels)
+    assert any("三色渐变" in label for label in labels)
+    assert is_custom_cmap("custom2") and is_custom_cmap("custom3")
+    assert is_custom_cmap("coolwarm") is False
+
+
+def test_two_colour_gradient_uses_the_two_ends():
+    cmap = build_cmap("custom2", colors=(RED, BLUE))
+
+    assert _rgba(cmap(0.0)) == pytest.approx((1.0, 0.0, 0.0))
+    assert _rgba(cmap(1.0)) == pytest.approx((0.0, 0.0, 1.0))
+    middle = _rgba(cmap(0.5))
+    assert 0.3 < middle[0] < 0.7 and 0.3 < middle[2] < 0.7, middle
+
+
+def test_three_colour_gradient_uses_both_ends_and_the_middle():
+    cmap = build_cmap("custom3", colors=(RED, GREEN, BLUE))
+
+    assert _rgba(cmap(0.0)) == pytest.approx((1.0, 0.0, 0.0))
+    assert _rgba(cmap(0.5)) == pytest.approx((0.0, 1.0, 0.0))
+    assert _rgba(cmap(1.0)) == pytest.approx((0.0, 0.0, 1.0))
+
+
+def test_bad_colour_falls_back_to_defaults_instead_of_crashing():
+    resolved = resolve_custom_colors(("not-a-colour", None))
+
+    assert len(resolved) == 3
+    assert resolved[0] is not None and resolved[2] is not None
+    # 默认值本身是合法颜色
+    assert all(resolve_custom_colors((value,))[0] is not None for value in DEFAULT_CUSTOM_COLORS)
+
+
+def test_sequence_colours_follow_the_custom_gradient():
+    colors = sequence_colors(3, "custom3", colors=(RED, GREEN, BLUE))
+
+    assert _rgba(colors[0]) == pytest.approx((1.0, 0.0, 0.0))
+    assert _rgba(colors[1]) == pytest.approx((0.0, 1.0, 0.0))
+    assert _rgba(colors[2]) == pytest.approx((0.0, 0.0, 1.0))
+
+
+def test_under_over_still_apply_to_custom_gradients():
+    cmap = build_cmap("custom2", under="#000000", over="#ffffff", colors=(RED, BLUE))
+
+    assert _rgba(cmap.get_under()) == pytest.approx((0.0, 0.0, 0.0))
+    assert _rgba(cmap.get_over()) == pytest.approx((1.0, 1.0, 1.0))
+
+
+# ---------------------------------------------------------------- 界面
+def test_colormap_dropdown_has_the_custom_modes(qapp):
+    module = ModDrtBatch()
+
+    keys = [module.dd_cmap.itemData(i) for i in range(module.dd_cmap.count())]
+    assert "custom2" in keys and "custom3" in keys
+    assert module.dd_cmap.findData("custom2") >= 0
+
+
+def test_colour_buttons_are_disabled_until_a_custom_mode_is_chosen(qapp):
+    module = ModDrtBatch()
+
+    assert len(module.btn_custom_colors) == 3
+    assert all(button.isEnabled() is False for button in module.btn_custom_colors)
+
+    module.dd_cmap.setCurrentIndex(module.dd_cmap.findData("custom2"))
+    assert [button.isEnabled() for button in module.btn_custom_colors] == [True, True, False]
+
+    module.dd_cmap.setCurrentIndex(module.dd_cmap.findData("custom3"))
+    assert all(button.isEnabled() for button in module.btn_custom_colors)
+
+
+def test_colour_argument_semantics(qapp):
+    module = ModDrtBatch()
+
+    assert module._custom_colors_arg() is None, "普通色阶不传自定义颜色"
+
+    module.dd_cmap.setCurrentIndex(module.dd_cmap.findData("custom2"))
+    assert len(module._custom_colors_arg()) == 2
+
+    module.dd_cmap.setCurrentIndex(module.dd_cmap.findData("custom3"))
+    assert len(module._custom_colors_arg()) == 3
+
+
+def test_rendering_uses_the_custom_gradient(qapp, tmp_workdir):
+    work = tmp_workdir / "eis"
+    work.mkdir(parents=True, exist_ok=True)
+    freq = np.logspace(4, -1, 15)
+    omega = 2.0 * np.pi * freq
+    for index in range(3):
+        radius = 300.0 + 80.0 * index
+        z = 10.0 + radius / (1 + (1j * omega * (radius * 0.02)) ** 0.85)
+        rows = ["Freq/Hz,Z1,Z2"] + [
+            f"{f:.6g},{zi.real:.6g},{zi.imag:.6g}" for f, zi in zip(freq, z)]
+        (work / f"EIS-p-{index + 1}.csv").write_text(chr(10).join(rows) + chr(10),
+                                                     encoding="utf-8")
+
+    module = ModDrtBatch()
+    module.resize(1200, 900)
+    module.edit_pre_dir.setText(str(work))
+    module.dd_panel_view.setCurrentText("EIS Data Overlay")
+    styles = [module.dd_render_style.itemText(i) for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(styles) if "Nyquist Overlay" in text))
+    module.dd_cmap.setCurrentIndex(module.dd_cmap.findData("custom3"))
+    module._custom_colors = [RED, GREEN, BLUE]
+    module._refresh_custom_color_buttons()
+
+    module._render_current_view()
+
+    first = module.ax.lines[0].get_color()
+    last = module.ax.lines[-1].get_color()
+    assert _rgba(first) == pytest.approx((1.0, 0.0, 0.0), abs=0.05)
+    assert _rgba(last) == pytest.approx((0.0, 0.0, 1.0), abs=0.05)

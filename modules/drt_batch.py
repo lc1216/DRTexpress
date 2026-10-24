@@ -17,7 +17,8 @@ import matplotlib.pyplot as plt
 
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.io import read_eis
-from style.colors import (COLORMAP_CHOICES, build_cmap, color_limits, format_color,
+from style.colors import (DEFAULT_CUSTOM_COLORS, is_custom_cmap,
+                          COLORMAP_CHOICES, build_cmap, color_limits, format_color,
                           parse_color)
 from style.axes import (AxisLimits, TextStyle, apply_axis_limits,
                         apply_text_and_frame, available_font_families,
@@ -488,6 +489,26 @@ class ModDrtBatch(QWidget):
 
         plot_grid.addWidget(QLabel("<b>Colormap:</b>"), 0, 0)
         plot_grid.addWidget(self.dd_cmap, 0, 1)
+
+        # 自定义渐变（双色/三色）的三个取色按钮：仅在选择 custom2/custom3 时可用
+        self._custom_colors = list(DEFAULT_CUSTOM_COLORS)
+        hb_custom = QHBoxLayout()
+        hb_custom.addWidget(QLabel("渐变颜色"))
+        self.btn_custom_colors = []
+        for slot in range(3):
+            button = QPushButton()
+            button.setFixedSize(34, 22)
+            button.setToolTip(("起点颜色" if slot == 0 else
+                               "中间颜色（仅三色渐变）" if slot == 1 else "终点颜色"))
+            button.clicked.connect(lambda _=False, index=slot: self._pick_custom_color(index))
+            hb_custom.addWidget(button)
+            self.btn_custom_colors.append(button)
+        self.label_custom_hint = QLabel("（选“双色/三色渐变”后可用）")
+        hb_custom.addWidget(self.label_custom_hint)
+        hb_custom.addStretch(1)
+        plot_grid.addLayout(hb_custom, 1, 0, 1, 4)
+        self.dd_cmap.currentIndexChanged.connect(self._refresh_custom_color_buttons)
+        self._refresh_custom_color_buttons()
 
         self.cb_y_offset = QCheckBox("纵向等间隔偏移 (Vertical offset)")
         self.cb_y_offset.setToolTip(
@@ -986,6 +1007,45 @@ class ModDrtBatch(QWidget):
             target.setText(format_color(chosen.getRgbF()))
             self._render_current_view()
 
+    # ---------------------------------------------------------- 自定义渐变
+    def _custom_cmap_selected(self) -> bool:
+        key = self.dd_cmap.currentData() if hasattr(self, "dd_cmap") else None
+        return is_custom_cmap(key)
+
+    def _pick_custom_color(self, slot: int):
+        """取色器：把第 slot 个渐变色写进状态与按钮。"""
+        current = parse_color(self._custom_colors[slot]) or (0.0, 0.0, 0.0, 1.0)
+        chosen = QColorDialog.getColor(QColor.fromRgbF(*current), self, "选择渐变色")
+        if chosen.isValid():
+            self._custom_colors[slot] = format_color(chosen.getRgbF())
+            self._refresh_custom_color_buttons()
+            self._render_current_view()
+
+    def _refresh_custom_color_buttons(self, *_):
+        """按当前色阶模式启用/禁用三个取色按钮（三色模式才用得上中间色）。"""
+        if not getattr(self, "btn_custom_colors", None):
+            return
+        key = self.dd_cmap.currentData() if hasattr(self, "dd_cmap") else None
+        active = is_custom_cmap(key)
+        for slot, button in enumerate(self.btn_custom_colors):
+            enabled = active and (slot < 2 or key == "custom3")
+            button.setEnabled(enabled)
+            rgba = parse_color(self._custom_colors[slot])
+            if rgba is not None:
+                r, g, b = (int(round(255 * value)) for value in rgba[:3])
+                button.setStyleSheet(
+                    f"background-color: rgb({r},{g},{b}); border: 1px solid #444;")
+        if getattr(self, "label_custom_hint", None) is not None:
+            self.label_custom_hint.setVisible(not active)
+
+    def _custom_colors_arg(self):
+        """给 build_cmap / sequence_colors 的颜色参数（非自定义模式返回 None）。"""
+        if not self._custom_cmap_selected():
+            return None
+        if self.dd_cmap.currentData() == "custom2":
+            return [self._custom_colors[0], self._custom_colors[1]]
+        return list(self._custom_colors)
+
     def _color_limits_for(self, values):
         """按控件状态算本次绘图的色标配置（范围 + 越界颜色 + extend）。"""
         vmin = vmax = None
@@ -1278,7 +1338,8 @@ class ModDrtBatch(QWidget):
                 # 原位 EIS 演化的标准画法：-Z'' vs Z'，按序列用统一色阶叠加 + 色标
                 self.fig.subplots_adjust(left=0.14, right=0.86, top=0.92, bottom=0.14)
                 self.ax = self.fig.add_subplot(111)
-                sequence_palette = sequence_colors(max(1, total_lines), cmap_key)
+                sequence_palette = sequence_colors(max(1, total_lines), cmap_key,
+                                          colors=self._custom_colors_arg())
                 offset_step = self._y_offset_step()
                 drawn = 0
                 for idx, v in enumerate(curves):
@@ -1315,7 +1376,7 @@ class ModDrtBatch(QWidget):
                 # 色标：序列（时间）方向；色阶来自 style.colors（含 under/over 边界色）
                 from matplotlib.cm import ScalarMappable
                 from matplotlib.colors import Normalize
-                bar_cmap = build_cmap(cmap_key)
+                bar_cmap = build_cmap(cmap_key, colors=self._custom_colors_arg())
                 sm = ScalarMappable(norm=Normalize(vmin=1, vmax=max(2, total_lines)),
                                     cmap=bar_cmap)
                 sm.set_array([])
@@ -1350,7 +1411,8 @@ class ModDrtBatch(QWidget):
                 self.ax = self.fig.add_subplot(111)
 
                 offset_step = self._y_offset_step()
-                plane_palette = sequence_colors(max(1, total_lines), cmap_key)
+                plane_palette = sequence_colors(max(1, total_lines), cmap_key,
+                                               colors=self._custom_colors_arg())
                 for idx, v in enumerate(curves):
                     draw_curve_with_style(
                         self.ax, v[x_idx], v[y_idx] + idx * offset_step,
