@@ -46,16 +46,17 @@ def test_all_settings_live_inside_the_dialog(qapp):
     assert not missing, f"这些控件应当搬进弹窗: {missing}"
 
 
-def test_first_row_has_the_button_and_the_view_controls(qapp):
+def test_first_row_has_the_view_controls(qapp):
     module = ModDrtBatch()
     dialog = module._plot_settings_dialog
 
-    assert hasattr(module, "btn_plot_settings"), "第一行应当有绘图设置按钮"
-    assert not _has_ancestor(module.btn_plot_settings, dialog), "按钮应留在面板上"
+    # Plot 按钮已按用户要求取消：Plot Settings 改为**双击绘图区**打开
+    assert hasattr(module, "btn_plot_settings")
+    assert module.btn_plot_settings.isVisible() is False, "Plot 按钮应当已被取消显示"
+    assert module.btn_plot_settings.parentWidget() is not module.dd_panel_view.parentWidget(), \
+        "Plot 按钮不应再占据第一行"
 
-    # 按钮与三个下拉同属一个容器（即第一行）
     container = module.dd_panel_view.parentWidget()
-    assert module.btn_plot_settings.parentWidget() is container, "按钮应当在第一行那一栏"
     for name in STAYS_ON_PANEL:
         widget = getattr(module, name)
         assert widget.parentWidget() is container, f"{name} 应当留在第一行"

@@ -194,6 +194,42 @@ def build_cmap(key: str = DEFAULT_COLORMAP,
     return cmap
 
 
+def bake_boundary_colors(cmap, under=None, over=None):
+    """把 under/over 颜色**烤进色阶两端**，返回新色阶。
+
+    为什么需要：`contourf` 只有在 `extend != 'neither'` 时才会给超范围区域上色
+    （走 `set_under/set_over`）。而"平头"色条正好要求 `extend='neither'`，
+    于是超范围值变成**白色未填充**（用户报告："超出规定值的颜色没有应用上"）。
+
+    平头 + 自定义越界色的正解：
+    1. 数据夹到 [vmin, vmax]（由调用方 `np.clip`）；
+    2. 色阶的**两端**直接换成 under/over 颜色 —— 被夹住的值就落在端点上，
+       从而画出用户要的颜色，且色条仍是齐平的。
+    """
+    from matplotlib.colors import ListedColormap
+
+    under_rgba = parse_color(under)
+    over_rgba = parse_color(over)
+    if under_rgba is None and over_rgba is None:
+        return cmap
+
+    samples = np.linspace(0.0, 1.0, 256)
+    try:
+        colors = np.array([cmap(value) for value in samples], dtype=float)
+    except Exception:
+        return cmap
+    if under_rgba is not None:
+        colors[0] = under_rgba
+    if over_rgba is not None:
+        colors[-1] = over_rgba
+
+    baked = ListedColormap(colors, name=getattr(cmap, "name", "baked"))
+    # 越界色同样设上，避免矢量后端/其它渲染路径回退
+    baked.set_under(under_rgba if under_rgba is not None else cmap.get_under())
+    baked.set_over(over_rgba if over_rgba is not None else cmap.get_over())
+    return baked
+
+
 @dataclass(frozen=True)
 class ColorLimits:
     """一次绘图的色标配置：范围、色阶（含 under/over）、colorbar 的 extend。"""

@@ -20,7 +20,7 @@ from core.io import read_eis
 from style.colorbar import ColorbarStyle, apply_colorbar_style, resolve_extend
 from style.export import (DEFAULT_DPI, EXPORT_FORMATS, MAX_DPI, MIN_DPI,
                         describe as describe_export, export_figure)
-from style.colors import (DEFAULT_CUSTOM_COLORS, is_custom_cmap,
+from style.colors import (DEFAULT_CUSTOM_COLORS, bake_boundary_colors, is_custom_cmap,
                           COLORMAP_CHOICES, build_cmap, color_limits, format_color,
                           parse_color)
 from style.axes import (AxisLimits, TextStyle, apply_axis_limits,
@@ -738,7 +738,8 @@ class ModDrtBatch(QWidget):
         self.btn_plot_settings.setToolTip(
             "纵向偏移 / 等比例坐标 / 画框比例 / 色标范围 / 越界颜色 / 曲线样式")
         self.btn_plot_settings.clicked.connect(self._open_plot_settings)
-        grid_ctrl.addWidget(self.btn_plot_settings, 0, 4)
+        # Plot 控件已按用户要求取消：改由**双击绘图区**打开（见 _on_figure_double_click）
+        self.btn_plot_settings.setVisible(False)
 
         # 坐标范围：X/Y 的显示上下限（点击弹窗设置）
         self.btn_axis_range = QPushButton("📐 Axes: auto")
@@ -1256,19 +1257,46 @@ class ModDrtBatch(QWidget):
             return
         self._colorbar_dialog.exec()
 
+    def _is_near_spines(self, event, margin_px: float = 8.0) -> bool:
+        """双击是否落在坐标轴边框（四条 spine）附近。
+
+        用户要求："如果鼠标双击到上下和左右边框不会跳出颜色控制窗口" ——
+        贴近边框的双击通常是"想拖/想点刻度"，不该弹窗。
+        """
+        axes = getattr(self, "ax", None)
+        if axes is None:
+            return False
+        try:
+            bbox = axes.bbox
+            x, y = float(event.x), float(event.y)
+        except Exception:
+            return False
+        return (x <= bbox.x0 + margin_px or x >= bbox.x1 - margin_px
+                or y <= bbox.y0 + margin_px or y >= bbox.y1 - margin_px)
+
     def _on_figure_double_click(self, event):
-        """figure 上的双击：命中颜色条就弹设置窗。
+        """figure 上的双击分流：
+
+        1. 命中**颜色条** → 颜色条设置窗；
+        2. 命中**绘图区**（且不在四条边框附近）→ Plot Settings（颜色/色标/网格等）；
+        3. 落在边框附近或图外 → 什么都不做。
 
         注意：`extend`（尖头/平头）必须在创建 colorbar 时决定，
         所以改完样式会触发重绘，而不是就地改三角形。
         """
         if not getattr(event, "dblclick", False):
             return
+
         colorbar = getattr(self, "_colorbar", None)
-        if colorbar is None:
-            return
-        if getattr(event, "inaxes", None) is getattr(colorbar, "ax", None):
+        if colorbar is not None and getattr(event, "inaxes", None) is getattr(colorbar, "ax", None):
             self._open_colorbar_dialog()
+            return
+
+        if getattr(event, "inaxes", None) is not getattr(self, "ax", None):
+            return
+        if self._is_near_spines(event):
+            return
+        self._open_plot_settings()
 
     def _curve_style(self) -> CurveStyle:
         """线与点**分开**控制：线宽/线型/透明度 与 标记形状/大小/边宽各管各的。"""
@@ -1730,9 +1758,20 @@ class ModDrtBatch(QWidget):
                 # 平头要把 extend 作用在 **contour 本身**：contourf 的 colorbar 会从
                 # ContourSet 推导 extend，单给 fig.colorbar(extend=…) 会被忽略（实测）。
                 extend_mode = resolve_extend(limits.extend, cbar_style.flat_ends)
+                plot_cmap = limits.cmap
+                z_plot = z_matrix
+                if cbar_style.flat_ends:
+                    # 平头（extend='neither'）时 contourf **不画**超范围值 —— 会留白色空洞，
+                    # 于是"over 颜色没生效"（用户报告）。改法：数据夹到范围内，
+                    # 再把 under/over 颜色烤进色阶两端，这样越界值也上色且色条齐平。
+                    plot_cmap = bake_boundary_colors(
+                        limits.cmap,
+                        self.edit_under.text() if hasattr(self, "edit_under") else None,
+                        self.edit_over.text() if hasattr(self, "edit_over") else None)
+                    z_plot = np.clip(z_matrix, limits.vmin, limits.vmax)
                 levels = np.linspace(limits.vmin, limits.vmax, 101)
                 contour_plot = self.ax.contourf(
-                    X_mesh, Y_mesh, z_matrix, levels=levels, cmap=limits.cmap,
+                    X_mesh, Y_mesh, z_plot, levels=levels, cmap=plot_cmap,
                     vmin=limits.vmin, vmax=limits.vmax, extend=extend_mode)
 
                 cbar_ax = self.fig.add_axes([0.85, 0.15, 0.03, 0.77])
