@@ -85,12 +85,12 @@ def test_voltage_axis_limits_covers_the_sweep():
 
 
 # ------------------------------------------------------------ 界面：三处调整
-def test_ratio_controls_moved_into_the_axis_dialog(qapp):
+def test_ratio_controls_moved_into_the_frame_dialog(qapp):
     module = ModDrtBatch()
 
     for name in ("spin_aspect_h", "spin_aspect_w"):
-        assert _has_ancestor(getattr(module, name), module._axis_dialog), \
-            f"{name} 应当移入 Axis 弹窗"
+        assert _has_ancestor(getattr(module, name), module._ratio_dialog), \
+            f"{name} 应当移入 Frame & Ratio 弹窗"
         assert not _has_ancestor(getattr(module, name), module._plot_settings_dialog)
 
 

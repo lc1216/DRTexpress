@@ -747,183 +747,142 @@ class ModDrtBatch(QWidget):
         self.btn_axis_range.clicked.connect(self._open_axis_range)
         grid_ctrl.addWidget(self.btn_axis_range, 0, 5)
 
-        self._axis_dialog = QDialog(self)
-        self._axis_dialog.setWindowTitle("Axis Range")
-        axis_grid = QGridLayout(self._axis_dialog)
-        axis_grid.setContentsMargins(10, 10, 10, 10)
-        axis_grid.setSpacing(8)
+        # ---------------- 三个独立窗口：X 轴 / Y 轴 / 画框与比例 ----------------
+        # 用户要求：双击横轴弹横轴控制、双击纵轴弹纵轴控制、双击空白处弹 Ratio。
+        def _make_dialog(title):
+            dialog = QDialog(self)
+            dialog.setWindowTitle(title)
+            grid = QGridLayout(dialog)
+            grid.setContentsMargins(10, 10, 10, 10)
+            grid.setSpacing(8)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+            buttons.rejected.connect(dialog.reject)
+            buttons.clicked.connect(lambda _: dialog.accept())
+            return dialog, grid, buttons
 
-        self.cb_axis_manual = QCheckBox("手动坐标范围")
-        self.cb_axis_manual.setToolTip("勾选后按下面的 min/max 显示；不勾则自动")
-        self.cb_axis_manual.stateChanged.connect(self._render_current_view)
-        axis_grid.addWidget(self.cb_axis_manual, 0, 0, 1, 4)
+        def _spin(low, high, value, decimals=3, width=100, step=None):
+            box = QDoubleSpinBox()
+            box.setRange(low, high)
+            box.setDecimals(decimals)
+            box.setValue(value)
+            box.setMaximumWidth(width)
+            if step is not None:
+                box.setSingleStep(step)
+            box.valueChanged.connect(self._render_current_view)
+            return box
 
-        axis_grid.addWidget(QLabel("X min"), 1, 0)
-        self.spin_axis_x_min = QDoubleSpinBox()
-        self.spin_axis_x_min.setRange(-1e9, 1e9); self.spin_axis_x_min.setDecimals(3)
-        self.spin_axis_x_min.setValue(-6.0); self.spin_axis_x_min.setMaximumWidth(100)
-        axis_grid.addWidget(self.spin_axis_x_min, 1, 1)
-        axis_grid.addWidget(QLabel("X max"), 1, 2)
-        self.spin_axis_x_max = QDoubleSpinBox()
-        self.spin_axis_x_max.setRange(-1e9, 1e9); self.spin_axis_x_max.setDecimals(3)
-        self.spin_axis_x_max.setValue(2.0); self.spin_axis_x_max.setMaximumWidth(100)
-        axis_grid.addWidget(self.spin_axis_x_max, 1, 3)
-
+        # ---- X 轴 ----
+        self._x_axis_dialog, xg, xb = _make_dialog("X Axis")
+        self.cb_axis_x_manual = QCheckBox("手动 X 范围")
+        self.cb_axis_x_manual.stateChanged.connect(self._render_current_view)
+        xg.addWidget(self.cb_axis_x_manual, 0, 0, 1, 4)
+        xg.addWidget(QLabel("X min"), 1, 0)
+        self.spin_axis_x_min = _spin(-1e9, 1e9, -6.0)
+        xg.addWidget(self.spin_axis_x_min, 1, 1)
+        xg.addWidget(QLabel("X max"), 1, 2)
+        self.spin_axis_x_max = _spin(-1e9, 1e9, 2.0)
+        xg.addWidget(self.spin_axis_x_max, 1, 3)
         self.cb_axis_x_log10 = QCheckBox("X 按 log10 输入")
         self.cb_axis_x_log10.setChecked(True)
-        self.cb_axis_x_log10.setToolTip(
-            "勾选：输入 -6~2 表示 1e-6~1e2（τ/f 这类跨数量级的轴）")
-        axis_grid.addWidget(self.cb_axis_x_log10, 2, 0, 1, 4)
+        self.cb_axis_x_log10.setToolTip("勾选：输入 -6~2 表示 1e-6~1e2（τ/f 这类跨数量级的轴）")
+        self.cb_axis_x_log10.stateChanged.connect(self._render_current_view)
+        xg.addWidget(self.cb_axis_x_log10, 2, 0, 1, 4)
+        xg.addWidget(QLabel("X 刻度粗细"), 3, 0)
+        self.spin_tick_width_x = _spin(0.1, 10.0, 0.8, decimals=2, width=90, step=0.2)
+        xg.addWidget(self.spin_tick_width_x, 3, 1)
+        xg.addWidget(QLabel("X 刻度长度"), 3, 2)
+        self.spin_tick_len_x = _spin(0.0, 30.0, 3.5, decimals=1, width=90, step=0.5)
+        xg.addWidget(self.spin_tick_len_x, 3, 3)
+        self.cb_show_xlabel = QCheckBox("显示横轴标签")
+        self.cb_show_xlabel.setChecked(True)
+        self.cb_show_xlabel.stateChanged.connect(self._render_current_view)
+        xg.addWidget(self.cb_show_xlabel, 4, 0, 1, 2)
+        self.cb_show_xtick_labels = QCheckBox("显示横轴刻度数字")
+        self.cb_show_xtick_labels.setChecked(True)
+        self.cb_show_xtick_labels.stateChanged.connect(self._render_current_view)
+        xg.addWidget(self.cb_show_xtick_labels, 4, 2, 1, 2)
+        xg.addWidget(xb, 5, 0, 1, 4)
 
-        axis_grid.addWidget(QLabel("Y min"), 3, 0)
-        self.spin_axis_y_min = QDoubleSpinBox()
-        self.spin_axis_y_min.setRange(-1e9, 1e9); self.spin_axis_y_min.setDecimals(3)
-        self.spin_axis_y_min.setValue(0.0); self.spin_axis_y_min.setMaximumWidth(100)
-        axis_grid.addWidget(self.spin_axis_y_min, 3, 1)
-        axis_grid.addWidget(QLabel("Y max"), 3, 2)
-        self.spin_axis_y_max = QDoubleSpinBox()
-        self.spin_axis_y_max.setRange(-1e9, 1e9); self.spin_axis_y_max.setDecimals(3)
-        self.spin_axis_y_max.setValue(55.0); self.spin_axis_y_max.setMaximumWidth(100)
-        axis_grid.addWidget(self.spin_axis_y_max, 3, 3)
-
-        for _spin in (self.spin_axis_x_min, self.spin_axis_x_max,
-                      self.spin_axis_y_min, self.spin_axis_y_max):
-            _spin.valueChanged.connect(self._render_current_view)
-        for _box in (self.cb_axis_x_log10,):
-            _box.stateChanged.connect(self._render_current_view)
-
-        # 纵轴改用电压：原位 DRT 热图的常规画法（参考图纵轴是 Potential）
+        # ---- Y 轴 ----
+        self._y_axis_dialog, yg, yb = _make_dialog("Y Axis")
+        self.cb_axis_y_manual = QCheckBox("手动 Y 范围")
+        self.cb_axis_y_manual.stateChanged.connect(self._render_current_view)
+        yg.addWidget(self.cb_axis_y_manual, 0, 0, 1, 4)
+        yg.addWidget(QLabel("Y min"), 1, 0)
+        self.spin_axis_y_min = _spin(-1e9, 1e9, 0.0)
+        yg.addWidget(self.spin_axis_y_min, 1, 1)
+        yg.addWidget(QLabel("Y max"), 1, 2)
+        self.spin_axis_y_max = _spin(-1e9, 1e9, 55.0)
+        yg.addWidget(self.spin_axis_y_max, 1, 3)
         self.cb_axis_voltage = QCheckBox("纵轴用电压（初 → 末 → 初）")
         self.cb_axis_voltage.setToolTip(
             "勾选后纵轴由时间序号换成电位，按 电压初→电压末→电压初 的三角扫描映射")
         self.cb_axis_voltage.stateChanged.connect(self._render_current_view)
-        axis_grid.addWidget(self.cb_axis_voltage, 4, 0, 1, 4)
-
+        yg.addWidget(self.cb_axis_voltage, 2, 0, 1, 4)
         hb_volt = QHBoxLayout()
-        self.spin_v_start = QDoubleSpinBox(); self.spin_v_start.setRange(-10.0, 10.0)
-        self.spin_v_start.setDecimals(2); self.spin_v_start.setValue(1.5); self.spin_v_start.setMaximumWidth(90)
-        self.spin_v_end = QDoubleSpinBox(); self.spin_v_end.setRange(-10.0, 10.0)
-        self.spin_v_end.setDecimals(2); self.spin_v_end.setValue(4.3); self.spin_v_end.setMaximumWidth(90)
-        self.spin_v_back = QDoubleSpinBox(); self.spin_v_back.setRange(-10.0, 10.0)
-        self.spin_v_back.setDecimals(2); self.spin_v_back.setValue(1.5); self.spin_v_back.setMaximumWidth(90)
-        for _spin in (self.spin_v_start, self.spin_v_end, self.spin_v_back):
-            _spin.valueChanged.connect(self._render_current_view)
-        hb_volt.addWidget(QLabel("初")); hb_volt.addWidget(self.spin_v_start)
-        hb_volt.addWidget(QLabel("末")); hb_volt.addWidget(self.spin_v_end)
-        hb_volt.addWidget(QLabel("回")); hb_volt.addWidget(self.spin_v_back)
+        self.spin_v_start = _spin(-10.0, 10.0, 1.5, decimals=2, width=90)
+        self.spin_v_end = _spin(-10.0, 10.0, 4.3, decimals=2, width=90)
+        self.spin_v_back = _spin(-10.0, 10.0, 1.5, decimals=2, width=90)
+        for _label, _widget in (("初", self.spin_v_start), ("末", self.spin_v_end),
+                                ("回", self.spin_v_back)):
+            hb_volt.addWidget(QLabel(_label))
+            hb_volt.addWidget(_widget)
         hb_volt.addStretch(1)
-        axis_grid.addLayout(hb_volt, 5, 0, 1, 4)
+        yg.addLayout(hb_volt, 3, 0, 1, 4)
+        yg.addWidget(QLabel("上边沿标签下移"), 4, 0)
+        self.spin_top_label_shift = _spin(0.0, 1000.0, 0.0, decimals=2, width=90, step=0.5)
+        yg.addWidget(self.spin_top_label_shift, 4, 1)
+        yg.addWidget(QLabel("下边沿标签上移"), 4, 2)
+        self.spin_bottom_label_shift = _spin(0.0, 1000.0, 0.0, decimals=2, width=90, step=0.5)
+        yg.addWidget(self.spin_bottom_label_shift, 4, 3)
+        yg.addWidget(QLabel("Y 刻度粗细"), 5, 0)
+        self.spin_tick_width_y = _spin(0.1, 10.0, 0.8, decimals=2, width=90, step=0.2)
+        yg.addWidget(self.spin_tick_width_y, 5, 1)
+        yg.addWidget(QLabel("Y 刻度长度"), 5, 2)
+        self.spin_tick_len_y = _spin(0.0, 30.0, 3.5, decimals=1, width=90, step=0.5)
+        yg.addWidget(self.spin_tick_len_y, 5, 3)
+        self.cb_show_ylabel = QCheckBox("显示纵轴标签")
+        self.cb_show_ylabel.setChecked(True)
+        self.cb_show_ylabel.stateChanged.connect(self._render_current_view)
+        yg.addWidget(self.cb_show_ylabel, 6, 0, 1, 2)
+        self.cb_show_ytick_labels = QCheckBox("显示纵轴刻度数字")
+        self.cb_show_ytick_labels.setChecked(True)
+        self.cb_show_ytick_labels.stateChanged.connect(self._render_current_view)
+        yg.addWidget(self.cb_show_ytick_labels, 6, 2, 1, 2)
+        yg.addWidget(yb, 7, 0, 1, 4)
 
-        # 画框比例（从 Plot Settings 移过来）——控件在本段之后才创建，
-        # 所以这里**先创建**它们再放进 axis_grid（否则 UnboundLocalError）
+        # ---- 画框与比例 ----
+        self._ratio_dialog, rg, rb = _make_dialog("Frame & Ratio")
+        rg.addWidget(QLabel("<b>Ratio (H:W):</b>"), 0, 0)
         hb_aspect = QHBoxLayout()
-        self.spin_aspect_h = QDoubleSpinBox(); self.spin_aspect_h.setRange(0.1, 10.0); self.spin_aspect_h.setValue(3.0); self.spin_aspect_h.setSingleStep(0.5); self.spin_aspect_h.setDecimals(1)
-        self.spin_aspect_w = QDoubleSpinBox(); self.spin_aspect_w.setRange(0.1, 10.0); self.spin_aspect_w.setValue(4.0); self.spin_aspect_w.setSingleStep(0.5); self.spin_aspect_w.setDecimals(1)
-        self.spin_aspect_h.valueChanged.connect(self._render_current_view)
-        self.spin_aspect_w.valueChanged.connect(self._render_current_view)
-        hb_aspect.addWidget(self.spin_aspect_h); hb_aspect.addWidget(QLabel(":")); hb_aspect.addWidget(self.spin_aspect_w)
-        axis_grid.addWidget(QLabel("<b>Ratio (H:W):</b>"), 6, 0)
-        axis_grid.addLayout(hb_aspect, 6, 1, 1, 3)
-
-        # ---- 字体（种类 + 大小） ----
-        axis_grid.addWidget(QLabel("<b>字体</b>"), 7, 0)
+        self.spin_aspect_h = _spin(0.1, 10.0, 3.0, decimals=1, width=90, step=0.5)
+        self.spin_aspect_w = _spin(0.1, 10.0, 4.0, decimals=1, width=90, step=0.5)
+        hb_aspect.addWidget(self.spin_aspect_h)
+        hb_aspect.addWidget(QLabel(":"))
+        hb_aspect.addWidget(self.spin_aspect_w)
+        hb_aspect.addStretch(1)
+        rg.addLayout(hb_aspect, 0, 1, 1, 3)
+        rg.addWidget(QLabel("边框粗细"), 1, 0)
+        self.spin_spine_width = _spin(0.1, 10.0, 1.0, decimals=2, width=90, step=0.2)
+        rg.addWidget(self.spin_spine_width, 1, 1)
+        rg.addWidget(QLabel("字体"), 2, 0)
         self.dd_font_family = QComboBox()
         for family in available_font_families():
             self.dd_font_family.addItem(family)
         self.dd_font_family.currentIndexChanged.connect(self._render_current_view)
-        axis_grid.addWidget(self.dd_font_family, 7, 1)
-        axis_grid.addWidget(QLabel("字号"), 7, 2)
-        self.spin_font_size = QDoubleSpinBox()
-        self.spin_font_size.setRange(1.0, 48.0); self.spin_font_size.setDecimals(1)
-        self.spin_font_size.setValue(11.0); self.spin_font_size.setMaximumWidth(90)
-        self.spin_font_size.valueChanged.connect(self._render_current_view)
-        axis_grid.addWidget(self.spin_font_size, 7, 3)
-
-        # ---- 刻度粗细（X / Y 分别控制） ----
-        axis_grid.addWidget(QLabel("X 刻度粗细"), 8, 0)
-        self.spin_tick_width_x = QDoubleSpinBox()
-        self.spin_tick_width_x.setRange(0.1, 10.0); self.spin_tick_width_x.setDecimals(2)
-        self.spin_tick_width_x.setSingleStep(0.2); self.spin_tick_width_x.setValue(0.8)
-        self.spin_tick_width_x.setMaximumWidth(90)
-        self.spin_tick_width_x.valueChanged.connect(self._render_current_view)
-        axis_grid.addWidget(self.spin_tick_width_x, 8, 1)
-        axis_grid.addWidget(QLabel("Y 刻度粗细"), 8, 2)
-        self.spin_tick_width_y = QDoubleSpinBox()
-        self.spin_tick_width_y.setRange(0.1, 10.0); self.spin_tick_width_y.setDecimals(2)
-        self.spin_tick_width_y.setSingleStep(0.2); self.spin_tick_width_y.setValue(0.8)
-        self.spin_tick_width_y.setMaximumWidth(90)
-        self.spin_tick_width_y.valueChanged.connect(self._render_current_view)
-        axis_grid.addWidget(self.spin_tick_width_y, 8, 3)
-
-        # ---- 边框粗细 ----
-        axis_grid.addWidget(QLabel("边框粗细"), 9, 0)
-        self.spin_spine_width = QDoubleSpinBox()
-        self.spin_spine_width.setRange(0.1, 10.0); self.spin_spine_width.setDecimals(2)
-        self.spin_spine_width.setSingleStep(0.2); self.spin_spine_width.setValue(1.0)
-        self.spin_spine_width.setMaximumWidth(90)
-        self.spin_spine_width.valueChanged.connect(self._render_current_view)
-        axis_grid.addWidget(self.spin_spine_width, 9, 1)
-
-        # ---- 刻度长度（X / Y 分别控制） ----
-        axis_grid.addWidget(QLabel("X 刻度长度"), 10, 0)
-        self.spin_tick_len_x = QDoubleSpinBox()
-        self.spin_tick_len_x.setRange(0.0, 30.0); self.spin_tick_len_x.setDecimals(1)
-        self.spin_tick_len_x.setSingleStep(0.5); self.spin_tick_len_x.setValue(3.5)
-        self.spin_tick_len_x.setMaximumWidth(90)
-        self.spin_tick_len_x.valueChanged.connect(self._render_current_view)
-        axis_grid.addWidget(self.spin_tick_len_x, 10, 1)
-        axis_grid.addWidget(QLabel("Y 刻度长度"), 10, 2)
-        self.spin_tick_len_y = QDoubleSpinBox()
-        self.spin_tick_len_y.setRange(0.0, 30.0); self.spin_tick_len_y.setDecimals(1)
-        self.spin_tick_len_y.setSingleStep(0.5); self.spin_tick_len_y.setValue(3.5)
-        self.spin_tick_len_y.setMaximumWidth(90)
-        self.spin_tick_len_y.valueChanged.connect(self._render_current_view)
-        axis_grid.addWidget(self.spin_tick_len_y, 10, 3)
-
-        # ---- 标签显隐（标题 / 横轴标签 / 纵轴标签） ----
-        hb_labels = QHBoxLayout()
+        rg.addWidget(self.dd_font_family, 2, 1)
+        rg.addWidget(QLabel("字号"), 2, 2)
+        self.spin_font_size = _spin(1.0, 48.0, 11.0, decimals=1, width=90)
+        rg.addWidget(self.spin_font_size, 2, 3)
         self.cb_show_title = QCheckBox("显示标题")
         self.cb_show_title.setChecked(True)
-        self.cb_show_xlabel = QCheckBox("显示横轴标签")
-        self.cb_show_xlabel.setChecked(True)
-        self.cb_show_ylabel = QCheckBox("显示纵轴标签")
-        self.cb_show_ylabel.setChecked(True)
-        # 刻度**数字**的显隐（与轴标题不同 —— 用户要求纵轴数字可关）
-        self.cb_show_xtick_labels = QCheckBox("显示横轴刻度数字")
-        self.cb_show_xtick_labels.setChecked(True)
-        self.cb_show_ytick_labels = QCheckBox("显示纵轴刻度数字")
-        self.cb_show_ytick_labels.setChecked(True)
-        for _box in (self.cb_show_title, self.cb_show_xlabel, self.cb_show_ylabel,
-                     self.cb_show_xtick_labels, self.cb_show_ytick_labels):
-            _box.stateChanged.connect(self._render_current_view)
-            hb_labels.addWidget(_box)
-        hb_labels.addStretch(1)
-        axis_grid.addLayout(hb_labels, 11, 0, 1, 4)
+        self.cb_show_title.stateChanged.connect(self._render_current_view)
+        rg.addWidget(self.cb_show_title, 3, 0, 1, 2)
+        rg.addWidget(rb, 4, 0, 1, 4)
 
-        # ---- 纵轴上下边沿电压标签的上下移动（分别控制） ----
-        axis_grid.addWidget(QLabel("上边沿标签下移"), 12, 0)
-        self.spin_top_label_shift = QDoubleSpinBox()
-        self.spin_top_label_shift.setRange(0.0, 1000.0); self.spin_top_label_shift.setDecimals(2)
-        self.spin_top_label_shift.setSingleStep(0.5); self.spin_top_label_shift.setValue(0.0)
-        self.spin_top_label_shift.setMaximumWidth(90)
-        self.spin_top_label_shift.setToolTip("单位与纵轴一致（位置）；0 表示贴着上边沿")
-        self.spin_top_label_shift.valueChanged.connect(self._render_current_view)
-        axis_grid.addWidget(self.spin_top_label_shift, 12, 1)
-        axis_grid.addWidget(QLabel("下边沿标签上移"), 12, 2)
-        self.spin_bottom_label_shift = QDoubleSpinBox()
-        self.spin_bottom_label_shift.setRange(0.0, 1000.0); self.spin_bottom_label_shift.setDecimals(2)
-        self.spin_bottom_label_shift.setSingleStep(0.5); self.spin_bottom_label_shift.setValue(0.0)
-        self.spin_bottom_label_shift.setMaximumWidth(90)
-        self.spin_bottom_label_shift.setToolTip("单位与纵轴一致（位置）；0 表示贴着下边沿")
-        self.spin_bottom_label_shift.valueChanged.connect(self._render_current_view)
-        axis_grid.addWidget(self.spin_bottom_label_shift, 12, 3)
-
-        axis_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        axis_buttons.rejected.connect(self._axis_dialog.reject)
-        axis_buttons.clicked.connect(lambda _: self._axis_dialog.accept())
-        # 注意：行号必须不与上面任何控件重叠（重叠会让控件点不到）
-        # 行号必须与上面任何控件都不重叠（重叠会让控件点不到）
-        axis_grid.addWidget(axis_buttons, 13, 0, 1, 4)
+        # 兼容：老的 `_axis_dialog` 指向 X 轴窗口；老的 `cb_axis_manual` 指向 X 轴开关
+        self._axis_dialog = self._x_axis_dialog
+        self.cb_axis_manual = self.cb_axis_x_manual
 
         right_layout.addLayout(grid_ctrl)
         
@@ -953,16 +912,36 @@ class ModDrtBatch(QWidget):
         self._render_current_view()
 
     def _open_axis_range(self):
+        """按钮/默认入口：打开 X 轴窗口（Y 轴与画框各自有独立入口）。"""
         self._refresh_axis_button()
-        self._axis_dialog.exec()
+        self._x_axis_dialog.exec()
+
+    def _open_x_axis_dialog(self):
+        self._x_axis_dialog.exec()
+
+    def _open_y_axis_dialog(self):
+        self._y_axis_dialog.exec()
+
+    def _open_ratio_dialog(self):
+        self._ratio_dialog.exec()
 
     def _axis_limits(self):
-        """按控件状态构造坐标范围；未勾选手动时返回 None（自动）。"""
-        if getattr(self, "cb_axis_manual", None) is None or not self.cb_axis_manual.isChecked():
+        """按控件状态构造坐标范围。
+
+        X 与 Y **各自有手动开关**（拆窗后不再共用一个勾选框）：
+        只勾 X 就只固定 X，Y 保持自动。
+        """
+        manual_x = (self.cb_axis_x_manual.isChecked()
+                    if hasattr(self, "cb_axis_x_manual") else False)
+        manual_y = (self.cb_axis_y_manual.isChecked()
+                    if hasattr(self, "cb_axis_y_manual") else False)
+        if not manual_x and not manual_y:
             return None
         return AxisLimits(
-            x_min=float(self.spin_axis_x_min.value()), x_max=float(self.spin_axis_x_max.value()),
-            y_min=float(self.spin_axis_y_min.value()), y_max=float(self.spin_axis_y_max.value()),
+            x_min=float(self.spin_axis_x_min.value()) if manual_x else None,
+            x_max=float(self.spin_axis_x_max.value()) if manual_x else None,
+            y_min=float(self.spin_axis_y_min.value()) if manual_y else None,
+            y_max=float(self.spin_axis_y_max.value()) if manual_y else None,
             log10_x=self.cb_axis_x_log10.isChecked(), log10_y=False,
             use_voltage_y=getattr(self, "cb_axis_voltage", None) is not None
             and self.cb_axis_voltage.isChecked(),
@@ -1257,29 +1236,55 @@ class ModDrtBatch(QWidget):
             return
         self._colorbar_dialog.exec()
 
-    def _is_near_spines(self, event, margin_px: float = 8.0) -> bool:
-        """双击是否落在坐标轴边框（四条 spine）附近。
+    def _hit_region(self, event, tick_band: float = 55.0, margin_px: float = 8.0) -> str:
+        """双击位置的归属：'x' / 'y' / 'inside' / 'none' / 'outside'。
 
-        用户要求："如果鼠标双击到上下和左右边框不会跳出颜色控制窗口" ——
-        贴近边框的双击通常是"想拖/想点刻度"，不该弹窗。
+        判定用的是**像素**（`ax.bbox` 是显示坐标），因此与对数轴、数据范围无关。
+
+        * `x`：底部轴带 —— 底边内侧 `margin_px`，或下方 `tick_band` 内的刻度/标签区；
+        * `y`：左侧轴带 —— 左边内侧 `margin_px`，或左侧 `tick_band` 内的刻度/标签区；
+        * `none`：上方/右方的边框（没有刻度文字，按用户要求不弹窗）；
+        * `inside`：绘图区内部（留给 Plot Settings）；
+        * `outside`：坐标轴之外的图面空白（留给 Ratio）。
         """
         axes = getattr(self, "ax", None)
         if axes is None:
-            return False
+            return "outside"
         try:
             bbox = axes.bbox
             x, y = float(event.x), float(event.y)
         except Exception:
-            return False
-        return (x <= bbox.x0 + margin_px or x >= bbox.x1 - margin_px
-                or y <= bbox.y0 + margin_px or y >= bbox.y1 - margin_px)
+            return "outside"
+
+        in_x_span = bbox.x0 <= x <= bbox.x1
+        in_y_span = bbox.y0 <= y <= bbox.y1
+
+        # 底部：横轴带（含下方刻度与标签区）
+        if in_x_span and (bbox.y0 - tick_band) <= y <= (bbox.y0 + margin_px):
+            return "x"
+        # 左侧：纵轴带
+        if in_y_span and (bbox.x0 - tick_band) <= x <= (bbox.x0 + margin_px):
+            return "y"
+        # 上方/右侧边框：不弹窗
+        if in_x_span and y >= bbox.y1 - margin_px:
+            return "none"
+        if in_y_span and x >= bbox.x1 - margin_px:
+            return "none"
+        if in_x_span and in_y_span:
+            return "inside"
+        return "outside"
 
     def _on_figure_double_click(self, event):
-        """figure 上的双击分流：
+        """figure 上的双击分流（用户要求按位置弹不同窗口）。
 
-        1. 命中**颜色条** → 颜色条设置窗；
-        2. 命中**绘图区**（且不在四条边框附近）→ Plot Settings（颜色/色标/网格等）；
-        3. 落在边框附近或图外 → 什么都不做。
+        | 双击位置 | 弹窗 |
+        |---|---|
+        | 颜色条 | Colorbar Settings |
+        | 横轴（底部轴带） | X Axis |
+        | 纵轴（左侧轴带） | Y Axis |
+        | 绘图区内部 | Plot Settings（颜色/色标/网格） |
+        | 图面空白（轴外） | Frame & Ratio |
+        | 上/右边框 | 不弹窗 |
 
         注意：`extend`（尖头/平头）必须在创建 colorbar 时决定，
         所以改完样式会触发重绘，而不是就地改三角形。
@@ -1292,11 +1297,16 @@ class ModDrtBatch(QWidget):
             self._open_colorbar_dialog()
             return
 
-        if getattr(event, "inaxes", None) is not getattr(self, "ax", None):
-            return
-        if self._is_near_spines(event):
-            return
-        self._open_plot_settings()
+        region = self._hit_region(event)
+        if region == "x":
+            self._open_x_axis_dialog()
+        elif region == "y":
+            self._open_y_axis_dialog()
+        elif region == "inside":
+            self._open_plot_settings()
+        elif region == "outside":
+            self._open_ratio_dialog()
+        # region == "none"：上/右边框，什么都不做
 
     def _curve_style(self) -> CurveStyle:
         """线与点**分开**控制：线宽/线型/透明度 与 标记形状/大小/边宽各管各的。"""

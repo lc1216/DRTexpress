@@ -77,7 +77,9 @@ def test_axis_button_and_dialog_exist(qapp):
 
 def test_manual_range_is_applied_to_the_map(qapp, tmp_workdir):
     module = _map_module(tmp_workdir)
-    module.cb_axis_manual.setChecked(True)
+    # 拆窗后 X / Y 各有手动开关，两个都要勾
+    module.cb_axis_x_manual.setChecked(True)
+    module.cb_axis_y_manual.setChecked(True)
     module.spin_axis_x_min.setValue(-4.0)      # log10 输入
     module.spin_axis_x_max.setValue(1.0)
     module.cb_axis_x_log10.setChecked(True)
@@ -106,7 +108,8 @@ def test_auto_mode_leaves_the_range_to_the_data(qapp, tmp_workdir):
 
 def test_button_summarises_the_range(qapp):
     module = ModDrtBatch()
-    module.cb_axis_manual.setChecked(True)
+    module.cb_axis_x_manual.setChecked(True)
+    module.cb_axis_y_manual.setChecked(True)
     module.spin_axis_x_min.setValue(-3.0)
     module.spin_axis_x_max.setValue(0.5)
     module.spin_axis_y_min.setValue(1.0)
@@ -122,9 +125,14 @@ def test_button_summarises_the_range(qapp):
 def test_axis_limits_helper_returns_none_when_auto(qapp):
     module = ModDrtBatch()
 
-    assert module.cb_axis_manual.isChecked() is False, "默认自动"
+    assert module.cb_axis_x_manual.isChecked() is False, "默认自动"
+    assert module.cb_axis_y_manual.isChecked() is False, "默认自动"
     assert module._axis_limits() is None
 
-    module.cb_axis_manual.setChecked(True)
+    module.cb_axis_x_manual.setChecked(True)
+    only_x = module._axis_limits()
+    assert only_x is not None and only_x.has_x and not only_x.has_y, "只勾 X 不应固定 Y"
+
+    module.cb_axis_y_manual.setChecked(True)
     limits = module._axis_limits()
     assert limits is not None and limits.has_x and limits.has_y

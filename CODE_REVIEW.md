@@ -3586,3 +3586,71 @@ cbar = self.fig.colorbar(contour_plot, cbar_ax, extend=extend_mode)
 * 8 px 的边框判定是**硬编码**的像素边距；超高 DPI 屏或缩放很小时可能偏严/偏松，
   需要的话应做成可配置项；
 * 双击只识别"最近一次渲染"的主轴与颜色条（`self.ax` / `self._colorbar`）。
+
+---
+
+# 56. Axis 拆成三个窗口，按双击位置分流
+
+## 56.1 需求
+
+> 将这个轴的控制也是如此，点击横轴会跳出横轴的控制，点击纵轴会跳出纵轴的控制，
+> 点击空白区，会跳出 Ratio 的控制。
+
+## 56.2 拆分结果
+
+原来一个 `Axis Range` 塞了 14 行控件，现在拆成三个独立窗口：
+
+| 窗口 | 内容 |
+|---|---|
+| **X Axis**（`_x_axis_dialog`） | 手动 X 范围 + X min/max + X 按 log10 + X 刻度粗细/长度 + 显示横轴标签/刻度数字 |
+| **Y Axis**（`_y_axis_dialog`） | 手动 Y 范围 + Y min/max + 电压轴（初/末/回）+ 上下边沿标签偏移 + Y 刻度粗细/长度 + 显示纵轴标签/刻度数字 |
+| **Frame & Ratio**（`_ratio_dialog`） | Ratio (H:W) + 边框粗细 + 字体/字号 + 显示标题 |
+
+**语义升级**：`手动坐标范围` 从"一个总开关"变成 **X / Y 各自一个开关**
+（`cb_axis_x_manual` / `cb_axis_y_manual`）。只勾 X 就只固定 X，Y 保持自动 ——
+`_axis_limits()` 按开关分别给 `x_min/x_max` 或 `y_min/y_max` 填值（另一半留 `None`，
+`AxisLimits.has_x/has_y` 本来就是按 `None` 判断的）。
+
+旧的 `_axis_dialog` / `cb_axis_manual` 保留为**别名**（分别指向 X 窗口与 X 开关），
+避免破坏既有调用与测试。
+
+## 56.3 双击分流（`_hit_region`）
+
+判定全部用**像素**（`ax.bbox` 是显示坐标），所以对数轴、数据范围都不影响：
+
+| 双击位置 | 区域 | 弹窗 |
+|---|---|---|
+| 底部轴带（底边内侧 8 px，或下方 55 px 刻度/标签区） | `x` | X Axis |
+| 左侧轴带（左边内侧 8 px，或左侧 55 px 刻度/标签区） | `y` | Y Axis |
+| 绘图区内部 | `inside` | Plot Settings |
+| 坐标轴之外的图面空白 | `outside` | Frame & Ratio |
+| 上边框 / 右边框 | `none` | 不弹窗 |
+| 颜色条 | — | Colorbar Settings（最先判断） |
+
+角上同时命中两条轴带时**按 X 轴算**（底轴更常调）—— 这一点写在代码注释里。
+
+## 56.4 踩到的坑：headless 下 `exec()` 会把测试挂死
+
+改完路由后跑测试，整套**卡了 20 分钟没有输出**。原因：`_on_figure_double_click`
+在 `x`/`y` 区域会调用真正的 `_open_x_axis_dialog()` → `dialog.exec()`，
+模态事件循环在 offscreen 下永不返回。
+
+修法：测试里把五个弹窗入口**全部换成记录桩**（`_spy`），只断言"该弹哪个"。
+这类"测试里不要触发模态窗口"的教训，之前 `QColorDialog` 那次也吃过一遍。
+
+## 56.5 验证
+
+* `tests/test_double_click_routing.py` **13 项**：绘图区→plot、底边内外两处→x、
+  左边内外两处→y、图面空白→ratio、上/右边框→不弹、颜色条→colorbar、单击→不弹、
+  Plot 按钮已取消；
+* `tests/test_batch_axis_range.py`：同步为 X/Y 双开关，并新增断言
+  "只勾 X 时 `has_x and not has_y`"；
+* `tests/test_text_style.py`：字体/刻度控件改为断言"在三个轴窗之一"；
+* `tests/test_voltage_axis.py`：Ratio 控件改断言在 **Frame & Ratio** 窗口里。
+
+## 56.6 诚实边界
+
+* 轴带宽度（`tick_band=55 px`）与边框容差（`margin_px=8`）都是**硬编码像素**，
+  高 DPI 或很小窗口下可能需要微调；没有做自适应；
+* 双击**空白区**弹 Ratio 与"绘图区内部弹 Plot Settings"是两件事 ——
+  如果你希望图面空白也弹 Plot Settings，改一行路由即可。

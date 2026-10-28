@@ -87,11 +87,22 @@ def test_sharp_ends_keep_the_arrow_behaviour(qapp, tmp_workdir):
 
 # ---------------------------------------------------------------- 双击分流
 class _Event:
-    def __init__(self, inaxes, x, y):
-        self.dblclick = True
+    def __init__(self, inaxes, x, y, dblclick=True):
+        self.dblclick = dblclick
         self.inaxes = inaxes
         self.x = x
         self.y = y
+
+
+def _spy(module):
+    """把五个弹窗入口都换成记录桩 —— 否则 headless 下 exec() 会一直阻塞。"""
+    calls = []
+    module._open_x_axis_dialog = lambda: calls.append("x")
+    module._open_y_axis_dialog = lambda: calls.append("y")
+    module._open_ratio_dialog = lambda: calls.append("ratio")
+    module._open_plot_settings = lambda: calls.append("plot")
+    module._open_colorbar_dialog = lambda: calls.append("colorbar")
+    return calls
 
 
 def _center_event(module):
@@ -102,27 +113,60 @@ def _center_event(module):
 def test_double_click_in_the_plot_area_opens_plot_settings(qapp, tmp_workdir):
     module = _map_module(tmp_workdir)
     module._render_current_view()
-    calls = []
-    module._open_plot_settings = lambda: calls.append("plot")
+    calls = _spy(module)
 
     module._on_figure_double_click(_center_event(module))
 
     assert calls == ["plot"]
 
 
-@pytest.mark.parametrize("edge", ["left", "right", "bottom", "top"])
-def test_double_click_on_the_spines_does_nothing(qapp, tmp_workdir, edge):
+def test_double_click_on_the_x_axis_band_opens_the_x_dialog(qapp, tmp_workdir):
     module = _map_module(tmp_workdir)
     module._render_current_view()
-    calls = []
-    module._open_plot_settings = lambda: calls.append("plot")
-    module._open_colorbar_dialog = lambda: calls.append("colorbar")
+    calls = _spy(module)
+    bbox = module.ax.bbox
+
+    # 底边内侧
+    module._on_figure_double_click(_Event(module.ax, bbox.x0 + bbox.width / 2, bbox.y0 + 3))
+    # 底边下方的刻度/标签区
+    module._on_figure_double_click(_Event(module.ax, bbox.x0 + bbox.width / 2, bbox.y0 - 25))
+
+    assert calls == ["x", "x"]
+
+
+def test_double_click_on_the_y_axis_band_opens_the_y_dialog(qapp, tmp_workdir):
+    module = _map_module(tmp_workdir)
+    module._render_current_view()
+    calls = _spy(module)
+    bbox = module.ax.bbox
+
+    module._on_figure_double_click(_Event(module.ax, bbox.x0 + 3, bbox.y0 + bbox.height / 2))
+    module._on_figure_double_click(_Event(module.ax, bbox.x0 - 30, bbox.y0 + bbox.height / 2))
+
+    assert calls == ["y", "y"]
+
+
+def test_double_click_on_blank_area_opens_the_ratio_dialog(qapp, tmp_workdir):
+    module = _map_module(tmp_workdir)
+    module._render_current_view()
+    calls = _spy(module)
+    bbox = module.ax.bbox
+
+    # 左上角远处的空白（远离两条轴带）
+    module._on_figure_double_click(_Event(None, 2, bbox.y1 + 200))
+
+    assert calls == ["ratio"]
+
+
+@pytest.mark.parametrize("edge", ["top", "right"])
+def test_double_click_on_the_top_or_right_spine_does_nothing(qapp, tmp_workdir, edge):
+    module = _map_module(tmp_workdir)
+    module._render_current_view()
+    calls = _spy(module)
 
     bbox = module.ax.bbox
     points = {
-        "left": (bbox.x0 + 1, bbox.y0 + bbox.height / 2),
         "right": (bbox.x1 - 1, bbox.y0 + bbox.height / 2),
-        "bottom": (bbox.x0 + bbox.width / 2, bbox.y0 + 1),
         "top": (bbox.x0 + bbox.width / 2, bbox.y1 - 1),
     }
     x, y = points[edge]
@@ -135,9 +179,7 @@ def test_double_click_on_the_spines_does_nothing(qapp, tmp_workdir, edge):
 def test_double_click_on_the_colorbar_opens_colorbar_settings(qapp, tmp_workdir):
     module = _map_module(tmp_workdir)
     module._render_current_view()
-    calls = []
-    module._open_plot_settings = lambda: calls.append("plot")
-    module._open_colorbar_dialog = lambda: calls.append("colorbar")
+    calls = _spy(module)
 
     module._on_figure_double_click(_Event(module._colorbar.ax, 10, 10))
 
@@ -147,12 +189,13 @@ def test_double_click_on_the_colorbar_opens_colorbar_settings(qapp, tmp_workdir)
 def test_single_click_does_nothing(qapp, tmp_workdir):
     module = _map_module(tmp_workdir)
     module._render_current_view()
-    calls = []
-    module._open_plot_settings = lambda: calls.append("plot")
+    calls = _spy(module)
 
-    event = _center_event(module)
-    event.dblclick = False
-    module._on_figure_double_click(event)
+    module._on_figure_double_click(_center_event(module, dblclick=False)
+                                   if False else _Event(module.ax,
+                                                        module.ax.bbox.x0 + 10,
+                                                        module.ax.bbox.y0 + 10,
+                                                        dblclick=False))
 
     assert calls == []
 

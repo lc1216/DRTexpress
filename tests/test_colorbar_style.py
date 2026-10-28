@@ -142,18 +142,26 @@ def test_colorbar_style_reflects_the_controls(qapp):
 def test_double_click_handler_is_registered_and_opens_the_dialog(qapp, monkeypatch):
     module = ModDrtBatch()
     calls = []
-    monkeypatch.setattr(module, "_open_colorbar_dialog", lambda: calls.append(True))
+    monkeypatch.setattr(module, "_open_colorbar_dialog", lambda: calls.append("colorbar"))
+    # 轴/画框窗口也要换成桩：假事件没有真实坐标时会被判到 "outside"，
+    # 若调用真入口就会 exec() 模态窗，headless 下直接挂死（踩过）。
+    monkeypatch.setattr(module, "_open_plot_settings", lambda: calls.append("plot"))
+    monkeypatch.setattr(module, "_open_x_axis_dialog", lambda: calls.append("x"))
+    monkeypatch.setattr(module, "_open_y_axis_dialog", lambda: calls.append("y"))
+    monkeypatch.setattr(module, "_open_ratio_dialog", lambda: calls.append("ratio"))
 
     class _Event:
         dblclick = True
-        inaxes = object()
+        inaxes = None
+        x = 0.0
+        y = 0.0
 
-    # 没有颜色条时不应弹窗
+    # 没有颜色条时不该弹颜色条窗口（空白处会弹 Ratio，这属于另一条路由）
     module._colorbar = None
     module._on_figure_double_click(_Event())
-    assert calls == []
+    assert "colorbar" not in calls, calls
 
-    # 有颜色条、且双击落在它的轴上 → 打开弹窗
+    # 有颜色条、且双击落在它的轴上 → 打开颜色条弹窗
     class _Bar:
         class ax:  # noqa: N801 - 模拟 Colorbar 的 ax 属性
             pass
@@ -161,8 +169,9 @@ def test_double_click_handler_is_registered_and_opens_the_dialog(qapp, monkeypat
     module._colorbar = _Bar()
     event = _Event()
     event.inaxes = module._colorbar.ax
+    calls.clear()
     module._on_figure_double_click(event)
-    assert calls == [True]
+    assert calls == ["colorbar"]
 
 
 # ---------------------------------------------------------------- 真实渲染

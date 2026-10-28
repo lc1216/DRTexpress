@@ -104,10 +104,12 @@ def test_axis_dialog_has_the_three_control_groups(qapp):
     assert module.spin_tick_width_y.value() == pytest.approx(0.8)
     assert module.spin_spine_width.value() == pytest.approx(1.0)
 
-    # 控件都在 Axis Range 弹窗里
+    # 拆窗后：字体/边框在 Frame & Ratio，刻度粗细分别在 X / Y 弹窗
+    dialogs = (module._x_axis_dialog, module._y_axis_dialog, module._ratio_dialog)
     for name in ("dd_font_family", "spin_font_size", "spin_tick_width_x",
                  "spin_tick_width_y", "spin_spine_width"):
-        assert getattr(module, name).parentWidget() is module._axis_dialog, name
+        parent = getattr(module, name).parentWidget()
+        assert parent in dialogs, f"{name} 应当在某个轴控制窗里"
 
 
 def test_axis_dialog_layout_has_no_overlapping_cells(qapp):
