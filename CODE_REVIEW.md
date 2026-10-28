@@ -3387,3 +3387,70 @@ _color_limits_for(values)  →  color_limits(values, colormap, under, over)
 没有覆盖 **2D 热图**这条独立的构造路径 —— 而它恰恰是用户最常看的那张图。
 教训：给"全局色阶"加能力时，要逐个列出**所有**构造色阶的入口（曲线取色、colorbar、
 热图、三维瀑布、山脉图），而不是改到第一个能跑的位置就收工。
+
+---
+
+# 53. 导出预览图（格式 + 分辨率可选）
+
+## 53.1 需求
+
+> 增加图片导出功能，可以将预览区的图导出为 tif，gpj 等格式，可以选择分辨率。
+
+（"gpj" 按 **JPEG** 理解。）
+
+## 53.2 实现
+
+**逻辑在 `style/export.py`**（纯逻辑，可单测）：
+
+| 名称 | 作用 |
+|---|---|
+| `EXPORT_FORMATS` | PNG / **TIFF** / **JPEG** / PDF / SVG / EPS，含标签、扩展名、matplotlib format、是否位图 |
+| `formats_for_dialog()` | 拼 `QFileDialog` 的过滤器串 |
+| `format_from_suffix()` | 按扩展名推断格式（`.tif/.tiff`、`.jpg/.jpeg` 别名都认） |
+| `normalize_dpi()` | DPI 夹在 30–2400，非法值退回 300 |
+| `ensure_suffix()` | 补/纠正扩展名（显式选了 PNG 却给 `.dat` 时会改成 `.png`） |
+| `export_figure()` | `fig.savefig(..., dpi=, format=, bbox_inches='tight', pad_inches=0.05)`，返回摘要（路径/格式/dpi/字节数/是否透明） |
+| `describe()` | 一行摘要，例如 `已导出 TIFF · 200 dpi · 84 KB → …` |
+
+**界面**（第一行 `💾 Export` 按钮 → `Export Preview` 弹窗）：
+
+* 格式下拉（6 种，默认 PNG）；
+* **DPI 数字框**（默认 300，步进 50，范围 30–2400）；
+* `透明背景` 勾选（JPEG 会自动降级为白底并说明）；
+* 动态提示：位图提示"输出像素 = 图幅 × dpi"，矢量提示"UI 与 DPI 无关/不失真"；
+* `选择位置并导出…` → `QFileDialog.getSaveFileName`（默认文件名按扩展名预填）→ 写文件 → 日志 + 完成提示。
+
+## 53.3 两个刻意的决定
+
+1. **JPEG 不能透明**：`transparent=True` 时自动改白底，并在摘要里写明"已改为白底"，
+   而不是让 matplotlib 抛错或静默丢掉用户的选择；
+2. **扩展名以格式为准**：如果用户选了 PNG 但文件名写了 `figure.dat`，
+   会写成 `figure.png` —— 避免"PNG 数据装进 .dat"这种坑。
+
+## 53.4 验证
+
+`tests/test_export.py` **14 项**（含参数化）：
+
+* 格式表含 TIFF/JPEG、过滤器串、扩展名别名、扩展名补全；
+* DPI 夹取（`None`/`"abc"` → 300，5 → ≥30，99999 → ≤2400）；
+* **五种格式各写一个真文件**（png/tif/jpg/pdf/svg）且非空；
+* **DPI 真的改变像素尺寸**（100 vs 200 dpi 的 PNG 宽度比约 2 倍，用 Pillow 读）；
+* 未知扩展名报错、空路径报错、显式 format 覆盖扩展名、JPEG 透明降级。
+
+`tests/test_export_ui.py` **6 项**：
+
+* 按钮在第一行、格式数量正确、DPI 默认 300；
+* 导出弹窗布局无重叠格；
+* 选 TIFF + 200 dpi → 真的生成可被 Pillow 打开的 `.tif`；
+* 选 JPEG → 生成文件且日志里有"已导出"；
+* 取消对话框 → **不写任何文件**；
+* 位图提示含 DPI 数值、矢量提示含"矢量"。
+
+## 53.5 诚实边界
+
+* 导出的是**当前 Figure 对象**（即预览区所见），不是重新渲染 ——
+  所以导出前请先让预览显示想要的那张图；
+* `bbox_inches='tight'` 会裁掉多余留白，因此"图幅(英寸) × dpi"是近似值
+  （测试用倍数关系与数量级验证，而不是绝对值）；
+* PDF/SVG/EPS 的 DPI 只影响内嵌位图（本项目图里通常没有位图），
+  提示文案已说明这一点。

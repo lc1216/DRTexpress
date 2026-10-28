@@ -17,6 +17,8 @@ import matplotlib.pyplot as plt
 
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.io import read_eis
+from style.export import (DEFAULT_DPI, EXPORT_FORMATS, MAX_DPI, MIN_DPI,
+                        describe as describe_export, export_figure)
 from style.colors import (DEFAULT_CUSTOM_COLORS, is_custom_cmap,
                           COLORMAP_CHOICES, build_cmap, color_limits, format_color,
                           parse_color)
@@ -684,6 +686,53 @@ class ModDrtBatch(QWidget):
         self.btn_curve_settings.clicked.connect(self._open_curve_settings)
         grid_ctrl.addWidget(self.btn_curve_settings, 0, 6)
 
+        # 导出预览图（格式 + 分辨率可选）
+        self.btn_export = QPushButton("💾 Export")
+        self.btn_export.setToolTip("把当前预览图导出为 PNG / TIFF / JPEG / PDF / SVG，可选 DPI")
+        self.btn_export.clicked.connect(self._open_export_dialog)
+        grid_ctrl.addWidget(self.btn_export, 0, 7)
+
+        # 导出设置弹窗
+        self._export_dialog = QDialog(self)
+        self._export_dialog.setWindowTitle("Export Preview")
+        export_grid = QGridLayout(self._export_dialog)
+        export_grid.setContentsMargins(10, 10, 10, 10)
+        export_grid.setSpacing(8)
+
+        export_grid.addWidget(QLabel("<b>格式</b>"), 0, 0)
+        self.dd_export_format = QComboBox()
+        for label, _suffix, _fmt, _bitmap in EXPORT_FORMATS:
+            self.dd_export_format.addItem(label)
+        export_grid.addWidget(self.dd_export_format, 0, 1, 1, 3)
+
+        export_grid.addWidget(QLabel("<b>分辨率 (DPI)</b>"), 1, 0)
+        self.spin_export_dpi = QSpinBox()
+        self.spin_export_dpi.setRange(MIN_DPI, MAX_DPI)
+        self.spin_export_dpi.setSingleStep(50)
+        self.spin_export_dpi.setValue(DEFAULT_DPI)
+        self.spin_export_dpi.setMaximumWidth(110)
+        export_grid.addWidget(self.spin_export_dpi, 1, 1)
+
+        self.cb_export_transparent = QCheckBox("透明背景（JPEG 不支持）")
+        export_grid.addWidget(self.cb_export_transparent, 1, 2, 1, 2)
+
+        self.label_export_hint = QLabel("")
+        self.label_export_hint.setStyleSheet("color: #666;")
+        export_grid.addWidget(self.label_export_hint, 2, 0, 1, 4)
+
+        export_buttons = QDialogButtonBox()
+        self.btn_export_save = export_buttons.addButton("选择位置并导出…",
+                                                        QDialogButtonBox.ButtonRole.AcceptRole)
+        self.btn_export_save.clicked.connect(self._export_preview)
+        export_buttons.addButton(QDialogButtonBox.StandardButton.Close)
+        export_buttons.rejected.connect(self._export_dialog.reject)
+        export_buttons.clicked.connect(lambda _: self._export_dialog.accept())
+        export_grid.addWidget(export_buttons, 3, 0, 1, 4)
+
+        self.dd_export_format.currentIndexChanged.connect(self._refresh_export_hint)
+        self.cb_export_transparent.stateChanged.connect(self._refresh_export_hint)
+        self._refresh_export_hint()
+
         self.btn_plot_settings = QPushButton("⚙️ Plot Settings")
         self.btn_plot_settings.setToolTip(
             "纵向偏移 / 等比例坐标 / 画框比例 / 色标范围 / 越界颜色 / 曲线样式")
@@ -1060,6 +1109,55 @@ class ModDrtBatch(QWidget):
             # 否则 2D 热图用的还是内置色阶（用户报告过"二维颜色没被应用"）
             colors=self._custom_colors_arg(),
         )
+
+    def _open_export_dialog(self):
+        self._refresh_export_hint()
+        self._export_dialog.exec()
+
+    def _export_format_entry(self):
+        """当前选中的导出格式：(label, suffix, fmt, is_bitmap)。"""
+        index = self.dd_export_format.currentIndex() if hasattr(self, "dd_export_format") else 0
+        if 0 <= index < len(EXPORT_FORMATS):
+            return EXPORT_FORMATS[index]
+        return EXPORT_FORMATS[0]
+
+    def _refresh_export_hint(self, *_):
+        """把当前格式的要点提示出来（位图看 DPI，矢量与 DPI 无关；JPEG 无透明）。"""
+        if not hasattr(self, "label_export_hint"):
+            return
+        _label, _suffix, fmt, is_bitmap = self._export_format_entry()
+        dpi = self.spin_export_dpi.value() if hasattr(self, "spin_export_dpi") else DEFAULT_DPI
+        if is_bitmap:
+            text = f"位图：输出像素 = 图幅(英寸) × {dpi} dpi；调整 DPI 会改变像素尺寸。"
+        else:
+            text = f"{fmt.upper()} 是矢量格式，缩放不失真；DPI 只影响内嵌位图。"
+        if self.cb_export_transparent.isChecked():
+            text += ("  JPEG 不支持透明，会被改为白底。"
+                     if fmt in ("jpg", "jpeg") else "  透明背景已开启。")
+        self.label_export_hint.setText(text)
+
+    def _export_preview(self):
+        """选文件并导出当前预览图；失败时弹提示而不是静默。"""
+        if getattr(self, "fig", None) is None:
+            QMessageBox.warning(self, "导出失败", "当前没有可导出的图，请先渲染预览。")
+            return
+        _label, suffix, fmt, _is_bitmap = self._export_format_entry()
+        default_name = os.path.join(os.getcwd(), f"DRT_preview{suffix}")
+        path, _selected = QFileDialog.getSaveFileName(
+            self, "导出预览图", default_name, f"*{suffix};;All Files (*)")
+        if not path:
+            return
+        try:
+            result = export_figure(
+                self.fig, path, dpi=self.spin_export_dpi.value(), fmt=fmt,
+                transparent=self.cb_export_transparent.isChecked())
+        except Exception as error:
+            QMessageBox.critical(self, "导出失败", f"写文件时出错：{error}")
+            return
+        message = describe_export(result)
+        self.log_ready.emit(f"💾 {message}")
+        QMessageBox.information(self, "导出完成", message)
+        self._export_dialog.accept()
 
     def _curve_style(self) -> CurveStyle:
         """线与点**分开**控制：线宽/线型/透明度 与 标记形状/大小/边宽各管各的。"""
