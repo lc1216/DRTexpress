@@ -17,6 +17,7 @@ import matplotlib.pyplot as plt
 
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.io import read_eis
+from style.colorbar import ColorbarStyle, apply_colorbar_style, resolve_extend
 from style.export import (DEFAULT_DPI, EXPORT_FORMATS, MAX_DPI, MIN_DPI,
                         describe as describe_export, export_figure)
 from style.colors import (DEFAULT_CUSTOM_COLORS, is_custom_cmap,
@@ -928,7 +929,13 @@ class ModDrtBatch(QWidget):
         self.fig = Figure()
         self.canvas = FigureCanvas(self.fig)
         right_layout.addWidget(self.canvas)
-        
+
+        # 双击颜色条 -> 打开颜色条设置窗（颜色条在渲染时记录到 self._colorbar）
+        self._colorbar = None
+        self.canvas.mpl_connect("button_press_event", self._on_figure_double_click)
+
+        self._build_colorbar_dialog()
+
         self.ax = self.fig.add_subplot(111)
         self._update_render_style_options("EIS Data Overlay")
 
@@ -1158,6 +1165,110 @@ class ModDrtBatch(QWidget):
         self.log_ready.emit(f"💾 {message}")
         QMessageBox.information(self, "导出完成", message)
         self._export_dialog.accept()
+
+    def _build_colorbar_dialog(self):
+        """颜色条设置窗（双击颜色条打开）。"""
+        self._colorbar_dialog = QDialog(self)
+        self._colorbar_dialog.setWindowTitle("Colorbar Settings")
+        grid = QGridLayout(self._colorbar_dialog)
+        grid.setContentsMargins(10, 10, 10, 10)
+        grid.setSpacing(8)
+
+        self.cb_cbar_flat = QCheckBox("平头（不显示两端箭头）")
+        self.cb_cbar_flat.setChecked(False)
+        self.cb_cbar_flat.setToolTip("勾选后色条两端齐平；改这个会触发重绘（箭头在创建时决定）")
+        self.cb_cbar_flat.stateChanged.connect(self._render_current_view)
+        grid.addWidget(self.cb_cbar_flat, 0, 0, 1, 4)
+
+        grid.addWidget(QLabel("刻度间隔"), 1, 0)
+        self.spin_cbar_tick_step = QDoubleSpinBox()
+        self.spin_cbar_tick_step.setRange(0.0, 1e9)
+        self.spin_cbar_tick_step.setDecimals(3)
+        self.spin_cbar_tick_step.setValue(0.0)
+        self.spin_cbar_tick_step.setMaximumWidth(110)
+        self.spin_cbar_tick_step.setToolTip("0 = 自动；例如填 50 就得到 0、50、100 …")
+        self.spin_cbar_tick_step.valueChanged.connect(self._render_current_view)
+        grid.addWidget(self.spin_cbar_tick_step, 1, 1)
+        grid.addWidget(QLabel("（0 = 自动）"), 1, 2, 1, 2)
+
+        grid.addWidget(QLabel("刻度长度"), 2, 0)
+        self.spin_cbar_tick_len = QDoubleSpinBox()
+        self.spin_cbar_tick_len.setRange(0.0, 30.0)
+        self.spin_cbar_tick_len.setDecimals(1)
+        self.spin_cbar_tick_len.setValue(3.5)
+        self.spin_cbar_tick_len.setMaximumWidth(110)
+        self.spin_cbar_tick_len.valueChanged.connect(self._render_current_view)
+        grid.addWidget(self.spin_cbar_tick_len, 2, 1)
+
+        grid.addWidget(QLabel("刻度粗细"), 2, 2)
+        self.spin_cbar_tick_width = QDoubleSpinBox()
+        self.spin_cbar_tick_width.setRange(0.1, 10.0)
+        self.spin_cbar_tick_width.setDecimals(2)
+        self.spin_cbar_tick_width.setValue(0.8)
+        self.spin_cbar_tick_width.setMaximumWidth(110)
+        self.spin_cbar_tick_width.valueChanged.connect(self._render_current_view)
+        grid.addWidget(self.spin_cbar_tick_width, 2, 3)
+
+        grid.addWidget(QLabel("数值字号"), 3, 0)
+        self.spin_cbar_label_size = QDoubleSpinBox()
+        self.spin_cbar_label_size.setRange(1.0, 48.0)
+        self.spin_cbar_label_size.setDecimals(1)
+        self.spin_cbar_label_size.setValue(11.0)
+        self.spin_cbar_label_size.setMaximumWidth(110)
+        self.spin_cbar_label_size.valueChanged.connect(self._render_current_view)
+        grid.addWidget(self.spin_cbar_label_size, 3, 1)
+
+        grid.addWidget(QLabel("字体"), 3, 2)
+        self.dd_cbar_font = QComboBox()
+        for family in available_font_families():
+            self.dd_cbar_font.addItem(family)
+        self.dd_cbar_font.currentIndexChanged.connect(self._render_current_view)
+        grid.addWidget(self.dd_cbar_font, 3, 3)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self._colorbar_dialog.reject)
+        buttons.clicked.connect(lambda _: self._colorbar_dialog.accept())
+        grid.addWidget(buttons, 4, 0, 1, 4)
+
+    # ------------------------------------------------------ 颜色条（双击弹窗）
+    def _colorbar_style(self) -> ColorbarStyle:
+        """按控件状态构造颜色条样式；控件缺失时退回默认值。"""
+        def _value(widget_name, fallback):
+            widget = getattr(self, widget_name, None)
+            return float(widget.value()) if widget is not None else fallback
+
+        family = (self.dd_cbar_font.currentText()
+                  if getattr(self, "dd_cbar_font", None) is not None else "DejaVu Sans")
+        return ColorbarStyle(
+            flat_ends=(self.cb_cbar_flat.isChecked()
+                       if hasattr(self, "cb_cbar_flat") else False),
+            tick_step=_value("spin_cbar_tick_step", 0.0),
+            tick_length=_value("spin_cbar_tick_len", 3.5),
+            tick_width=_value("spin_cbar_tick_width", 0.8),
+            label_size=_value("spin_cbar_label_size", 11.0),
+            label_family=family or "DejaVu Sans",
+        )
+
+    def _open_colorbar_dialog(self):
+        """双击颜色条时打开；没有颜色条就提示一下。"""
+        if getattr(self, "_colorbar", None) is None:
+            self.log_ready.emit("ℹ️ 当前视图没有颜色条，先画一张带色标的图再双击。")
+            return
+        self._colorbar_dialog.exec()
+
+    def _on_figure_double_click(self, event):
+        """figure 上的双击：命中颜色条就弹设置窗。
+
+        注意：`extend`（尖头/平头）必须在创建 colorbar 时决定，
+        所以改完样式会触发重绘，而不是就地改三角形。
+        """
+        if not getattr(event, "dblclick", False):
+            return
+        colorbar = getattr(self, "_colorbar", None)
+        if colorbar is None:
+            return
+        if getattr(event, "inaxes", None) is getattr(colorbar, "ax", None):
+            self._open_colorbar_dialog()
 
     def _curve_style(self) -> CurveStyle:
         """线与点**分开**控制：线宽/线型/透明度 与 标记形状/大小/边宽各管各的。"""
@@ -1477,12 +1588,16 @@ class ModDrtBatch(QWidget):
                 # 色标：序列（时间）方向；色阶来自 style.colors（含 under/over 边界色）
                 from matplotlib.cm import ScalarMappable
                 from matplotlib.colors import Normalize
+                cbar_style = self._colorbar_style()
                 bar_cmap = build_cmap(cmap_key, colors=self._custom_colors_arg())
                 sm = ScalarMappable(norm=Normalize(vmin=1, vmax=max(2, total_lines)),
                                     cmap=bar_cmap)
                 sm.set_array([])
-                bar = self.fig.colorbar(sm, ax=self.ax, fraction=0.035, pad=0.02)
+                bar = self.fig.colorbar(sm, ax=self.ax, fraction=0.035, pad=0.02,
+                                        extend=resolve_extend("neither", cbar_style.flat_ends))
                 bar.set_label("Sequence / Time index", fontweight='bold')
+                apply_colorbar_style(bar, cbar_style)
+                self._colorbar = bar      # 记录起来：双击颜色条要弹设置窗
                 # 只有不做纵向上移时才是真正的 Nyquist，等比例才有意义
                 if offset_step <= 0:
                     self.ax.set_aspect('equal', adjustable='box')   # 等比例但不改数据范围
@@ -1610,15 +1725,21 @@ class ModDrtBatch(QWidget):
                 X_mesh, Y_mesh = np.meshgrid(x_mesh, y_axis_values)
 
                 # 色标范围钳制：超出 [vmin, vmax] 用边界颜色（默认），也可手动设范围与越界色
+                cbar_style = self._colorbar_style()
                 limits = self._color_limits_for(z_matrix)
+                # 平头要把 extend 作用在 **contour 本身**：contourf 的 colorbar 会从
+                # ContourSet 推导 extend，单给 fig.colorbar(extend=…) 会被忽略（实测）。
+                extend_mode = resolve_extend(limits.extend, cbar_style.flat_ends)
                 levels = np.linspace(limits.vmin, limits.vmax, 101)
                 contour_plot = self.ax.contourf(
                     X_mesh, Y_mesh, z_matrix, levels=levels, cmap=limits.cmap,
-                    vmin=limits.vmin, vmax=limits.vmax, extend=limits.extend)
+                    vmin=limits.vmin, vmax=limits.vmax, extend=extend_mode)
 
                 cbar_ax = self.fig.add_axes([0.85, 0.15, 0.03, 0.77])
-                cbar = self.fig.colorbar(contour_plot, cbar_ax)
+                cbar = self.fig.colorbar(contour_plot, cbar_ax, extend=extend_mode)
                 cbar.set_label(y_col, fontweight='bold')
+                apply_colorbar_style(cbar, cbar_style)
+                self._colorbar = cbar     # 记录起来：双击颜色条要弹设置窗
                 self.log_ready.emit(f"ℹ️ 色标 {limits.describe()}")
 
                 if x_col in ["Tau_s", "Freq_Hz"]:

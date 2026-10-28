@@ -3454,3 +3454,74 @@ _color_limits_for(values)  →  color_limits(values, colormap, under, over)
   （测试用倍数关系与数量级验证，而不是绝对值）；
 * PDF/SVG/EPS 的 DPI 只影响内嵌位图（本项目图里通常没有位图），
   提示文案已说明这一点。
+
+---
+
+# 54. 颜色条：平头（无箭头）、手动刻度间隔、刻度与字体，双击弹出
+
+## 54.1 需求
+
+> 颜色 bar 增加一个选择，这种非尖头的，并且可以手动设置颜色 bar 的刻度，
+> 比如说设置为 0，50，100 等，等间隔，以控制间隔控制颜色 bar 的刻度，
+> 并且颜色 bar 的刻度大小长度和数值字体的大小种类也可以控制，
+> 这些控制可以通过双击颜色 bar，跳出控制窗口。
+
+## 54.2 实现
+
+**逻辑在 `style/colorbar.py`**（纯逻辑，可单测）：
+
+* `ColorbarStyle(flat_ends, tick_step, tick_length, tick_width, label_size, label_family)`；
+* `tick_positions(vmin, vmax, step)`：
+  * **严格等间隔** —— 只保留间隔的整数倍（12~47 间隔 10 = 20/30/40，**不**硬塞 12/47）；
+  * `step <= 0` 或范围退化 → `None`（表示自动）；
+  * 算出来超过 `MAX_TICKS=60` 个 → 也退回自动（否则刻度糊成一片）；
+  * 浮点误差按步长的小数位抹平（不会出现 `0.30000000000000004`）；
+* `resolve_extend(extend, flat_ends)`：平头时强制 `neither`；
+* `apply_colorbar_style(colorbar, style)`：设手动刻度、刻度长度/粗细、
+  标签字号/字体、外框粗细；对不支持的旧版 matplotlib 有回退。
+
+**界面**：`_build_colorbar_dialog()` 建一个 `Colorbar Settings` 窗（平头勾选、
+刻度间隔、刻度长度、刻度粗细、数值字号、字体下拉），**双击颜色条打开**：
+
+* 渲染时把当前 colorbar 记到 `self._colorbar`；
+* `canvas.mpl_connect("button_press_event", self._on_figure_double_click)` 注册一次；
+* 处理函数只在 `event.dblclick` 且 `event.inaxes is self._colorbar.ax` 时弹窗。
+
+## 54.3 一个必须记下来的坑：contourf 的 colorbar 会忽略 extend
+
+一开始只给 `fig.colorbar(contour_plot, cbar_ax, extend="neither")`，
+结果 `colorbar.extend` 仍是 `both`（箭头还在）。原因：**contour 的 colorbar
+从 `ContourSet` 自己推导 extend**，传进去的参数被忽略。
+
+正确做法：把平头作用在 **`contourf(..., extend=...)` 本身**，colorbar 再跟着它走：
+
+```python
+extend_mode = resolve_extend(limits.extend, cbar_style.flat_ends)
+contour_plot = self.ax.contourf(..., extend=extend_mode)
+cbar = self.fig.colorbar(contour_plot, cbar_ax, extend=extend_mode)
+```
+
+这也是"为什么先出图才能确认"的例子 —— 只看代码无法发现参数被吞掉。
+
+## 54.4 验证
+
+`tests/test_colorbar_style.py` **16 项**：
+
+* 纯逻辑：`0~400 间隔 50` 正好 9 个刻度、`12~47 间隔 10` 只得 20/30/40（严格等间隔）、
+  `step<=0`/范围退化/刻度过多 → 自动、浮点误差被抹平、`MAX_TICKS` 边界；
+  平头强制 `neither`；应用后刻度/长度/粗细/字号都正确、无样式时不生效、
+  自动间隔不改变原刻度；
+* 界面：六个控件存在且默认值正确（尖头、间隔 0、长度/字号 > 0）、
+  `_colorbar_style()` 如实反映控件、双击处理函数在"无颜色条"时不弹窗/命中时弹一次；
+* **真实渲染**：给了自定义 under 颜色（本来 `extend='both'`）后勾平头 → `extend == "neither"`；
+  间隔 50 → 刻度全是 50 的倍数且不超过 12 个；刻度长度 8 / 粗细 1.6 / 字号 14 落到图上。
+
+出图核对：平头色条 + 50/100/…/400 刻度 + 加长刻度 + 13pt 标签，与参考图一致。
+
+## 54.5 诚实边界
+
+* **平头会触发重绘**：`extend` 只能在创建 contour 时决定，所以改这个勾选会重新渲染整张图
+  （不是就地改三角形）；
+* 间隔填得比范围还大（例如范围 2~27 填 50）时**不会**产生任何手动刻度，
+  这时会保持 matplotlib 的自动刻度 —— 已用一个失败的测试反证过这个行为；
+* 双击只对**最近一次**渲染出来的颜色条生效（`self._colorbar` 是单值）。

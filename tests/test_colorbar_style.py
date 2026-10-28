@@ -1,0 +1,230 @@
+"""颜色条外观：平头（无箭头）、手动刻度间隔、刻度长度/粗细、标签字号与字体。
+
+用户要求：
+1. 颜色条增加"非尖头"（平头）这个选择；
+2. 可以手动设置颜色条的刻度间隔（如 0、50、100 … 等间隔）；
+3. 颜色条刻度的大小、长度、数值字体的字号与种类都能控制；
+4. 这些都通过**双击颜色条**弹窗控制。
+"""
+
+import matplotlib
+import numpy as np
+import pytest
+
+matplotlib.use("Agg")
+
+from matplotlib.figure import Figure
+
+from modules.drt_batch import ModDrtBatch
+from style.colorbar import (
+    MAX_TICKS,
+    ColorbarStyle,
+    apply_colorbar_style,
+    resolve_extend,
+    tick_positions,
+)
+
+
+# ---------------------------------------------------------------- 手动刻度
+def test_equal_interval_ticks_from_zero():
+    assert tick_positions(0.0, 400.0, 50.0) == [0.0, 50.0, 100.0, 150.0, 200.0,
+                                               250.0, 300.0, 350.0, 400.0]
+
+
+def test_ticks_start_at_the_first_multiple_inside_the_range():
+    ticks = tick_positions(12.0, 47.0, 10.0)
+
+    # 严格等间隔：只有 20/30/40；不把 12 与 47 硬塞进来（那会破坏等间隔）
+    assert ticks == [20.0, 30.0, 40.0]
+
+
+def test_non_positive_step_means_automatic():
+    assert tick_positions(0.0, 100.0, 0.0) is None
+    assert tick_positions(0.0, 100.0, -5.0) is None
+
+
+def test_degenerate_range_or_too_many_ticks_falls_back_to_auto():
+    assert tick_positions(5.0, 5.0, 1.0) is None
+    assert tick_positions(0.0, 1000.0, 0.1) is None, "间隔太细时应当交回自动"
+
+
+def test_ticks_are_not_polluted_by_float_error():
+    ticks = tick_positions(0.0, 1.0, 0.1)
+
+    assert ticks[0] == 0.0
+    assert all(abs(value - round(value, 3)) < 1e-12 for value in ticks)
+    assert 0.30000000000000004 not in ticks
+
+
+def test_max_ticks_boundary_is_respected():
+    ticks = tick_positions(0.0, 100.0, 100.0 / (MAX_TICKS - 1))
+    assert ticks is not None and len(ticks) <= MAX_TICKS + 2
+
+
+# ---------------------------------------------------------------- 平头
+def test_flat_ends_force_no_arrow():
+    assert resolve_extend("both", flat_ends=True) == "neither"
+    assert resolve_extend("max", flat_ends=True) == "neither"
+    assert resolve_extend("both", flat_ends=False) == "both"
+    assert resolve_extend("", flat_ends=False) == "neither"
+
+
+# ---------------------------------------------------------------- 应用到颜色条
+def _colorbar(extend="neither"):
+    fig = Figure(figsize=(4.0, 3.0))
+    ax = fig.add_subplot(111)
+    mesh = ax.pcolormesh([[0.0, 1.0], [2.0, 3.0]], vmin=0.0, vmax=3.0)
+    return fig, fig.colorbar(mesh, ax=ax, extend=extend)
+
+
+def test_apply_sets_manual_ticks_and_tick_geometry():
+    _fig, cbar = _colorbar()
+
+    changed = apply_colorbar_style(
+        cbar, ColorbarStyle(tick_step=1.0, tick_length=9.0, tick_width=2.0,
+                            label_size=14.0))
+
+    assert changed is True
+    assert list(cbar.get_ticks()) == [0.0, 1.0, 2.0, 3.0]
+    tick = cbar.ax.yaxis.get_major_ticks()[0]
+    assert tick.tick1line.get_markersize() == pytest.approx(9.0)
+    assert tick.tick1line.get_markeredgewidth() == pytest.approx(2.0)
+    assert cbar.ax.yaxis.label.get_fontsize() == pytest.approx(14.0)
+
+
+def test_apply_is_a_no_op_without_style():
+    _fig, cbar = _colorbar()
+
+    assert apply_colorbar_style(cbar, None) is False
+
+
+def test_auto_step_keeps_matplotlib_ticks():
+    _fig, cbar = _colorbar()
+    before = list(cbar.get_ticks())
+
+    apply_colorbar_style(cbar, ColorbarStyle(tick_step=0.0))
+
+    assert list(cbar.get_ticks()) == before
+
+
+# ---------------------------------------------------------------- 界面 / 双击
+def test_colorbar_controls_exist(qapp):
+    module = ModDrtBatch()
+
+    for name in ("cb_cbar_flat", "spin_cbar_tick_step", "spin_cbar_tick_len",
+                 "spin_cbar_tick_width", "spin_cbar_label_size", "dd_cbar_font"):
+        assert hasattr(module, name), name
+
+    assert module.cb_cbar_flat.isChecked() is False, "默认仍是尖头"
+    assert module.spin_cbar_tick_step.value() == pytest.approx(0.0), "默认自动间隔"
+    assert module.spin_cbar_tick_len.value() > 0
+    assert module.spin_cbar_label_size.value() > 0
+    assert module.dd_cbar_font.count() >= 1
+
+
+def test_colorbar_style_reflects_the_controls(qapp):
+    module = ModDrtBatch()
+    module.cb_cbar_flat.setChecked(True)
+    module.spin_cbar_tick_step.setValue(50.0)
+    module.spin_cbar_tick_len.setValue(6.0)
+    module.spin_cbar_tick_width.setValue(1.5)
+    module.spin_cbar_label_size.setValue(13.0)
+
+    style = module._colorbar_style()
+
+    assert style.flat_ends is True
+    assert style.tick_step == pytest.approx(50.0)
+    assert style.tick_length == pytest.approx(6.0)
+    assert style.tick_width == pytest.approx(1.5)
+    assert style.label_size == pytest.approx(13.0)
+
+
+def test_double_click_handler_is_registered_and_opens_the_dialog(qapp, monkeypatch):
+    module = ModDrtBatch()
+    calls = []
+    monkeypatch.setattr(module, "_open_colorbar_dialog", lambda: calls.append(True))
+
+    class _Event:
+        dblclick = True
+        inaxes = object()
+
+    # 没有颜色条时不应弹窗
+    module._colorbar = None
+    module._on_figure_double_click(_Event())
+    assert calls == []
+
+    # 有颜色条、且双击落在它的轴上 → 打开弹窗
+    class _Bar:
+        class ax:  # noqa: N801 - 模拟 Colorbar 的 ax 属性
+            pass
+
+    module._colorbar = _Bar()
+    event = _Event()
+    event.inaxes = module._colorbar.ax
+    module._on_figure_double_click(event)
+    assert calls == [True]
+
+
+# ---------------------------------------------------------------- 真实渲染
+def _render_map(tmp_workdir):
+    """造一张 γ 落在 0~400 附近的 2D 图（对齐用户真实量级，方便测 50 的间隔）。"""
+    work = tmp_workdir / "drt"
+    work.mkdir(parents=True, exist_ok=True)
+    tau = np.logspace(-5, 2, 30)
+    for index in range(5):
+        peak = 25.0 * np.exp(-0.5 * ((np.log(tau) + 2 - 0.15 * index) / 0.6) ** 2) + 2.0
+        gamma = peak * 15.0          # 约 30 ~ 405
+        rows = ["Tau_s,Gamma_Ohm"] + [
+            f"{t:.6g},{value:.6g}" for t, value in zip(tau, gamma)]
+        (work / f"EIS-p-{index + 1}_drt.csv").write_text(chr(10).join(rows) + chr(10),
+                                                         encoding="utf-8")
+
+    module = ModDrtBatch()
+    module.resize(1300, 900)
+    module.edit_drt_dir.setText(str(work))
+    module.dd_panel_view.setCurrentText("DRT Results Overlay")
+    styles = [module.dd_render_style.itemText(i) for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(styles) if "2D Map" in text))
+    module.dd_drt_y.setCurrentText("Gamma_Ohm")
+    return module
+
+
+def test_flat_ends_remove_the_arrows_even_with_custom_overflow_colours(qapp, tmp_workdir):
+    module = _render_map(tmp_workdir)
+    # 自定义 under 颜色会让 extend 变成 both（两端带箭头）
+    module.edit_under.setText("#00FF00")
+    module._render_current_view()
+    assert module._colorbar.extend == "both"
+
+    module.cb_cbar_flat.setChecked(True)
+    module._render_current_view()
+
+    assert module._colorbar.extend == "neither", "平头后不应再有箭头"
+
+
+def test_manual_tick_step_is_applied_to_the_rendered_colorbar(qapp, tmp_workdir):
+    module = _render_map(tmp_workdir)
+    module.cb_cbar_flat.setChecked(True)
+    module.spin_cbar_tick_step.setValue(50.0)
+
+    module._render_current_view()
+
+    ticks = list(module._colorbar.get_ticks())
+    assert ticks, "应当有刻度"
+    assert all(abs(value % 50.0) < 1e-6 for value in ticks), ticks
+    assert len(ticks) <= 12, ticks
+
+
+def test_colorbar_tick_geometry_and_label_size_are_applied(qapp, tmp_workdir):
+    module = _render_map(tmp_workdir)
+    module.spin_cbar_tick_len.setValue(8.0)
+    module.spin_cbar_tick_width.setValue(1.6)
+    module.spin_cbar_label_size.setValue(14.0)
+
+    module._render_current_view()
+
+    tick = module._colorbar.ax.yaxis.get_major_ticks()[0]
+    assert tick.tick1line.get_markersize() == pytest.approx(8.0)
+    assert tick.tick1line.get_markeredgewidth() == pytest.approx(1.6)
+    assert module._colorbar.ax.yaxis.label.get_fontsize() == pytest.approx(14.0)

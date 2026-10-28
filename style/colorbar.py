@@ -1,0 +1,118 @@
+# style/colorbar.py
+"""颜色条（colorbar）外观：平头无箭头、手动刻度间隔、刻度长度/粗细、标签字号与字体。
+
+放在 `style/` 里理由同其它样式模块：逻辑可单测，界面只负责把控件值传进来。
+
+"平头"指的是**不画两端的三角箭头**（matplotlib 的 `extend`）：
+用户要的是像参考图那样两端齐平的色条，而不是带尖头的。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List, Optional
+
+import numpy as np
+
+MAX_TICKS = 60          # 手动间隔算出来的刻度上限，超了就退回自动，避免糊成一片
+
+
+@dataclass(frozen=True)
+class ColorbarStyle:
+    """颜色条的外观设置（全部可选，缺省即 matplotlib 默认行为）。"""
+
+    flat_ends: bool = False        # True = 不显示两端箭头
+    tick_step: float = 0.0         # >0 时按该间隔手动布刻度；0 = 自动
+    tick_length: float = 3.5
+    tick_width: float = 0.8
+    label_size: float = 11.0
+    label_family: str = "DejaVu Sans"
+
+    def describe(self) -> str:
+        parts = ["平头" if self.flat_ends else "尖头"]
+        parts.append(f"间隔 {self.tick_step:g}" if self.tick_step > 0 else "间隔 自动")
+        parts.append(f"{self.label_family} {self.label_size:g}pt")
+        return "，".join(parts)
+
+
+def tick_positions(vmin: float, vmax: float, step: float,
+                   max_ticks: int = MAX_TICKS) -> Optional[List[float]]:
+    """按固定间隔算刻度位置（例如 0, 50, 100 … 400）。
+
+    * `step <= 0` → None（表示"自动"，调用方保持 matplotlib 默认刻度）；
+    * 范围退化（vmax <= vmin）→ None；
+    * 算出来超过 `max_ticks` 个 → None（间隔太小，交给自动更合理）。
+
+    端点处理：**只保留间隔的整数倍**（严格等间隔），从"不小于 vmin 的第一个倍数"
+    到"不超过 vmax 的最后一个"。不额外补 vmin/vmax 本身 —— 那会破坏等间隔
+    （例如 12~47 间隔 10 只应是 20/30/40，而不是 12、20、30、40、47）。
+    """
+    low, high = float(vmin), float(vmax)
+    if step is None or float(step) <= 0 or high <= low:
+        return None
+
+    step_value = float(step)
+    start = np.ceil(low / step_value) * step_value
+    stop = np.floor(high / step_value) * step_value
+    if stop < start:
+        return None
+
+    count = int(round((stop - start) / step_value)) + 1
+    if count > max_ticks or count <= 0:
+        return None
+
+    ticks = [float(start + index * step_value) for index in range(count)]
+    # 浮点累积误差：抹到 step 的小数位，避免 0.30000000000000004 这种刻度
+    decimals = max(0, -int(np.floor(np.log10(abs(step_value)))) + 3)
+    return [round(value, decimals) for value in ticks]
+
+
+def resolve_extend(extend: str, flat_ends: bool) -> str:
+    """平头时把 extend 强制为 'neither'（不画箭头）；否则原样返回。"""
+    if flat_ends:
+        return "neither"
+    return extend or "neither"
+
+
+def apply_colorbar_style(colorbar, style: Optional[ColorbarStyle]) -> bool:
+    """把外观应用到已创建的颜色条；返回是否生效。
+
+    只做"创建之后仍可改"的部分：**箭头（extend）必须在创建时决定**，
+    所以它由调用方在 `fig.colorbar(..., extend=resolve_extend(...))` 里传入。
+    """
+    if colorbar is None or style is None:
+        return False
+
+    ticks = None
+    try:
+        low, high = (float(value) for value in colorbar.ax.get_ylim())
+        ticks = tick_positions(low, high, float(style.tick_step or 0.0))
+    except Exception:
+        ticks = None
+    if ticks:
+        try:
+            colorbar.set_ticks(ticks)
+        except Exception:
+            pass
+
+    length = max(0.0, float(style.tick_length))
+    width = max(0.1, float(style.tick_width))
+    size = max(1.0, float(style.label_size))
+    try:
+        colorbar.ax.tick_params(length=length, width=width, labelsize=size,
+                                labelfontfamily=style.label_family)
+    except Exception:
+        # 老版本 matplotlib 不支持 labelfontfamily，退回只设字号
+        colorbar.ax.tick_params(length=length, width=width, labelsize=size)
+
+    label = colorbar.ax.yaxis.label
+    label.set_fontsize(size)
+    try:
+        label.set_fontfamily(style.label_family)
+    except Exception:
+        pass
+    try:
+        colorbar.outline.set_linewidth(width)
+    except Exception:
+        pass
+    return True
