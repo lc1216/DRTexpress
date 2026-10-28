@@ -61,10 +61,11 @@ def test_colormap_moved_into_the_plot_settings_dialog(qapp):
 def test_axis_button_and_dialog_exist(qapp):
     module = ModDrtBatch()
 
-    assert hasattr(module, "btn_axis_range"), "应当有坐标范围按钮"
-    assert module.btn_axis_range.parentWidget() is module.dd_panel_view.parentWidget(), \
-        "按钮应放在第一行那一栏"
-    assert "auto" in module.btn_axis_range.text().lower()
+    # 按钮已按用户要求取消：Axes 改由**双击横轴/纵轴/图面空白**打开
+    assert hasattr(module, "btn_axis_range")
+    assert module.btn_axis_range.isVisible() is False, "Axes 按钮应当已被取消显示"
+    assert module.btn_axis_range.parentWidget() is not module.dd_panel_view.parentWidget(), \
+        "Axes 按钮不应再占据第一行"
 
     assert isinstance(module._axis_dialog, QDialog)
     # 注意：cb_axis_y_log10 已按用户要求删除；Ratio(H:W) 的两个数值框移到了本弹窗

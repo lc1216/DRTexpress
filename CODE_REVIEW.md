@@ -3654,3 +3654,36 @@ cbar = self.fig.colorbar(contour_plot, cbar_ax, extend=extend_mode)
   高 DPI 或很小窗口下可能需要微调；没有做自适应；
 * 双击**空白区**弹 Ratio 与"绘图区内部弹 Plot Settings"是两件事 ——
   如果你希望图面空白也弹 Plot Settings，改一行路由即可。
+
+---
+
+# 57. 取消第一行的 Axes 按钮
+
+## 57.1 需求
+
+> 这里的 Axes 控件可以取消，不需要了。
+
+拆窗之后（§56）横轴/纵轴/画框都能**双击打开**，按钮就冗余了。
+
+## 57.2 改动
+
+* `grid_ctrl.addWidget(self.btn_axis_range, ...)` 删除，改为 `setVisible(False)`；
+  **对象保留** —— `_refresh_axis_button()` 仍在更新它的文字（写日志/调试时有用），
+  只是没有可见控件；
+* `Curve` / `Export` 从第 6/7 列左移到 **5/6 列**，补上让出的位置，
+  避免第一行出现空洞。
+
+第一行现在是：`Display View | 📈 Curve | 💾 Export`。
+
+## 57.3 验证
+
+* `tests/test_batch_axis_range.py::test_axis_button_and_dialog_exist` 已同步：
+  断言按钮**不可见**且不属于第一行容器（原来断言它必须在第一行）；
+* 双击路由测试（13 项）全部仍通过 —— 说明去掉按钮没有影响到轴窗口的入口；
+* 全量回归通过。
+
+## 57.4 诚实边界
+
+`btn_axis_range` 变成了"看不见但还活着"的对象。这有点不干净：更彻底的做法是
+把它连同 `_refresh_axis_button` 一起删掉，但那会顺手删掉一处在用的状态摘要逻辑，
+且没有替代出口。这里选择"保留对象、隐藏控件"，并在注释里写明原因。

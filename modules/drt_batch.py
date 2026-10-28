@@ -685,13 +685,13 @@ class ModDrtBatch(QWidget):
         self.btn_curve_settings.setToolTip(
             "曲线外观：Render Style / 纵向偏移 / 线宽线型 / 标记形状（含球体近似）")
         self.btn_curve_settings.clicked.connect(self._open_curve_settings)
-        grid_ctrl.addWidget(self.btn_curve_settings, 0, 6)
+        grid_ctrl.addWidget(self.btn_curve_settings, 0, 5)
 
         # 导出预览图（格式 + 分辨率可选）
         self.btn_export = QPushButton("💾 Export")
         self.btn_export.setToolTip("把当前预览图导出为 PNG / TIFF / JPEG / PDF / SVG，可选 DPI")
         self.btn_export.clicked.connect(self._open_export_dialog)
-        grid_ctrl.addWidget(self.btn_export, 0, 7)
+        grid_ctrl.addWidget(self.btn_export, 0, 6)
 
         # 导出设置弹窗
         self._export_dialog = QDialog(self)
@@ -745,7 +745,8 @@ class ModDrtBatch(QWidget):
         self.btn_axis_range = QPushButton("📐 Axes: auto")
         self.btn_axis_range.setToolTip("设置横轴/纵轴的显示范围（对数轴可按 log10 输入）")
         self.btn_axis_range.clicked.connect(self._open_axis_range)
-        grid_ctrl.addWidget(self.btn_axis_range, 0, 5)
+        # Axes 控件已按用户要求取消：双击横轴/纵轴/图面空白即可打开对应窗口
+        self.btn_axis_range.setVisible(False)
 
         # ---------------- 三个独立窗口：X 轴 / Y 轴 / 画框与比例 ----------------
         # 用户要求：双击横轴弹横轴控制、双击纵轴弹纵轴控制、双击空白处弹 Ratio。
