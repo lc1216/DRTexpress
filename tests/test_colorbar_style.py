@@ -263,3 +263,24 @@ def test_colorbar_label_family_comes_from_the_label_dialog(qapp, tmp_workdir):
     module._render_current_view()
 
     assert module._colorbar.ax.yaxis.label.get_fontfamily() == ["Arial"]
+
+
+def test_tick_font_and_label_font_are_independent(qapp, tmp_workdir):
+    """用户要求：颜色条的**刻度数字字体**与**标签字体**分开、都能单独控制。
+
+    这里刻意选两个不同的字体（下拉里的第 0 / 第 1 项），
+    避免硬编码字体名在某些机器上不存在。
+    """
+    module = _render_map(tmp_workdir)
+    tick_font = module.dd_cbar_font.itemText(0)
+    label_font = module.dd_cbar_label_font.itemText(1)
+    assert tick_font != label_font, "测试前提：下拉里至少有两个不同字体"
+    module.dd_cbar_font.setCurrentIndex(0)
+    module.dd_cbar_label_font.setCurrentIndex(1)
+
+    module._render_current_view()
+
+    tick = module._colorbar.ax.yaxis.get_major_ticks()[0]
+    assert tick.label1.get_fontfamily() == [tick_font], "刻度数字用刻度字体"
+    assert module._colorbar.ax.yaxis.label.get_fontfamily() == [label_font], \
+        "标签用标签字体，且不跟随刻度字体"

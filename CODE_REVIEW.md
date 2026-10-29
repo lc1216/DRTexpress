@@ -3870,6 +3870,39 @@ size      = style.label_size                           # 轴标签
 后者就会静默覆盖前者 —— 而且症状是"某个控件调了没反应"，很难从界面看出来。
 以后在不同窗口里放语义相近的控件，名字要带窗口前缀（`cbar_tick_*` vs `cbar_label_*`）。
 
+## 59.4d 颜色条：刻度数字字体与标签字体彻底分开
+
+用户要求："颜色 bar 部分的标签字体和数字刻度字体的控制要分开，都可以单独控制。"
+
+上一轮虽然已经有 `dd_cbar_font`（颜色条窗）与 `dd_cbar_label_font`（标签窗）两个下拉，
+但**语义上还粘着**：`_colorbar_style()` 里 `label_family = spec.family or dd_cbar_font` ——
+标签字体缺省时会**回落到刻度字体**，所以"改刻度字体把标签也带跑了"。
+
+改法：
+
+* `ColorbarStyle` 增加 `tick_font_family`（刻度数字专用）；
+  `apply_colorbar_style` 里
+  `tick_family = tick_font_family or label_family`（仅在没给时回退，兼容旧调用）；
+* `_colorbar_style()`：`tick_font_family = dd_cbar_font.currentText()`，
+  `label_family = spec.family or DEFAULT_LABEL_FONT` —— **不再**回落到刻度字体；
+  新增模块常量 `DEFAULT_LABEL_FONT = "DejaVu Sans"` 作为标签的独立默认；
+* 颜色条窗里的下拉标签由"字体"改为 **"刻度数字字体"**，明确它只管数字。
+
+于是 4 个控件各管一件事：
+
+| 控件 | 位置 | 控制 |
+|---|---|---|
+| 刻度数字字号 | 颜色条窗 | 数字大小 |
+| **刻度数字字体** | 颜色条窗 | 数字字体 |
+| 字号 | 标签窗 | 标签大小 |
+| 字体 | 标签窗 | 标签字体 |
+
+实测：刻度数字 9pt / **Arial**，标签 26pt / **Microsoft YaHei** —— 两者互不影响。
+
+新增回归测试 `test_tick_font_and_label_font_are_independent`：
+刻意取下拉里的第 0 / 第 1 项（两个不同字体），断言数字用前者、标签用后者，
+避免硬编码字体名在某些机器上不存在。
+
 ## 59.5 诚实边界
 
 * 只做**最小校验**（`$` 成对）；mathtext 语法错误（如 `$\frac{1}$` 缺参数）仍可能被

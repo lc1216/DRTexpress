@@ -19,6 +19,9 @@ from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.io import read_eis
 from style.colorbar import ColorbarStyle, apply_colorbar_style, resolve_extend
 from style.labels import LabelSpec
+
+# 颜色条**标签**的默认字体 —— 与"刻度数字字体"完全独立，互不回落
+DEFAULT_LABEL_FONT = "DejaVu Sans"
 from style.export import (DEFAULT_DPI, EXPORT_FORMATS, MAX_DPI, MIN_DPI,
                         describe as describe_export, export_figure)
 from style.colors import (DEFAULT_CUSTOM_COLORS, bake_boundary_colors, is_custom_cmap,
@@ -1363,7 +1366,7 @@ class ModDrtBatch(QWidget):
         self.spin_cbar_tick_font_size.valueChanged.connect(self._render_current_view)
         grid.addWidget(self.spin_cbar_tick_font_size, 3, 1)
 
-        grid.addWidget(QLabel("字体"), 3, 2)
+        grid.addWidget(QLabel("刻度数字字体"), 3, 2)
         self.dd_cbar_font = QComboBox()
         for family in available_font_families():
             self.dd_cbar_font.addItem(family)
@@ -1397,9 +1400,11 @@ class ModDrtBatch(QWidget):
             tick_width=_value("spin_cbar_tick_width", 0.8),
             # 刻度数字字号（§54 的"刻度数字字号"控件）
             tick_font_size=_value("spin_cbar_tick_font_size", 11.0),
-            # 轴标签：字号/字体/内容/显隐都来自标签窗
+            # 刻度数字字体：只由颜色条窗的下拉决定
+            tick_font_family=family or "DejaVu Sans",
+            # 轴标签：字号/字体/内容/显隐都只来自标签窗（**不**回落到刻度字体）
             label_size=(self._cbar_label_spec().size or 11.0),
-            label_family=(self._cbar_label_spec().family or family or "DejaVu Sans"),
+            label_family=(self._cbar_label_spec().family or DEFAULT_LABEL_FONT),
             label_text=self._cbar_label_spec().text,
             label_visible=self._cbar_label_spec().visible,
         )
