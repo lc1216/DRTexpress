@@ -18,6 +18,7 @@ import matplotlib.pyplot as plt
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.io import read_eis
 from style.colorbar import ColorbarStyle, apply_colorbar_style, resolve_extend
+from style.labels import LabelSpec
 from style.export import (DEFAULT_DPI, EXPORT_FORMATS, MAX_DPI, MIN_DPI,
                         describe as describe_export, export_figure)
 from style.colors import (DEFAULT_CUSTOM_COLORS, bake_boundary_colors, is_custom_cmap,
@@ -795,10 +796,10 @@ class ModDrtBatch(QWidget):
         xg.addWidget(QLabel("X 刻度长度"), 3, 2)
         self.spin_tick_len_x = _spin(0.0, 30.0, 3.5, decimals=1, width=90, step=0.5)
         xg.addWidget(self.spin_tick_len_x, 3, 3)
-        self.cb_show_xlabel = QCheckBox("显示横轴标签")
-        self.cb_show_xlabel.setChecked(True)
-        self.cb_show_xlabel.stateChanged.connect(self._render_current_view)
-        xg.addWidget(self.cb_show_xlabel, 4, 0, 1, 2)
+        self.btn_xlabel = QPushButton("🏷️ 横轴标签…")
+        self.btn_xlabel.setToolTip("设置横轴标签的内容（支持 $…$ 上下标）、字号与显隐")
+        self.btn_xlabel.clicked.connect(lambda: self._xlabel_dialog.exec())
+        xg.addWidget(self.btn_xlabel, 4, 0, 1, 2)
         self.cb_show_xtick_labels = QCheckBox("显示横轴刻度数字")
         self.cb_show_xtick_labels.setChecked(True)
         self.cb_show_xtick_labels.stateChanged.connect(self._render_current_view)
@@ -843,10 +844,10 @@ class ModDrtBatch(QWidget):
         yg.addWidget(QLabel("Y 刻度长度"), 5, 2)
         self.spin_tick_len_y = _spin(0.0, 30.0, 3.5, decimals=1, width=90, step=0.5)
         yg.addWidget(self.spin_tick_len_y, 5, 3)
-        self.cb_show_ylabel = QCheckBox("显示纵轴标签")
-        self.cb_show_ylabel.setChecked(True)
-        self.cb_show_ylabel.stateChanged.connect(self._render_current_view)
-        yg.addWidget(self.cb_show_ylabel, 6, 0, 1, 2)
+        self.btn_ylabel = QPushButton("🏷️ 纵轴标签…")
+        self.btn_ylabel.setToolTip("设置纵轴标签的内容（支持 $…$ 上下标）、字号与显隐")
+        self.btn_ylabel.clicked.connect(lambda: self._ylabel_dialog.exec())
+        yg.addWidget(self.btn_ylabel, 6, 0, 1, 2)
         self.cb_show_ytick_labels = QCheckBox("显示纵轴刻度数字")
         self.cb_show_ytick_labels.setChecked(True)
         self.cb_show_ytick_labels.stateChanged.connect(self._render_current_view)
@@ -881,6 +882,51 @@ class ModDrtBatch(QWidget):
         self.cb_show_title.stateChanged.connect(self._render_current_view)
         rg.addWidget(self.cb_show_title, 3, 0, 1, 2)
         rg.addWidget(rb, 4, 0, 1, 4)
+
+        # ---- 三个标签设置窗（内容支持 $…$ 上下标 / 字号 / 显隐）----
+        def _make_label_dialog(title, prefix):
+            dialog = QDialog(self)
+            dialog.setWindowTitle(title)
+            grid = QGridLayout(dialog)
+            grid.setContentsMargins(10, 10, 10, 10)
+            grid.setSpacing(8)
+
+            edit = QLineEdit()
+            edit.setPlaceholderText("留空 = 沿用自动标签；上下标用 $…$，如 $\\tau$ (s)、$H_2O$")
+            grid.addWidget(QLabel("<b>内容</b>"), 0, 0)
+            grid.addWidget(edit, 0, 1, 1, 3)
+
+            size = QDoubleSpinBox()
+            size.setRange(1.0, 48.0)
+            size.setDecimals(1)
+            size.setValue(11.0)
+            size.setMaximumWidth(100)
+            size.valueChanged.connect(self._render_current_view)
+            grid.addWidget(QLabel("字号"), 1, 0)
+            grid.addWidget(size, 1, 1)
+
+            visible = QCheckBox("显示")
+            visible.setChecked(True)
+            visible.stateChanged.connect(self._render_current_view)
+            grid.addWidget(visible, 1, 2, 1, 2)
+
+            hint = QLabel("支持 mathtext：下标 $H_2O$、上标 $x^{2}$、希腊字母 $\\tau$")
+            hint.setStyleSheet("color: #666;")
+            grid.addWidget(hint, 2, 0, 1, 4)
+
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+            buttons.rejected.connect(dialog.reject)
+            buttons.clicked.connect(lambda _: dialog.accept())
+            grid.addWidget(buttons, 3, 0, 1, 4)
+            edit.editingFinished.connect(self._render_current_view)
+            return dialog, edit, size, visible
+
+        self._xlabel_dialog, self.edit_xlabel, self.spin_xlabel_size, self.cb_show_xlabel = \
+            _make_label_dialog("X Label", "x")
+        self._ylabel_dialog, self.edit_ylabel, self.spin_ylabel_size, self.cb_show_ylabel = \
+            _make_label_dialog("Y Label", "y")
+        self._cbar_label_dialog, self.edit_cbar_label, self.spin_cbar_label_size, \
+            self.cb_show_cbar_label = _make_label_dialog("Colorbar Label", "cbar")
 
         # 兼容：老的 `_axis_dialog` 指向 X 轴窗口；老的 `cb_axis_manual` 指向 X 轴开关
         self._axis_dialog = self._x_axis_dialog
@@ -952,6 +998,30 @@ class ModDrtBatch(QWidget):
             voltage_back=float(self.spin_v_back.value()) if hasattr(self, "spin_v_back") else 1.5,
         )
 
+    def _label_spec(self, which: str) -> LabelSpec:
+        """X / Y 轴标签的设置（内容留空 = 沿用自动标签）。"""
+        prefix = "x" if str(which).lower() == "x" else "y"
+        edit = getattr(self, f"edit_{prefix}label", None)
+        size = getattr(self, f"spin_{prefix}label_size", None)
+        visible = getattr(self, f"cb_show_{prefix}label", None)
+        text = edit.text().strip() if edit is not None else ""
+        return LabelSpec(
+            text=text if text else None,
+            size=float(size.value()) if size is not None else None,
+            visible=bool(visible.isChecked()) if visible is not None else True,
+        )
+
+    def _cbar_label_spec(self) -> LabelSpec:
+        edit = getattr(self, "edit_cbar_label", None)
+        size = getattr(self, "spin_cbar_label_size", None)
+        visible = getattr(self, "cb_show_cbar_label", None)
+        text = edit.text().strip() if edit is not None else ""
+        return LabelSpec(
+            text=text if text else None,
+            size=float(size.value()) if size is not None else None,
+            visible=bool(visible.isChecked()) if visible is not None else True,
+        )
+
     def _text_style(self) -> TextStyle:
         """字体/刻度/边框外观；控件缺失时退回默认值。"""
         family = (self.dd_font_family.currentText()
@@ -967,13 +1037,27 @@ class ModDrtBatch(QWidget):
             tick_length_y=(float(self.spin_tick_len_y.value())
                            if hasattr(self, "spin_tick_len_y") else 3.5),
             show_title=(self.cb_show_title.isChecked() if hasattr(self, "cb_show_title") else True),
-            show_x_label=(self.cb_show_xlabel.isChecked() if hasattr(self, "cb_show_xlabel") else True),
-            show_y_label=(self.cb_show_ylabel.isChecked() if hasattr(self, "cb_show_ylabel") else True),
+            show_x_label=self._label_spec("x").visible,
+            show_y_label=self._label_spec("y").visible,
             show_tick_labels_x=(self.cb_show_xtick_labels.isChecked()
                                 if hasattr(self, "cb_show_xtick_labels") else True),
             show_tick_labels_y=(self.cb_show_ytick_labels.isChecked()
                                 if hasattr(self, "cb_show_ytick_labels") else True),
+            **self._label_style_kwargs(),
         )
+
+    def _label_style_kwargs(self) -> dict:
+        """只摊开"内容/字号"两类字段；显隐已在上面的 show_x_label/show_y_label 处理。
+
+        （踩过：这里若也返回 show_x_label，会和显式关键字重复 ——
+        `TypeError: got multiple values for keyword argument 'show_x_label'`。）
+        """
+        kwargs = {}
+        for which in ("x", "y"):
+            spec = self._label_spec(which)
+            kwargs[f"{which}_label_text"] = spec.text
+            kwargs[f"{which}_label_size"] = spec.size
+        return kwargs
 
     def _voltage_axis(self):
         """纵轴是否用电压、以及 初/末/回 三个电位。与"手动坐标范围"开关**无关**。
@@ -1273,7 +1357,12 @@ class ModDrtBatch(QWidget):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self._colorbar_dialog.reject)
         buttons.clicked.connect(lambda _: self._colorbar_dialog.accept())
-        grid.addWidget(buttons, 4, 0, 1, 4)
+        self.btn_cbar_label = QPushButton("🏷️ 颜色条标签…")
+        self.btn_cbar_label.setToolTip("设置颜色条标签的内容（支持 $…$ 上下标）、字号与显隐")
+        self.btn_cbar_label.clicked.connect(lambda: self._cbar_label_dialog.exec())
+        grid.addWidget(self.btn_cbar_label, 4, 0, 1, 4)
+
+        grid.addWidget(buttons, 5, 0, 1, 4)
 
     # ------------------------------------------------------ 颜色条（双击弹窗）
     def _colorbar_style(self) -> ColorbarStyle:
@@ -1292,6 +1381,8 @@ class ModDrtBatch(QWidget):
             tick_width=_value("spin_cbar_tick_width", 0.8),
             label_size=_value("spin_cbar_label_size", 11.0),
             label_family=family or "DejaVu Sans",
+            label_text=self._cbar_label_spec().text,
+            label_visible=self._cbar_label_spec().visible,
         )
 
     def _open_colorbar_dialog(self):

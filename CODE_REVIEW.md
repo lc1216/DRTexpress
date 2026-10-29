@@ -3741,3 +3741,68 @@ cbar = self.fig.colorbar(contour_plot, cbar_ax, extend=extend_mode)
   （它们描述的是"越界"而不是"配色方向"）；
 * 平头 + 越界色那套"烤进两端"的逻辑（§55）在反转时会按反转后的色阶取端点 ——
   也就是说反转后 under/over 仍然作用于低/高端，这一点没有改变语义。
+
+---
+
+# 59. 标签控件：内容（含上下标）与字号，横/纵/颜色条各一个
+
+## 59.1 需求
+
+> 横轴标签和纵轴标签的字体大小可以单独控制，并且我可以手动输入标签内容，包括可以控制上下标，
+> 横轴标签和纵轴标签的控制使用一个控件，点击这个控件会跳出设置…分别放在横轴和纵轴的 Axis 里面，
+> 对于颜色 bar 的标签也是一样…也是使用一个标签控件控制。
+
+## 59.2 实现
+
+**逻辑在 `style/labels.py`**（纯逻辑，可单测）：
+
+* `LabelSpec(text=None, size=None, visible=True)`：
+  `text=None` 表示**不覆盖**（沿用渲染时自动生成的标签）；空字符串表示"清空"；
+* `validate_mathtext(text)`：只查 `$` 是否成对、`$…$` 内是否为空 ——
+  这是 mathtext 的**必要条件**，也是"整张图崩掉"的最常见原因
+  （不成对的 `$` 会让 matplotlib 抛 `ValueError`，图直接变空）；
+* `apply_axis_label(ax, "x"|"y", spec)`：设置文字/字号/显隐；
+  不成对的 `$` 时**退化为纯文本**而不是崩；
+* `apply_colorbar_label(colorbar, spec)`：同上，走 `colorbar.set_label`。
+
+`style/axes.py`：`TextStyle` 增加 `x_label_size / y_label_size / x_label_text / y_label_text`，
+在 `apply_text_and_frame` 里各自覆盖（没给就沿用统一字号与自动文字）。
+
+`style/colorbar.py`：`ColorbarStyle` 增加 `label_text / label_visible`。
+
+界面：
+
+| 位置 | 控件 | 打开后 |
+|---|---|---|
+| X Axis 窗口 | `🏷️ 横轴标签…` | `X Label` 窗：内容 / 字号 / 显隐 / mathtext 提示 |
+| Y Axis 窗口 | `🏷️ 纵轴标签…` | `Y Label` 窗（同上） |
+| Colorbar 窗口 | `🏷️ 颜色条标签…` | `Colorbar Label` 窗（同上） |
+
+原来的 `显示横轴标签 / 显示纵轴标签` 勾选框从轴窗口里移到各自的标签窗（"一个控件"原则），
+属性名保持不变，所以既有调用与测试不受影响。
+
+## 59.3 踩到的坑：重复关键字
+
+第一版 `_text_style()` 里既有显式的 `show_x_label=...`，又通过 `**self._label_style_kwargs()`
+塞了一份 → `TypeError: got multiple values for keyword argument 'show_x_label'`，
+**渲染直接失败**。修法：`_label_style_kwargs()` 只摊开"内容/字号"，显隐仍用显式参数。
+
+## 59.4 验证
+
+`tests/test_labels.py` **13 项**：
+
+* 校验：`$` 成对检查、`$$` 空公式被拒、`describe()` 文案；
+* 轴标签：**X/Y 字号各自独立**（14pt vs 9pt）、`text=None` 沿用自动标签、
+  可隐藏、`$` 不成对时退化不崩、未知轴报错；
+* 颜色条标签：内容 + 13pt + 可隐藏；
+* 界面：三个按钮分别在 X / Y / 颜色条窗口里、三个标签窗都有内容/字号/显隐、
+  默认内容为空、`_label_spec()` 如实反映控件；
+* 渲染：自定义 `$\tau$ (s)` @16pt 与 `Potential (V vs. Na)` @9pt 真的落到图上。
+
+## 59.5 诚实边界
+
+* 只做**最小校验**（`$` 成对）；mathtext 语法错误（如 `$\frac{1}$` 缺参数）仍可能被
+  matplotlib 拒绝 —— 那种情况会走渲染兜底并在日志里报错，不会静默；
+* 标签内容为空时**保留**自动标签（例如 `Tau_s`），而不是显示空白 ——
+  想显示空白请填一个空格；
+* 颜色条标签沿用调用方给的默认（`Gamma_Ohm`），只有当你在标签窗里填了内容才覆盖。

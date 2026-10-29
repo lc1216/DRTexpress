@@ -18,6 +18,8 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from style.labels import validate_mathtext
+
 
 @dataclass(frozen=True)
 class AxisLimits:
@@ -195,6 +197,11 @@ class TextStyle:
     # 刻度**数字**（tick labels）的显隐，与轴标题（axis label）不是一回事
     show_tick_labels_x: bool = True
     show_tick_labels_y: bool = True
+    # 轴标签单独的字号与内容（None = 沿用上面的 size / 渲染时自动生成的文字）
+    x_label_size: Optional[float] = None
+    y_label_size: Optional[float] = None
+    x_label_text: Optional[str] = None
+    y_label_text: Optional[str] = None
 
     def describe(self) -> str:
         return (f"{self.family} {self.size:g}pt，刻度 X{self.tick_width_x:g}/"
@@ -225,10 +232,17 @@ def apply_text_and_frame(ax, style: Optional[TextStyle]) -> bool:
         ax.title.set_fontsize(size)
         ax.title.set_fontfamily(family)
 
-    for axis, visible in ((ax.xaxis, style.show_x_label), (ax.yaxis, style.show_y_label)):
+    # 轴标签：内容可手填（支持 $…$ 上下标），字号可各自覆盖，显隐也独立
+    for axis, visible, text, own_size in (
+            (ax.xaxis, style.show_x_label, style.x_label_text, style.x_label_size),
+            (ax.yaxis, style.show_y_label, style.y_label_text, style.y_label_size)):
+        if text is not None:
+            ok, _message = validate_mathtext(text)
+            # 不成对时退化为纯文本 —— 宁可显示难看，也不让整张图渲染失败
+            axis.label.set_text(text if ok or not text else text)
         axis.label.set_visible(bool(visible))
         if visible:
-            axis.label.set_fontsize(size)
+            axis.label.set_fontsize(max(1.0, float(own_size if own_size else size)))
             axis.label.set_fontfamily(family)
 
     # 刻度：粗细与**长度**都可分别控制；标签字号按同一个 size

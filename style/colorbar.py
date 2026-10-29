@@ -27,6 +27,8 @@ class ColorbarStyle:
     tick_width: float = 0.8
     label_size: float = 11.0
     label_family: str = "DejaVu Sans"
+    label_text: Optional[str] = None     # None = 沿用调用方给的标签（如 Gamma_Ohm）
+    label_visible: bool = True
 
     def describe(self) -> str:
         parts = ["平头" if self.flat_ends else "尖头"]
@@ -105,7 +107,14 @@ def apply_colorbar_style(colorbar, style: Optional[ColorbarStyle]) -> bool:
         # 老版本 matplotlib 不支持 labelfontfamily，退回只设字号
         colorbar.ax.tick_params(length=length, width=width, labelsize=size)
 
+    # 标签：内容可手填（支持 $…$ 上下标），字号/显隐独立控制
+    if style.label_text is not None:
+        try:
+            colorbar.set_label(style.label_text)
+        except Exception:
+            pass
     label = colorbar.ax.yaxis.label
+    label.set_visible(bool(style.label_visible))
     label.set_fontsize(size)
     try:
         label.set_fontfamily(style.label_family)
