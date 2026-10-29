@@ -910,23 +910,32 @@ class ModDrtBatch(QWidget):
             visible.stateChanged.connect(self._render_current_view)
             grid.addWidget(visible, 1, 2, 1, 2)
 
+            # 字体种类：X / Y 标签各自独立
+            family = QComboBox()
+            for name in available_font_families():
+                family.addItem(name)
+            family.currentIndexChanged.connect(self._render_current_view)
+            grid.addWidget(QLabel("字体"), 2, 0)
+            grid.addWidget(family, 2, 1, 1, 3)
+
             hint = QLabel("支持 mathtext：下标 $H_2O$、上标 $x^{2}$、希腊字母 $\\tau$")
             hint.setStyleSheet("color: #666;")
-            grid.addWidget(hint, 2, 0, 1, 4)
+            grid.addWidget(hint, 3, 0, 1, 4)
 
             buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
             buttons.rejected.connect(dialog.reject)
             buttons.clicked.connect(lambda _: dialog.accept())
-            grid.addWidget(buttons, 3, 0, 1, 4)
+            grid.addWidget(buttons, 4, 0, 1, 4)
             edit.editingFinished.connect(self._render_current_view)
-            return dialog, edit, size, visible
+            return dialog, edit, size, visible, family
 
-        self._xlabel_dialog, self.edit_xlabel, self.spin_xlabel_size, self.cb_show_xlabel = \
-            _make_label_dialog("X Label", "x")
-        self._ylabel_dialog, self.edit_ylabel, self.spin_ylabel_size, self.cb_show_ylabel = \
-            _make_label_dialog("Y Label", "y")
-        self._cbar_label_dialog, self.edit_cbar_label, self.spin_cbar_label_size, \
-            self.cb_show_cbar_label = _make_label_dialog("Colorbar Label", "cbar")
+        (self._xlabel_dialog, self.edit_xlabel, self.spin_xlabel_size,
+         self.cb_show_xlabel, self.dd_xlabel_font) = _make_label_dialog("X Label", "x")
+        (self._ylabel_dialog, self.edit_ylabel, self.spin_ylabel_size,
+         self.cb_show_ylabel, self.dd_ylabel_font) = _make_label_dialog("Y Label", "y")
+        (self._cbar_label_dialog, self.edit_cbar_label, self.spin_cbar_label_size,
+         self.cb_show_cbar_label, self.dd_cbar_label_font) = _make_label_dialog(
+            "Colorbar Label", "cbar")
 
         # 兼容：老的 `_axis_dialog` 指向 X 轴窗口；老的 `cb_axis_manual` 指向 X 轴开关
         self._axis_dialog = self._x_axis_dialog
@@ -1005,10 +1014,12 @@ class ModDrtBatch(QWidget):
         size = getattr(self, f"spin_{prefix}label_size", None)
         visible = getattr(self, f"cb_show_{prefix}label", None)
         text = edit.text().strip() if edit is not None else ""
+        family = getattr(self, f"dd_{prefix}label_font", None)
         return LabelSpec(
             text=text if text else None,
             size=float(size.value()) if size is not None else None,
             visible=bool(visible.isChecked()) if visible is not None else True,
+            family=family.currentText() if family is not None else None,
         )
 
     def _cbar_label_spec(self) -> LabelSpec:
@@ -1057,6 +1068,7 @@ class ModDrtBatch(QWidget):
             spec = self._label_spec(which)
             kwargs[f"{which}_label_text"] = spec.text
             kwargs[f"{which}_label_size"] = spec.size
+            kwargs[f"{which}_label_family"] = spec.family
         return kwargs
 
     def _voltage_axis(self):

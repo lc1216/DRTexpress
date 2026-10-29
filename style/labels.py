@@ -27,11 +27,13 @@ class LabelSpec:
     text: Optional[str] = None
     size: Optional[float] = None
     visible: bool = True
+    family: Optional[str] = None
 
     def describe(self) -> str:
         body = "自动" if self.text is None else (self.text or "（空）")
         size = "默认" if self.size is None else f"{self.size:g}pt"
-        return f"{body} · {size}" + ("" if self.visible else " · 隐藏")
+        family = "" if not self.family else f" · {self.family}"
+        return f"{body} · {size}{family}" + ("" if self.visible else " · 隐藏")
 
 
 def validate_mathtext(text: Optional[str]) -> Tuple[bool, str]:
@@ -72,6 +74,11 @@ def apply_axis_label(ax, which: str, spec: Optional[LabelSpec]) -> bool:
             label.set_text(spec.text)
     if spec.size is not None:
         label.set_fontsize(max(1.0, float(spec.size)))
+    if spec.family:
+        try:
+            label.set_fontfamily(spec.family)
+        except Exception:
+            pass
     return True
 
 

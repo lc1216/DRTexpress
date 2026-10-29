@@ -15,6 +15,7 @@ matplotlib.use("Agg")
 from matplotlib.figure import Figure
 
 from modules.drt_batch import ModDrtBatch
+from style.axes import TextStyle, apply_text_and_frame
 from style.labels import (
     LabelSpec,
     apply_axis_label,
@@ -78,6 +79,27 @@ def test_axis_label_can_be_hidden():
     apply_axis_label(axes, "y", LabelSpec(visible=False))
 
     assert axes.yaxis.label.get_visible() is False
+
+
+def test_label_family_is_independent_per_axis():
+    """用户要求：横轴标签与纵轴标签的**字体种类**可以分别单独控制。"""
+    axes = _axes()
+
+    apply_text_and_frame(
+        axes,
+        TextStyle(x_label_family="Times New Roman", y_label_family="DejaVu Sans"))
+
+    assert axes.xaxis.label.get_fontfamily() == ["Times New Roman"]
+    assert axes.yaxis.label.get_fontfamily() == ["DejaVu Sans"]
+
+
+def test_label_family_falls_back_to_the_global_font():
+    axes = _axes()
+
+    apply_text_and_frame(axes, TextStyle(family="Times New Roman"))
+
+    assert axes.xaxis.label.get_fontfamily() == ["Times New Roman"]
+    assert axes.yaxis.label.get_fontfamily() == ["Times New Roman"]
 
 
 def test_unbalanced_mathtext_does_not_crash_the_render():

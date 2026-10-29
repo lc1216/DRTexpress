@@ -3799,6 +3799,26 @@ cbar = self.fig.colorbar(contour_plot, cbar_ax, extend=extend_mode)
   默认内容为空、`_label_spec()` 如实反映控件；
 * 渲染：自定义 `$\tau$ (s)` @16pt 与 `Potential (V vs. Na)` @9pt 真的落到图上。
 
+## 59.4b 补：标签的**字体种类**也分别独立
+
+用户在字号之外又提出："横轴标签和纵轴标签的字体种类可以分别单独控制。"
+
+改动很小，但两处都要通：
+
+* `style/labels.LabelSpec` 增加 `family`，`apply_axis_label` 里
+  `label.set_fontfamily(spec.family)`；
+* `style/axes.TextStyle` 增加 `x_label_family` / `y_label_family`（`None` = 沿用全局 family），
+  `apply_text_and_frame` 里按 `resolve_font(own_family) if own_family else family` 取字体
+  —— 走 `resolve_font` 是为了"选了一个没装的字体会自动回退"，与其它地方一致；
+* 界面：`X Label` / `Y Label` 窗各加一个 `字体` 下拉（`dd_xlabel_font` / `dd_ylabel_font`，
+  颜色条标签窗是 `dd_cbar_label_font`），`_label_spec()` 读取它，
+  `_label_style_kwargs()` 把它摊成 `x_label_family` / `y_label_family`。
+
+实测：横轴 `Times New Roman` + 纵轴 `Microsoft YaHei`，
+`ax.xaxis.label.get_fontfamily() == ['Times New Roman']`、
+`ax.yaxis.label.get_fontfamily() == ['Microsoft YaHei']`，互不影响；
+都不选时两者都跟随全局字体。
+
 ## 59.5 诚实边界
 
 * 只做**最小校验**（`$` 成对）；mathtext 语法错误（如 `$\frac{1}$` 缺参数）仍可能被
