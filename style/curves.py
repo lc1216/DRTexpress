@@ -122,7 +122,8 @@ CURVE_STYLES = {
 }
 
 
-def sequence_colors(count: int, colormap: str = DEFAULT_COLORMAP, colors=None) -> list:
+def sequence_colors(count: int, colormap: str = DEFAULT_COLORMAP, colors=None,
+                    reverse: bool = False) -> list:
     """按序列从色阶取 count 个颜色（首=色阶起点，末=色阶终点）。
 
     谱数很少时也保证首末取到两端，避免 1 条谱时取到 0.0/0 除零。
@@ -132,7 +133,7 @@ def sequence_colors(count: int, colormap: str = DEFAULT_COLORMAP, colors=None) -
         return []
     from style.colors import build_cmap
 
-    cmap = build_cmap(colormap or DEFAULT_COLORMAP, colors=colors)
+    cmap = build_cmap(colormap or DEFAULT_COLORMAP, colors=colors, reverse=reverse)
     if count == 1:
         return [cmap(0.0)]
     return [cmap(index / (count - 1)) for index in range(count)]

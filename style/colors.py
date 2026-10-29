@@ -34,14 +34,14 @@ COLORMAP_CHOICES: Tuple[Tuple[str, str], ...] = (
     ("Spectral (对称光谱蓝绿红)", "Spectral"),
     ("RdYlBu (经典红黄深蓝)", "RdYlBu"),
     ("Ocean (深海渐变)", "ocean"),
-    # 自定义渐变：颜色由界面的三个取色按钮决定
-    ("双色渐变（自定义两端）", "custom2"),
-    ("三色渐变（自定义两端+中间）", "custom3"),
+    # 自定义渐变：双色/三色在同一个弹窗里选，颜色也用同一个控件设置
+    ("自定义渐变（双色 / 三色）", "custom"),
 )
 DEFAULT_COLORMAP = "coolwarm"
 
 # 自定义渐变的键与默认颜色（默认取 coolwarm 的两端 + 中间放浅灰白）
-CUSTOM_CMAP_KEYS = ("custom2", "custom3")
+# "custom" 是新的统一键；custom2 / custom3 保留为旧别名
+CUSTOM_CMAP_KEYS = ("custom", "custom2", "custom3")
 DEFAULT_CUSTOM_COLORS = ("#3B4CC0", "#B40426", "#F2F2F2")
 
 
@@ -149,13 +149,18 @@ def resolve_custom_colors(colors=None) -> list:
 
 
 def build_custom_cmap(colors=None, name: str = "custom"):
-    """按 2 或 3 个颜色建渐变：两个颜色就是两端；三个颜色则中间那个落在 0.5 处。"""
+    """按 2 或 3 个颜色建渐变。
+
+    * 给 2 个颜色 → 两端（起点 / 终点）；
+    * 给 3 个颜色 → 起点 / **中间（落在 0.5）** / 终点。
+
+    参数 `name` 只用于色阶命名（旧的 "custom2"/"custom3" 仍能传）。
+    """
     from matplotlib.colors import LinearSegmentedColormap
 
+    given = list(colors) if colors is not None else []
     first, second, third = resolve_custom_colors(colors)
-    if name == "custom3" or (colors is not None and len(colors) >= 3):
-        stops = [(0.0, first), (0.5, second is not None and second or first), (1.0, third)]
-        # 三个颜色时语义是"两端 + 中间"：colors[0] 起点、colors[1] 中间、colors[2] 终点
+    if len(given) >= 3:
         stops = [(0.0, first), (0.5, second), (1.0, third)]
     else:
         stops = [(0.0, first), (1.0, second)]
@@ -165,7 +170,8 @@ def build_custom_cmap(colors=None, name: str = "custom"):
 def build_cmap(key: str = DEFAULT_COLORMAP,
                under: Optional[str] = None,
                over: Optional[str] = None,
-               colors=None):
+               colors=None,
+               reverse: bool = False):
     """取色阶，并把"超出范围的颜色"设好。
 
     `under`/`over` 不给时，默认取色阶自身的首/末色 —— 这样"高于上限用上限颜色、
@@ -175,12 +181,19 @@ def build_cmap(key: str = DEFAULT_COLORMAP,
     （双色：两端；三色：起点 / 中间 / 终点）。
     """
     if is_custom_cmap(key):
+        # 自定义渐变本身已经把颜色顺序写死（起点→终点），反转对它没有意义，
+        # 因此这里**忽略** reverse（界面也会把反转开关禁用并提示）
         try:
             base = build_custom_cmap(colors, name=key)
         except Exception:
             base = plt.get_cmap(DEFAULT_COLORMAP)
     else:
         base = plt.get_cmap(key or DEFAULT_COLORMAP)
+        if reverse:
+            try:
+                base = base.reversed()
+            except Exception:
+                base = base.reversed(name=getattr(base, "name", "reversed"))
     cmap = base.copy()
 
     under_rgba = parse_color(under)
@@ -249,7 +262,8 @@ class ColorLimits:
 def color_limits(values, colormap: str = DEFAULT_COLORMAP,
                  vmin: Optional[float] = None, vmax: Optional[float] = None,
                  under: Optional[str] = None, over: Optional[str] = None,
-                 extend: Optional[str] = None, colors=None) -> ColorLimits:
+                 extend: Optional[str] = None, colors=None,
+                 reverse: bool = False) -> ColorLimits:
     """一次算好色标所需的一切（范围、色阶、extend、越界点数）。
 
     `extend`：None 时自动判断 —— 只有**自定义**了 under/over 才加箭头
@@ -272,6 +286,6 @@ def color_limits(values, colormap: str = DEFAULT_COLORMAP,
         raise ValueError(f"extend 只能是 neither/min/max/both，收到 {extend!r}")
 
     return ColorLimits(
-        vmin=low, vmax=high, cmap=build_cmap(colormap, under, over, colors),
+        vmin=low, vmax=high, cmap=build_cmap(colormap, under, over, colors, reverse),
         extend=extend, clamped_low=clamped_low, clamped_high=clamped_high,
     )

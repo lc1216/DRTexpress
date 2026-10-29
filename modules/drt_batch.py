@@ -5,7 +5,7 @@ import re
 import traceback
 import numpy as np
 import pandas as pd
-from PyQt6.QtWidgets import (QWidget, QCheckBox, QSpinBox, QVBoxLayout, QHBoxLayout, QPushButton, 
+from PyQt6.QtWidgets import (QWidget, QCheckBox, QSpinBox, QRadioButton, QVBoxLayout, QHBoxLayout, QPushButton, 
                              QLabel, QFileDialog, QMessageBox, QGroupBox, 
                              QComboBox, QLineEdit, QDoubleSpinBox, QGridLayout, QDialog, QDialogButtonBox,
                              QColorDialog)
@@ -493,23 +493,24 @@ class ModDrtBatch(QWidget):
         plot_grid.addWidget(QLabel("<b>Colormap:</b>"), 0, 0)
         plot_grid.addWidget(self.dd_cmap, 0, 1)
 
-        # 自定义渐变（双色/三色）的三个取色按钮：仅在选择 custom2/custom3 时可用
+        # 反转配色：只对内置色阶有意义（自定义渐变的颜色顺序是用户指定的）
+        self.cb_reverse_cmap = QCheckBox("反转配色（冷 ↔ 暖）")
+        self.cb_reverse_cmap.setToolTip(
+            "把有色阶的着色顺序倒过来；自定义双色/三色渐变不受影响（那时会禁用）")
+        self.cb_reverse_cmap.stateChanged.connect(self._render_current_view)
+        plot_grid.addWidget(self.cb_reverse_cmap, 1, 0, 1, 2)
+
+        # 自定义渐变：双色 / 三色合并成一个控件，点它弹出设置窗
         self._custom_colors = list(DEFAULT_CUSTOM_COLORS)
-        hb_custom = QHBoxLayout()
-        hb_custom.addWidget(QLabel("渐变颜色"))
-        self.btn_custom_colors = []
-        for slot in range(3):
-            button = QPushButton()
-            button.setFixedSize(34, 22)
-            button.setToolTip(("起点颜色" if slot == 0 else
-                               "中间颜色（仅三色渐变）" if slot == 1 else "终点颜色"))
-            button.clicked.connect(lambda _=False, index=slot: self._pick_custom_color(index))
-            hb_custom.addWidget(button)
-            self.btn_custom_colors.append(button)
-        self.label_custom_hint = QLabel("（选“双色/三色渐变”后可用）")
-        hb_custom.addWidget(self.label_custom_hint)
-        hb_custom.addStretch(1)
-        plot_grid.addLayout(hb_custom, 1, 0, 1, 4)
+        self._custom_mode = "two"        # "two" 或 "three"
+        self.btn_custom_cmap = QPushButton("🎨 自定义渐变…")
+        self.btn_custom_cmap.setToolTip("设置双色或三色渐变（起点/中间/终点颜色）")
+        self.btn_custom_cmap.clicked.connect(self._open_custom_cmap_dialog)
+        plot_grid.addWidget(self.btn_custom_cmap, 1, 2)
+        self.label_custom_hint = QLabel("（选“自定义渐变”后可用）")
+        plot_grid.addWidget(self.label_custom_hint, 1, 3)
+
+        self._build_custom_cmap_dialog()
         self.dd_cmap.currentIndexChanged.connect(self._refresh_custom_color_buttons)
         self._refresh_custom_color_buttons()
 
@@ -1044,10 +1045,63 @@ class ModDrtBatch(QWidget):
             target.setText(format_color(chosen.getRgbF()))
             self._render_current_view()
 
+    def _build_custom_cmap_dialog(self):
+        """双色/三色渐变的设置窗：模式单选 + 三个取色按钮。"""
+        self._custom_cmap_dialog = QDialog(self)
+        self._custom_cmap_dialog.setWindowTitle("Custom Gradient")
+        grid = QGridLayout(self._custom_cmap_dialog)
+        grid.setContentsMargins(10, 10, 10, 10)
+        grid.setSpacing(8)
+
+        self.rb_custom_two = QRadioButton("双色（起点 → 终点）")
+        self.rb_custom_three = QRadioButton("三色（起点 → 中间 → 终点）")
+        self.rb_custom_two.setChecked(True)
+        for radio in (self.rb_custom_two, self.rb_custom_three):
+            radio.toggled.connect(self._on_custom_mode_changed)
+        grid.addWidget(self.rb_custom_two, 0, 0, 1, 4)
+        grid.addWidget(self.rb_custom_three, 1, 0, 1, 4)
+
+        hb_colors = QHBoxLayout()
+        self.btn_custom_colors = []
+        for slot in range(3):
+            button = QPushButton()
+            button.setFixedSize(40, 26)
+            button.setToolTip(("起点颜色" if slot == 0 else
+                               "中间颜色（仅三色）" if slot == 1 else "终点颜色"))
+            button.clicked.connect(lambda _=False, index=slot: self._pick_custom_color(index))
+            hb_colors.addWidget(button)
+            self.btn_custom_colors.append(button)
+        hb_colors.addStretch(1)
+        grid.addLayout(hb_colors, 2, 0, 1, 4)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self._custom_cmap_dialog.reject)
+        buttons.clicked.connect(lambda _: self._custom_cmap_dialog.accept())
+        grid.addWidget(buttons, 3, 0, 1, 4)
+
+    def _open_custom_cmap_dialog(self):
+        if not self._custom_cmap_selected():
+            self.log_ready.emit("ℹ️ 请先把 Colormap 选成“自定义渐变（双色 / 三色）”。")
+            return
+        self._refresh_custom_color_buttons()
+        self._custom_cmap_dialog.exec()
+
+    def _on_custom_mode_changed(self, *_):
+        """单选切换：双色只用前两个颜色，三色才用中间色。"""
+        self._custom_mode = "three" if self.rb_custom_three.isChecked() else "two"
+        self._refresh_custom_color_buttons()
+
     # ---------------------------------------------------------- 自定义渐变
     def _custom_cmap_selected(self) -> bool:
         key = self.dd_cmap.currentData() if hasattr(self, "dd_cmap") else None
         return is_custom_cmap(key)
+
+    def _cmap_reverse(self) -> bool:
+        """反转配色开关；自定义渐变时恒为 False（对它无意义）。"""
+        if self._custom_cmap_selected():
+            return False
+        box = getattr(self, "cb_reverse_cmap", None)
+        return bool(box is not None and box.isChecked())
 
     def _pick_custom_color(self, slot: int):
         """取色器：把第 slot 个渐变色写进状态与按钮。"""
@@ -1059,13 +1113,16 @@ class ModDrtBatch(QWidget):
             self._render_current_view()
 
     def _refresh_custom_color_buttons(self, *_):
-        """按当前色阶模式启用/禁用三个取色按钮（三色模式才用得上中间色）。"""
+        """刷新取色按钮外观与可用性；同时按是否自定义来启用/禁用反转开关。"""
         if not getattr(self, "btn_custom_colors", None):
             return
-        key = self.dd_cmap.currentData() if hasattr(self, "dd_cmap") else None
-        active = is_custom_cmap(key)
+        active = self._custom_cmap_selected()
+        if getattr(self, "cb_reverse_cmap", None) is not None:
+            # 自定义渐变忽略反转，干脆禁用并提示，避免"勾了没反应"
+            self.cb_reverse_cmap.setEnabled(not active)
+        three = getattr(self, "_custom_mode", "two") == "three"
         for slot, button in enumerate(self.btn_custom_colors):
-            enabled = active and (slot < 2 or key == "custom3")
+            enabled = active and (slot < 2 or three)
             button.setEnabled(enabled)
             rgba = parse_color(self._custom_colors[slot])
             if rgba is not None:
@@ -1074,12 +1131,18 @@ class ModDrtBatch(QWidget):
                     f"background-color: rgb({r},{g},{b}); border: 1px solid #444;")
         if getattr(self, "label_custom_hint", None) is not None:
             self.label_custom_hint.setVisible(not active)
+            if active:
+                mode = "三色" if three else "双色"
+                self.label_custom_hint.setText(f"（当前：{mode}渐变）")
 
     def _custom_colors_arg(self):
-        """给 build_cmap / sequence_colors 的颜色参数（非自定义模式返回 None）。"""
+        """给 build_cmap / sequence_colors 的颜色参数（非自定义模式返回 None）。
+
+        双色模式只给 2 个颜色（两端），三色模式给 3 个（起点/中间/终点）。
+        """
         if not self._custom_cmap_selected():
             return None
-        if self.dd_cmap.currentData() == "custom2":
+        if getattr(self, "_custom_mode", "two") == "two":
             return [self._custom_colors[0], self._custom_colors[1]]
         return list(self._custom_colors)
 
@@ -1096,6 +1159,7 @@ class ModDrtBatch(QWidget):
             # 自定义渐变（双色/三色）的颜色必须从这里传下去，
             # 否则 2D 热图用的还是内置色阶（用户报告过"二维颜色没被应用"）
             colors=self._custom_colors_arg(),
+            reverse=self._cmap_reverse(),
         )
 
     def _open_export_dialog(self):
@@ -1628,7 +1692,8 @@ class ModDrtBatch(QWidget):
                 from matplotlib.cm import ScalarMappable
                 from matplotlib.colors import Normalize
                 cbar_style = self._colorbar_style()
-                bar_cmap = build_cmap(cmap_key, colors=self._custom_colors_arg())
+                bar_cmap = build_cmap(cmap_key, colors=self._custom_colors_arg(),
+                                      reverse=self._cmap_reverse())
                 sm = ScalarMappable(norm=Normalize(vmin=1, vmax=max(2, total_lines)),
                                     cmap=bar_cmap)
                 sm.set_array([])
@@ -1667,7 +1732,8 @@ class ModDrtBatch(QWidget):
 
                 offset_step = self._y_offset_step()
                 plane_palette = sequence_colors(max(1, total_lines), cmap_key,
-                                               colors=self._custom_colors_arg())
+                                               colors=self._custom_colors_arg(),
+                                           reverse=self._cmap_reverse())
                 for idx, v in enumerate(curves):
                     draw_curve_with_style(
                         self.ax, v[x_idx], v[y_idx] + idx * offset_step,
