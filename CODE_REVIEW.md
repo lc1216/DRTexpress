@@ -3819,6 +3819,57 @@ cbar = self.fig.colorbar(contour_plot, cbar_ax, extend=extend_mode)
 `ax.yaxis.label.get_fontfamily() == ['Microsoft YaHei']`，互不影响；
 都不选时两者都跟随全局字体。
 
+## 59.4c 修：颜色条标签的字号/字体"失效"
+
+用户反馈："颜色 bar 的标签控制有些失效了，字体大小控制和字体种类控制无效。"
+
+查下来是**两个独立缺陷叠在一起**：
+
+### 缺陷 1：同名控件互相覆盖
+
+§54 的颜色条窗口里有一个 **"数值字号"** 控件，属性名 `spin_cbar_label_size`；
+§59 的标签窗口又创建了同名属性 `spin_cbar_label_size`（`_make_label_dialog` 里
+`prefix="cbar"` 拼出来的）。后者在构造时**覆盖**了前者：
+
+* 标签窗的字号 **有效**（`_colorbar_style()` 读的是这个属性）；
+* §54 的"数值字号" **彻底失效** —— 控件还在界面上、信号还在连，但没有任何代码读它的值。
+
+修法：把 §54 的那个改名为 **`spin_cbar_tick_font_size`**（并加注释说明为什么不能叫原名），
+标签窗保留 `spin_cbar_label_size`。
+
+### 缺陷 2：标签字体读错了来源
+
+`apply_colorbar_style` 里标签字体用的是 `style.label_family`，而 `_colorbar_style()` 把它
+填成了 `dd_cbar_font`（§54 的**刻度字体**下拉）；§59 新增的 `dd_cbar_label_font`
+（标签窗的字体下拉）**没有被读取**。
+
+修法：`_cbar_label_spec()` 带上 `family=dd_cbar_label_font.currentText()`；
+`_colorbar_style()` 里 `label_family = spec.family or dd_cbar_font`。
+
+### 顺带做了一次语义分离
+
+`ColorbarStyle` 新增 `tick_font_size`（刻度**数字**字号），
+`label_size` 明确只表示**轴标签**字号：
+
+```python
+tick_size = style.tick_font_size or style.label_size   # 刻度数字
+size      = style.label_size                           # 轴标签
+```
+
+这样"刻度数字字号"与"标签字号"各有各的控件、各有各的字段，不会再互相串。
+
+### 验证
+
+实测：标签 `aOB` / 28pt / **Arial**、刻度数字 **9pt** —— 三者互不干扰。
+新增 3 条回归测试（`tests/test_colorbar_style.py`）：
+标签字号独立于刻度数字字号、标签字体确实来自标签窗的下拉、原有几何测试仍通过。
+
+### 教训
+
+**控件属性名就是隐式契约**。两个窗口各自"独立"创建控件时，只要名字撞了，
+后者就会静默覆盖前者 —— 而且症状是"某个控件调了没反应"，很难从界面看出来。
+以后在不同窗口里放语义相近的控件，名字要带窗口前缀（`cbar_tick_*` vs `cbar_label_*`）。
+
 ## 59.5 诚实边界
 
 * 只做**最小校验**（`$` 成对）；mathtext 语法错误（如 `$\frac{1}$` 缺参数）仍可能被

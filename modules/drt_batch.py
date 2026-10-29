@@ -1026,11 +1026,13 @@ class ModDrtBatch(QWidget):
         edit = getattr(self, "edit_cbar_label", None)
         size = getattr(self, "spin_cbar_label_size", None)
         visible = getattr(self, "cb_show_cbar_label", None)
+        family = getattr(self, "dd_cbar_label_font", None)
         text = edit.text().strip() if edit is not None else ""
         return LabelSpec(
             text=text if text else None,
             size=float(size.value()) if size is not None else None,
             visible=bool(visible.isChecked()) if visible is not None else True,
+            family=family.currentText() if family is not None else None,
         )
 
     def _text_style(self) -> TextStyle:
@@ -1350,14 +1352,16 @@ class ModDrtBatch(QWidget):
         self.spin_cbar_tick_width.valueChanged.connect(self._render_current_view)
         grid.addWidget(self.spin_cbar_tick_width, 2, 3)
 
-        grid.addWidget(QLabel("数值字号"), 3, 0)
-        self.spin_cbar_label_size = QDoubleSpinBox()
-        self.spin_cbar_label_size.setRange(1.0, 48.0)
-        self.spin_cbar_label_size.setDecimals(1)
-        self.spin_cbar_label_size.setValue(11.0)
-        self.spin_cbar_label_size.setMaximumWidth(110)
-        self.spin_cbar_label_size.valueChanged.connect(self._render_current_view)
-        grid.addWidget(self.spin_cbar_label_size, 3, 1)
+        grid.addWidget(QLabel("刻度数字字号"), 3, 0)
+        # 注意：这里**不能**叫 spin_cbar_label_size —— 标签窗里有同名控件，
+        # 会把本对象覆盖掉，导致"数值字号"看起来调了没反应（踩过）。
+        self.spin_cbar_tick_font_size = QDoubleSpinBox()
+        self.spin_cbar_tick_font_size.setRange(1.0, 48.0)
+        self.spin_cbar_tick_font_size.setDecimals(1)
+        self.spin_cbar_tick_font_size.setValue(11.0)
+        self.spin_cbar_tick_font_size.setMaximumWidth(110)
+        self.spin_cbar_tick_font_size.valueChanged.connect(self._render_current_view)
+        grid.addWidget(self.spin_cbar_tick_font_size, 3, 1)
 
         grid.addWidget(QLabel("字体"), 3, 2)
         self.dd_cbar_font = QComboBox()
@@ -1391,8 +1395,11 @@ class ModDrtBatch(QWidget):
             tick_step=_value("spin_cbar_tick_step", 0.0),
             tick_length=_value("spin_cbar_tick_len", 3.5),
             tick_width=_value("spin_cbar_tick_width", 0.8),
-            label_size=_value("spin_cbar_label_size", 11.0),
-            label_family=family or "DejaVu Sans",
+            # 刻度数字字号（§54 的"刻度数字字号"控件）
+            tick_font_size=_value("spin_cbar_tick_font_size", 11.0),
+            # 轴标签：字号/字体/内容/显隐都来自标签窗
+            label_size=(self._cbar_label_spec().size or 11.0),
+            label_family=(self._cbar_label_spec().family or family or "DejaVu Sans"),
             label_text=self._cbar_label_spec().text,
             label_visible=self._cbar_label_spec().visible,
         )

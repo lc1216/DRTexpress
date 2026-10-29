@@ -25,6 +25,9 @@ class ColorbarStyle:
     tick_step: float = 0.0         # >0 时按该间隔手动布刻度；0 = 自动
     tick_length: float = 3.5
     tick_width: float = 0.8
+    # 刻度**数字**的字号（与下面的轴标签字号是两件事，别混用）
+    tick_font_size: Optional[float] = None
+    # 颜色条**轴标签**的字号 / 字体 / 内容 / 显隐
     label_size: float = 11.0
     label_family: str = "DejaVu Sans"
     label_text: Optional[str] = None     # None = 沿用调用方给的标签（如 Gamma_Ohm）
@@ -99,13 +102,15 @@ def apply_colorbar_style(colorbar, style: Optional[ColorbarStyle]) -> bool:
 
     length = max(0.0, float(style.tick_length))
     width = max(0.1, float(style.tick_width))
+    # 刻度数字用 tick_font_size；没给就沿用 label_size（老行为）
+    tick_size = max(1.0, float(style.tick_font_size or style.label_size))
     size = max(1.0, float(style.label_size))
     try:
-        colorbar.ax.tick_params(length=length, width=width, labelsize=size,
+        colorbar.ax.tick_params(length=length, width=width, labelsize=tick_size,
                                 labelfontfamily=style.label_family)
     except Exception:
         # 老版本 matplotlib 不支持 labelfontfamily，退回只设字号
-        colorbar.ax.tick_params(length=length, width=width, labelsize=size)
+        colorbar.ax.tick_params(length=length, width=width, labelsize=tick_size)
 
     # 标签：内容可手填（支持 $…$ 上下标），字号/显隐独立控制
     if style.label_text is not None:

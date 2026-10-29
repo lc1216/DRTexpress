@@ -237,3 +237,29 @@ def test_colorbar_tick_geometry_and_label_size_are_applied(qapp, tmp_workdir):
     assert tick.tick1line.get_markersize() == pytest.approx(8.0)
     assert tick.tick1line.get_markeredgewidth() == pytest.approx(1.6)
     assert module._colorbar.ax.yaxis.label.get_fontsize() == pytest.approx(14.0)
+
+
+def test_tick_number_size_is_independent_of_the_label_size(qapp, tmp_workdir):
+    """回归：标签窗与 §54 的"刻度数字字号"曾同名（spin_cbar_label_size），
+    后者被覆盖后"调了没反应"。现在两者分开。"""
+    module = _render_map(tmp_workdir)
+    module.spin_cbar_label_size.setValue(26.0)          # 标签字号（标签窗）
+    module.spin_cbar_tick_font_size.setValue(9.0)       # 刻度数字字号（颜色条窗）
+
+    module._render_current_view()
+
+    assert module._colorbar.ax.yaxis.label.get_fontsize() == pytest.approx(26.0)
+    assert module._colorbar.ax.yaxis.get_major_ticks()[0].label1.get_fontsize() \
+        == pytest.approx(9.0)
+
+
+def test_colorbar_label_family_comes_from_the_label_dialog(qapp, tmp_workdir):
+    """回归：标签字体曾只读"刻度字体"下拉，标签窗里的字体下拉完全没生效。"""
+    module = _render_map(tmp_workdir)
+    index = module.dd_cbar_label_font.findText("Arial")
+    assert index >= 0, "Arial 应当在下拉里"
+    module.dd_cbar_label_font.setCurrentIndex(index)
+
+    module._render_current_view()
+
+    assert module._colorbar.ax.yaxis.label.get_fontfamily() == ["Arial"]
