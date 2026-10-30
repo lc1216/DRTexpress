@@ -128,6 +128,57 @@ def test_reachable_targets_pass(qapp):
     assert mod.validate_plan(params, *_gcd(v_min=1.8, v_max=4.2)) == []
 
 
+def _gcd_with_segment_edges():
+    """模拟真实 GCD：充电段从 2.019 V 起步、放电段只到 3.989 V，但**总量程**是 2.000~4.000。
+
+    这正是用户 D:\\MobaXterm\\pba\\GCD.txt 的形态：
+    * 充电段 2.0189 ~ 4.0000
+    * 放电段 2.0000 ~ 3.9891
+    旧实现按"分段范围"判定，于是 2.000 与 4.000 都被判不可达（误报）。
+    """
+    n = 200
+    x = np.linspace(0.0, 100.0, n)
+    charge = np.linspace(2.0189, 4.0000, n // 2)
+    discharge = np.linspace(4.0000, 2.0000, n - n // 2)
+    discharge[-1] = 2.0000
+    discharge[1] = 3.9891          # 让放电段最高点略低于 4.000
+    return x, np.concatenate([charge, discharge])
+
+
+def test_targets_are_judged_against_the_whole_measured_window(qapp):
+    """回归：目标电压是**绝对电位**，应看整段 GCD 的量程，而不是充/放各自的范围。"""
+    mod = ModChiMacro()
+    params = _ready_params(mod, {"Eh": 4.0, "El": 2.0})
+
+    problems = mod.validate_plan(params, *_gcd_with_segment_edges())
+
+    # 不应出现"不可达"的抱怨（其余参数都合法）
+    assert not any("不可达" in problem for problem in problems), problems
+
+
+def test_targets_outside_the_measured_window_are_still_reported(qapp):
+    mod = ModChiMacro()
+    params = _ready_params(mod, {"Eh": 4.2, "El": 1.9})
+    x, y = _gcd_with_segment_edges()
+
+    problems = mod.validate_plan(params, x, y)
+
+    assert any("不可达" in problem for problem in problems), problems
+
+
+def test_unreachable_message_includes_the_measured_range(qapp):
+    """报错要给出实测范围，用户才知道该填什么。"""
+    mod = ModChiMacro()
+    params = _ready_params(mod, {"Eh": 4.0, "El": 2.0})
+    x, y = _gcd(v_min=2.0, v_max=3.0)
+
+    problems = mod.validate_plan(params, x, y)
+    message = next(problem for problem in problems if "不可达" in problem)
+
+    assert "实测电位范围" in message
+    assert "2.000" in message and "3.000" in message
+
+
 # ------------------------------------------------------------------ 导出行为
 def test_export_is_blocked_when_validation_fails(qapp, tmp_workdir, monkeypatch, no_blocking_dialogs):
     mod = ModChiMacro()

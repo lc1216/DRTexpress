@@ -136,11 +136,30 @@ def _split_segments(gcd_x, gcd_y):
     return [(gcd_x[index], gcd_y[index]) for index in index_sets]
 
 
+# 目标电压与实测窗口的容差（5 mV）：GCD 的第一/最后一点常常差几 mV 才到端点，
+# 若用极严的判据，正常的 Eh/El 也会被误判"不可达"（用户遇到过）。
+_UNREACHABLE_TOLERANCE_V = 0.005
+
+
+def _measured_voltage_window(gcd_y) -> tuple:
+    """实测电位窗口 (min, max)，忽略 NaN/inf；空数据返回 (0, 0)。"""
+    values = np.asarray(gcd_y, dtype=float).ravel()
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        return 0.0, 0.0
+    return float(np.min(values)), float(np.max(values))
+
+
 def _unreachable_targets(params, gcd_x, gcd_y) -> list:
     """等电压采样模式下，实测数据覆盖不到的目标电压。
 
     只有 mode 2（等电压对齐）会下达"绝对电压"目标；另两种模式的目标由数据插值得到，
     天然落在范围内，因此无需校验。
+
+    **判定基准是整段 GCD 的电位窗口，而不是充/放各自的范围**：
+    目标是"仪器要把电位按住"的绝对值，它与这个电压曾在充电半段还是放电半段出现无关。
+    之前按分段判定，会出现"充电段最低 2.019 V、放电段最高 3.989 V，于是 2.000/4.000
+    被判不可达"的情况 —— 而实测数据其实完整覆盖了 2.000~4.000 V。
     """
     if int(params.get('mode', 2) or 2) != 2:
         return []
@@ -152,18 +171,14 @@ def _unreachable_targets(params, gcd_x, gcd_y) -> list:
     n_discharge = total - n_charge + 1
     lower, upper = float(params.get('El', 0.0) or 0.0), float(params.get('Eh', 0.0) or 0.0)
 
-    unreachable = []
-    for position, (_, segment_y) in enumerate(_split_segments(gcd_x, gcd_y)):
-        if len(segment_y) < 5:
-            continue
-        is_charge = segment_y[-1] > segment_y[0]
-        count = n_charge if position == 0 else n_discharge
-        targets = np.linspace(lower, upper, count) if is_charge else np.linspace(upper, lower, count)
-        low, high = float(np.min(segment_y)), float(np.max(segment_y))
-        span = max(high - low, 1e-9)
-        for target in targets:
-            if target < low - 1e-3 * span or target > high + 1e-3 * span:
-                unreachable.append(round(float(target), 4))
+    low, high = _measured_voltage_window(gcd_y)
+    targets = np.concatenate([
+        np.linspace(lower, upper, n_charge),
+        np.linspace(upper, lower, n_discharge),
+    ])
+    tolerance = _UNREACHABLE_TOLERANCE_V
+    unreachable = [round(float(value), 4) for value in targets
+                   if value < low - tolerance or value > high + tolerance]
     return sorted(set(unreachable))
 
 
@@ -201,9 +216,12 @@ class ModChiMacro(QWidget):
         if unreachable:
             shown = ", ".join(f"{value:.3f} V" for value in unreachable[:6])
             more = " ..." if len(unreachable) > 6 else ""
+            low, high = _measured_voltage_window(gcd_y)
             problems.append(
                 f"以下目标电压在实测 GCD 数据中不可达: {shown}{more}；"
-                f"请把 Eh / El 收进实测电位范围"
+                f"实测电位范围 {low:.3f} ~ {high:.3f} V，"
+                f"请把 Eh / El 收进该范围（当前 Eh={float(params.get('Eh', 0) or 0):.3f}、"
+                f"El={float(params.get('El', 0) or 0):.3f} V）"
             )
         return problems
 
