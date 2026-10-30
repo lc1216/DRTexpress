@@ -1,14 +1,18 @@
-"""新渲染风格：3D Surface（三维曲面）。
+"""新渲染风格：3D Relief（立体阴影面）。
 
-用户给了参考图（时间–角度–强度的立体曲面），指出上一版"平滑色彩面"与 2D Map 重复。
-最终实现用 `plot_surface` + 光照 + 正交投影，与 2D Map 的本质区别是**有立体起伏与光影**。
+用户给了参考图（时间–角度–强度的立体曲面），并在两轮反馈中明确：
+1. 上一版"平滑色彩面"与 2D Map 重复；
+2. 三维轴版本**没有边框**，而且**不想要三维拖动**。
 
-历史教训（写在这里防止再走回头路）：
-1. 第一版做成真三维，但没 `fig.clear()`，3D 轴与已有的 2D 轴**叠加**；
-2. 改为二维 gouraud 插值（"平滑色彩面"）→ 用户指出**与 2D Map 重复**；
-3. 又试 `LightSource` 山体阴影 → 这组数据上光影几乎看不出来；
-4. 最终回到 3D 曲面，并把 `view_init`/`set_box_aspect` 放到 `_apply_scientific_grid`
-   **之后**（它内部会用 Ratio 覆盖纵横比），y 轴含义写进标题（投影标签易被裁）。
+最终实现：**普通二维坐标 + LightSource.shade_rgb 山体阴影**。
+- 有完整矩形边框（不隐藏 spines）；
+- 不可拖动（不是 3D axes）；
+- 光影来自高度场，所以有立体感但不改变色标语义。
+
+历史教训（防止再走回头路）：
+- 真 3D `plot_surface` → 用户明确"不希望三维拖动"，且隐藏面板后**丢了边框**；
+- 纯 `pcolormesh(gouraud)` → 与 2D Map 重复；
+- `LightSource` 上光影时必须放大 `vert_exag`，否则平滑数据上几乎看不出来。
 """
 
 import numpy as np
@@ -17,13 +21,13 @@ import pytest
 from modules.drt_batch import ModDrtBatch
 
 
-def _drt_dir(tmp_workdir, count=10):
+def _drt_dir(tmp_workdir, count=12):
     work = tmp_workdir / "drt"
     work.mkdir(parents=True, exist_ok=True)
-    tau = np.logspace(-4, 2, 50)
+    tau = np.logspace(-6, 2, 80)
     for index in range(count):
-        peak = (25.0 * np.exp(-0.5 * ((np.log(tau) + 2 - 0.12 * index) / 0.55) ** 2)
-                + 3.0 * np.exp(-0.5 * ((np.log(tau) - 1) / 0.5) ** 2) + 1.0)
+        peak = (300.0 * np.exp(-0.5 * ((np.log10(tau) + 1.2 - 0.05 * index) / 0.25) ** 2)
+                + 120.0 * np.exp(-0.5 * ((np.log10(tau) - 0.6) / 0.3) ** 2) + 40.0)
         rows = ["Tau_s,Gamma_Ohm"] + [
             f"{t:.6g},{value:.6g}" for t, value in zip(tau, peak)]
         (work / f"EIS-p-{index + 1}_drt.csv").write_text(chr(10).join(rows) + chr(10),
@@ -48,71 +52,76 @@ def _select(module, keyword):
         next(i for i, text in enumerate(styles) if keyword in text))
 
 
-def test_style_catalogue_has_3d_surface_and_no_smooth_map(qapp):
+def test_style_catalogue_has_relief_and_not_the_old_ones(qapp):
     module = ModDrtBatch()
     module.dd_panel_view.setCurrentText("DRT Results Overlay")
 
     styles = [module.dd_render_style.itemText(i)
               for i in range(module.dd_render_style.count())]
 
-    assert any("3D Surface" in text for text in styles), styles
-    assert not any("Smooth Map" in text for text in styles), "重复的风格已移除"
+    assert any("3D Relief" in text for text in styles), styles
+    assert not any("Smooth Map" in text for text in styles)
+    assert not any("3D Surface" in text for text in styles)
 
 
-def test_3d_surface_renders_a_projected_surface(qapp, tmp_workdir):
+def test_relief_is_a_plain_2d_axes_with_a_full_frame(qapp, tmp_workdir):
+    """用户明确：要边框、不要三维拖动。"""
     module = _module(tmp_workdir)
-    _select(module, "3D Surface")
+    _select(module, "3D Relief")
 
     module._render_current_view()
 
-    assert module.ax.name == "3d", "应当是三维坐标系"
-    assert module.ax.get_title().startswith("DRT 3D Surface")
-    surface = module.ax.collections[0]
-    assert type(surface).__name__ == "Poly3DCollection"
-    assert getattr(surface, "get_cmap", lambda: None)() is not None
+    assert module.ax.name != "3d", "不应是 3D 轴（那条轴可以拖动旋转）"
+    for side in ("top", "right", "bottom", "left"):
+        assert module.ax.spines[side].get_visible() is True, f"{side} 边框应可见"
 
 
-def test_3d_surface_has_real_relief(qapp, tmp_workdir):
-    """关键区别：曲面必须有起伏（不是 2D Map 那种平铺色块）。"""
+def test_relief_draws_a_shaded_image(qapp, tmp_workdir):
     module = _module(tmp_workdir)
-    _select(module, "3D Surface")
+    _select(module, "3D Relief")
 
     module._render_current_view()
 
-    surface = module.ax.collections[0]
-    heights = np.asarray(surface.get_array() if surface.get_array() is not None else [])
-    assert heights.size > 0
-    assert float(heights.max() - heights.min()) > 1.0, "强度应有明显变化"
+    assert module.ax.get_title() == "DRT 3D Relief Surface"
+    assert len(module.ax.images) == 1, "应该是一张带光影的图像"
+    rgba = np.asarray(module.ax.images[0].get_array())
+    assert rgba.ndim == 3 and rgba.shape[2] >= 3, "图像应为 RGB(A)"
+    # 光影会引入明暗差异：同一色标下，亮度不应是常数
+    brightness = rgba[:, :, :3].mean(axis=2)
+    assert float(brightness.max() - brightness.min()) > 0.01
 
 
-def test_3d_surface_has_a_colorbar(qapp, tmp_workdir):
+def test_relief_is_not_squeezed_by_equal_aspect(qapp, tmp_workdir):
+    """回归：等比例坐标曾把画框压成细条（x 跨 8、y 跨几十行）。"""
     module = _module(tmp_workdir)
-    _select(module, "3D Surface")
+    _select(module, "3D Relief")
+    module.cb_equal_aspect.setChecked(True)
+
+    module._render_current_view()
+
+    assert module.ax.get_aspect() == "auto"
+    assert module.ax.get_position().width > 0.5, "画框不应被压成细条"
+
+
+def test_relief_has_colorbar_and_voltage_ticks(qapp, tmp_workdir):
+    module = _module(tmp_workdir)
+    _select(module, "3D Relief")
+    module.cb_axis_voltage.setChecked(True)
 
     module._render_current_view()
 
     assert module._colorbar is not None
     assert module._colorbar.ax.get_ylabel() == "Gamma_Ohm"
-
-
-def test_3d_surface_follows_the_voltage_axis(qapp, tmp_workdir):
-    module = _module(tmp_workdir)
-    _select(module, "3D Surface")
-    module.cb_axis_voltage.setChecked(True)
-
-    module._render_current_view()
-
     labels = [text.get_text() for text in module.ax.get_yticklabels()]
     assert labels == ["1.5", "4.3", "1.5"], labels
-    assert "Potential" in module.ax.get_title()
 
 
-def test_2d_map_is_still_a_flat_contour(qapp, tmp_workdir):
-    """两个风格必须能区分开：2D Map 仍在普通 2D 坐标系里画等值线。"""
+def test_2d_map_is_still_a_contour_plot(qapp, tmp_workdir):
+    """与 2D Map 必须能区分：那边仍是等值线，这边是带光影的位图。"""
     module = _module(tmp_workdir)
     _select(module, "2D Map")
 
     module._render_current_view()
 
-    assert module.ax.name != "3d"
     assert type(module.ax.collections[0]).__name__ == "QuadContourSet"
+    assert len(module.ax.images) == 0
