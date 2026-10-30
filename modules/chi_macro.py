@@ -105,6 +105,15 @@ def step_limits(target_voltage, is_charge, upper_limit, lower_limit):
     return upper_limit, target_voltage
 
 
+def is_boundary_target(target_voltage, is_charge, upper_limit, lower_limit,
+                       eps=1e-6) -> bool:
+    """目标电压是否落在充/放方向的**边界**上（此时无需 CP 对齐，直接测 EIS）。"""
+    target = float(target_voltage)
+    if is_charge:
+        return target <= float(lower_limit) + eps
+    return target >= float(upper_limit) - eps
+
+
 def step_is_valid(target_voltage, is_charge, upper_limit, lower_limit, margin=1e-9) -> bool:
     eh, el = step_limits(target_voltage, is_charge, upper_limit, lower_limit)
     return eh > el + margin
@@ -573,9 +582,13 @@ class ModChiMacro(QWidget):
             s_pts = np.clip(np.interp(np.linspace(0, 1, n_pts), uC, S[uid]), S[0], S[-1])
             y_pts = np.interp(s_pts, S, Y)
         elif mode == 2:
-            # 目标电压取开区间内点：若把目标取成 El/Eh 本身，对齐步会写出 eh == el，
-            # 而 CHI 要求 eh 严格大于 el（原实现正是这样生成无效宏的）。
-            limits = np.linspace(v_lims[0], v_lims[1], n_pts + 2)[1:-1]
+            # 目标电压取**含端点**的等间隔网格：El、El+步长、…、Eh。
+            # 例如 El=2、Eh=4、每侧 11 个点 → 2.0, 2.2, 2.4, …, 4.0（步长 0.2）。
+            #
+            # 早先取开区间（n_pts+2 再 [1:-1]）是为了躲开"目标 == El 时 eh == el"的无效指令，
+            # 但那样网格既不含端点、步长也不是整数刻度，与用户预期不符。
+            # 端点合法性改由生成器处理：边界电位无需 CP 对齐，直接做 EIS。
+            limits = np.linspace(v_lims[0], v_lims[1], n_pts)
             t_Y = limits if is_charge else limits[::-1]
             s_pts = np.clip(cls.find_crossings(Y_sm, S, t_Y, is_charge), S[0], S[-1])
             y_pts = t_Y
@@ -638,12 +651,27 @@ class ModChiMacro(QWidget):
                     pn_s = 'p' if is_ch else 'n'
                     fid.write(f"# EIS-{eis_idx}\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-{pn_s}-{eis_idx}\ntsave=EIS-{pn_s}-{eis_idx}\ndelay: {cls.num2plain(delay)}\n\n")
                     eis_idx += 1
+                elif is_boundary_target(V_lst[0], is_ch, Eh, El):
+                    # 起点就在边界电位（如充电方向目标 = El）：无需 CP 对齐，
+                    # 直接测 EIS —— 否则这个端点会被整点丢掉（用户要含端点的网格）。
+                    pn_s = 'p' if is_ch else 'n'
+                    fid.write(f"# === Boundary EIS at {float(V_lst[0]):.3f} V (无需对齐) ===\n")
+                    fid.write(f"# EIS-{eis_idx}\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-{pn_s}-{eis_idx}\ntsave=EIS-{pn_s}-{eis_idx}\ndelay: {cls.num2plain(delay)}\n\n")
+                    eis_idx += 1
                 else:
                     skipped.append(("GCD-Align", float(V_lst[0])))
 
             for k in range(1, len(V_lst)):
                 nV = max(El, min(Eh, V_lst[k]))
                 if not step_is_valid(nV, is_ch, Eh, El):
+                    if is_boundary_target(nV, is_ch, Eh, El):
+                        # 边界电位（充电方向 = El / 放电方向 = Eh）：直接测 EIS
+                        pn_s = 'p' if is_ch else 'n'
+                        fid.write(f"# === Boundary EIS at {float(nV):.3f} V (无需对齐) ===\n")
+                        fid.write(f"# EIS-{eis_idx}\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-{pn_s}-{eis_idx}\ntsave=EIS-{pn_s}-{eis_idx}\ndelay: {cls.num2plain(delay)}\n\n")
+                        eis_idx += 1
+                        cp_idx += 1
+                        continue
                     skipped.append((f"CP-{cp_idx}", float(nV)))
                     cp_idx += 1
                     continue
@@ -659,6 +687,14 @@ class ModChiMacro(QWidget):
             for k in range(len(V_lst)):
                 nV = max(El, min(Eh, V_lst[k]))
                 if not step_is_valid(nV, is_ch, Eh, El):
+                    if is_boundary_target(nV, is_ch, Eh, El):
+                        # 边界电位（充电方向 = El / 放电方向 = Eh）：直接测 EIS
+                        pn_s = 'p' if is_ch else 'n'
+                        fid.write(f"# === Boundary EIS at {float(nV):.3f} V (无需对齐) ===\n")
+                        fid.write(f"# EIS-{eis_idx}\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-{pn_s}-{eis_idx}\ntsave=EIS-{pn_s}-{eis_idx}\ndelay: {cls.num2plain(delay)}\n\n")
+                        eis_idx += 1
+                        cp_idx += 1
+                        continue
                     skipped.append((f"CP-{cp_idx}", float(nV)))
                     cp_idx += 1
                     continue

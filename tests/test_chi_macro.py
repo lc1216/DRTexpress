@@ -316,3 +316,46 @@ def _audit_macro_text(text):
                     problems.append(f"第 {block_index} 个 CP 块 eh={eh} <= el={el}")
             block = {}
     return problems
+
+
+# ------------------------------------------------ 等电压目标点：含端点的等间隔网格
+def test_voltage_grid_includes_both_limits_with_even_spacing(qapp):
+    """用户要求：El=2、Eh=4、点数 21 → 2.0, 2.2, 2.4, …, 4.0（步长 0.2）。
+
+    21 点 = 每侧 11 个（2.0~4.0 步长 0.2），其中 4.0 由充/放共享。
+    """
+    mod = ModChiMacro()
+    x = np.arange(1000, dtype=float)
+    y = np.concatenate([np.linspace(2.0, 4.0, 500), np.linspace(4.0, 2.0, 500)])
+    mod.gcd_x, mod.gcd_y = x, y
+
+    _x1, charge, _x2, discharge = mod._calculate_sampling_points(
+        {"El": 2.0, "Eh": 4.0, "n_points": 21, "mode": 2})
+
+    assert [round(float(v), 2) for v in charge] == [
+        2.0, 2.2, 2.4, 2.6, 2.8, 3.0, 3.2, 3.4, 3.6, 3.8, 4.0]
+    assert [round(float(v), 2) for v in discharge] == [
+        3.8, 3.6, 3.4, 3.2, 3.0, 2.8, 2.6, 2.4, 2.2, 2.0]
+    # 21 是**总测点数**（充电 11 + 放电 10，4.0 由两段共享）；
+    # 电压网格则是 11 个值：2.0, 2.2, …, 4.0（步长 0.2）。
+    assert len(charge) + len(discharge) == 21
+    unique = sorted({round(float(v), 2) for v in np.concatenate([charge, discharge])})
+    assert unique == [2.0, 2.2, 2.4, 2.6, 2.8, 3.0, 3.2, 3.4, 3.6, 3.8, 4.0], unique
+
+
+def test_boundary_voltage_still_gets_an_eis_point(qapp, tmp_workdir, monkeypatch,
+                                                  no_blocking_dialogs):
+    """端点 2.0 V 在充电方向无法构成 CP 步（eh 必须 > el），但**必须**保留 EIS。"""
+    mod = ModChiMacro()
+    _ready_params(mod, {"Eh": 4.0, "El": 2.0, "n_points": 21})
+    mod.gcd_x = np.arange(1000, dtype=float)
+    mod.gcd_y = np.concatenate([np.linspace(2.0, 4.0, 500), np.linspace(4.0, 2.0, 500)])
+    target = tmp_workdir / "boundary.mcr"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: (str(target), "")))
+
+    mod._export_macro()
+
+    text = target.read_text(encoding="utf-8")
+    assert "Boundary EIS at 2.000 V" in text, "边界电位应保留 EIS 测量"
+    assert not _audit_macro_text(text), "边界 EIS 不应引入 eh<=el 的无效指令"
