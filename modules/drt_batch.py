@@ -17,11 +17,15 @@ import matplotlib.pyplot as plt
 
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.io import read_eis
+import logging
+
 from style.colorbar import ColorbarStyle, apply_colorbar_style, resolve_extend
 from style.labels import LabelSpec
 
 # 颜色条**标签**的默认字体 —— 与"刻度数字字体"完全独立，互不回落
 DEFAULT_LABEL_FONT = "DejaVu Sans"
+
+_LOGGER = logging.getLogger(__name__)
 from style.export import (DEFAULT_DPI, EXPORT_FORMATS, MAX_DPI, MIN_DPI,
                         describe as describe_export, export_figure)
 from style.colors import (DEFAULT_CUSTOM_COLORS, bake_boundary_colors, is_custom_cmap,
@@ -969,7 +973,7 @@ class ModDrtBatch(QWidget):
         else:
             self.dd_render_style.addItems(["Plane Curve (平面曲线)", "2D Map (二维图)",
                                             "Ridge Plot (山脉图)",
-                                            "Smooth Map (平滑色彩面)"])
+                                            "3D Surface (三维曲面)"])
         self.dd_render_style.blockSignals(False)
         self._render_current_view()
 
@@ -2028,29 +2032,48 @@ class ModDrtBatch(QWidget):
                     self.ax.set_yticklabels(
                         [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
 
-            elif "Smooth Map" in style:
-                # 参考图那种"平滑色彩面"：x=τ、y=序号（或电位）、颜色=γ，
-                # 用 pcolormesh 的 gouraud 插值得到连续渐变（不是真三维曲面）。
-                # 注意：z_matrix / x_mesh 只在 2D Map 分支里算过，这里必须自己建一份。
+            elif "3D Surface" in style:
+                # 参考图那种"有立体起伏的曲面"：x=τ、y=序号（或电位）、z=γ，
+                # plot_surface + 光照。与 2D Map 的本质区别是**有立体起伏与光影**。
+                #
+                # 两个必须注意的点：
+                # 1) z_matrix / x_mesh 只在 2D Map 分支里算过，这里要自己建；
+                # 2) 分支开头已经建了 2D 轴，必须 fig.clear() 再建 3D 轴，否则两轴叠加。
                 x_mesh, _, z_matrix = build_common_grid(all_data, x_col)
                 if z_matrix is None:
                     self.ax.text(0.5, 0.5, "No usable DRT curves to map.",
                                  ha='center', va='center',
                                  transform=self.ax.transAxes, color='gray', fontsize=12)
-                    self._apply_scientific_grid(
-                        self.ax, "DRT Smooth Surface", x_col,
-                        "Chronological Step Index (p -> n)")
+                    self.canvas.draw()
                     return
+
+                self.fig.clear()
+                self.fig.subplots_adjust(left=0.07, right=0.80, top=0.93, bottom=0.08)
+                self.ax = self.fig.add_subplot(111, projection='3d')
+                try:
+                    self.ax.set_proj_type('ortho')      # 正交投影：无近大远小
+                except Exception as exc:               # noqa: BLE001 - 可选显示细节
+                    _LOGGER.debug("正交投影不可用，退回默认投影：%s", exc)
 
                 v_enabled, v_start, v_end, v_back = self._voltage_axis()
                 n_steps = int(z_matrix.shape[0])
-                X_mesh, Y_mesh = np.meshgrid(x_mesh, np.arange(n_steps))
+                # 对数 τ 在 3D 里只改刻度不改几何，所以横轴直接用 log10(τ)
+                if x_col in ["Tau_s", "Freq_Hz"]:
+                    surface_x = np.log10(np.clip(np.asarray(x_mesh, float), 1e-30, None))
+                    x_label = f"log10({x_col})"
+                else:
+                    surface_x = np.asarray(x_mesh, dtype=float)
+                    x_label = x_col
+                X_mesh, Y_mesh = np.meshgrid(surface_x, np.arange(n_steps))
 
                 limits = self._color_limits_for(z_matrix)
-                mesh = self.ax.pcolormesh(
-                    X_mesh, Y_mesh, z_matrix, shading='gouraud',
-                    cmap=limits.cmap, vmin=limits.vmin, vmax=limits.vmax)
-                cbar = self.fig.colorbar(mesh, ax=self.ax, fraction=0.035, pad=0.02,
+                surface = self.ax.plot_surface(
+                    X_mesh, Y_mesh, z_matrix,
+                    cmap=limits.cmap, vmin=limits.vmin, vmax=limits.vmax,
+                    rstride=1, cstride=1, linewidth=0, antialiased=False,
+                    edgecolor='none', shade=True)
+                cbar = self.fig.colorbar(surface, ax=self.ax, fraction=0.026, pad=0.06,
+                                         shrink=0.66,
                                          extend=resolve_extend(
                                              limits.extend,
                                              self._colorbar_style().flat_ends))
@@ -2058,21 +2081,42 @@ class ModDrtBatch(QWidget):
                 apply_colorbar_style(cbar, self._colorbar_style())
                 self._colorbar = cbar
 
-                if x_col in ["Tau_s", "Freq_Hz"]:
-                    self.ax.set_xscale('log')
+                # 3D 投影里 y 轴标题会被推到画布边缘、容易被裁，
+                # 所以 y 的含义写进标题，轴上只留刻度数字（参考图也是短标签）。
+                y_meaning = "Potential" if v_enabled else "Step Index"
                 self._apply_scientific_grid(
-                    self.ax, "DRT Smooth Surface Map", x_col,
-                    "Potential (V)" if v_enabled else "Chronological Step Index (p -> n)")
+                    self.ax, f"DRT 3D Surface  ({y_col} vs {y_meaning})", x_label,
+                    "",
+                    is_3d=True)
+                # 视角/纵横比放在 _apply_scientific_grid **之后**：
+                # 它内部会用 Ratio(H:W) 覆盖 set_box_aspect，先设会被冲掉（踩过）。
+                self.ax.view_init(elev=32, azim=-112)   # y 轴落在左侧，避开右侧色标
+                # 下面这些都是"可选的外观细节"，不同 matplotlib 版本可能不支持；
+                # 失败时只记 debug，不打断绘图（也避免 lint 判定为静默吞异常）。
+                def _quiet(action, label):
+                    try:
+                        action()
+                    except Exception as exc:      # noqa: BLE001 - 仅用于可选显示细节
+                        _LOGGER.debug("3D 外观设置跳过（%s）：%s", label, exc)
+
+                _quiet(lambda: self.ax.set_box_aspect((1.7, 1.0, 0.5)), "box_aspect")
+                # 隐藏灰面板/网格与 z 轴：只留曲面 + 色标（参考图就是这样）
+                for _axis in (self.ax.xaxis, self.ax.yaxis, self.ax.zaxis):
+                    _quiet(lambda axis=_axis: axis.pane.set_visible(False), "pane")
+                    _quiet(lambda axis=_axis: axis._axinfo["grid"].__setitem__(
+                        "linewidth", 0.0), "grid")
+                _quiet(lambda: self.ax.set_zticks([]), "zticks")
+                _quiet(lambda: self.ax.zaxis.line.set_visible(False), "zline")
+                _quiet(lambda: setattr(self.ax.yaxis, "labelpad", 6), "ylabelpad")
+                _quiet(lambda: setattr(self.ax.xaxis, "labelpad", 10), "xlabelpad")
+                # y 轴只标 3 个刻度：避免一长串数字与竖排标签、色标挤在一起
+                if not v_enabled and n_steps >= 2:
+                    self.ax.set_yticks([0, (n_steps - 1) / 2.0, n_steps - 1])
                 if v_enabled and n_steps >= 2:
-                    bottom_shift = (float(self.spin_bottom_label_shift.value())
-                                    if hasattr(self, "spin_bottom_label_shift") else 0.0)
-                    top_shift = (float(self.spin_top_label_shift.value())
-                                 if hasattr(self, "spin_top_label_shift") else 0.0)
-                    stops = folded_tick_positions(n_steps, bottom_shift, top_shift)
-                    self.ax.set_yticks(stops)
+                    self.ax.set_yticks([0, (n_steps - 1) / 2.0, n_steps - 1])
                     self.ax.set_yticklabels(
                         [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
-                self.log_ready.emit(f"ℹ️ 平滑色彩面 {limits.describe()}")
+                self.log_ready.emit(f"ℹ️ 三维曲面 {limits.describe()}")
 
             self.canvas.draw()
 

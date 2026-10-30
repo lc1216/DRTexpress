@@ -3966,58 +3966,62 @@ if v_enabled and valid_files_count >= 2:
 
 ---
 
-# 61. 新渲染风格：平滑色彩面（Smooth Map）
+# 61. 新渲染风格：3D Surface（三维曲面）—— 三次返工后的结论
 
 ## 61.1 需求
 
-用户给了一张参考图（时间–角度–强度的**连续渐变色彩面**，没有分层色带），
-要求在 Render Style 里增加这种风格。
+用户给了一张参考图（时间–角度–强度的**立体曲面**），要求在 Render Style 里增加这种风格。
 
-## 61.2 先说走过的弯路：我一开始做成了真三维曲面
+## 61.2 三次返工（每一步都被用户当场指出问题）
 
-第一版按字面理解成 `plot_surface` 的三维曲面，结果：
+### 第一次：真三维曲面（没清画布）
 
-* 与分支开头已经建好的 2D 轴**叠在一起**（3D 轴是另建的，画布没清）；
+直接 `add_subplot(projection='3d')`，结果：
+
+* 与分支开头已建好的 2D 轴**叠加**（画布没清）；
 * `_apply_scientific_grid` 的 3D 分支会用 `Ratio(H:W)` 覆盖 `set_box_aspect`，
   视角/比例怎么调都被重置；
-* 出来的图是"扁蓝板 + 灰面板"，与参考图**完全不像**。
+* 出图是"扁蓝板 + 灰面板"。
 
-关键判断：参考图里三块面板的**边框都是正的矩形**、刻度在左/下，
-所谓"上边缘翘起"只是数据边界（顶行不满），不是三维透视。
-所以正确的实现是**二维连续插值色场**，不是 3D。
+### 第二次：改成"平滑色彩面"（用户：**与 2D Map 重复**）
 
-## 61.3 最终实现
+为了绕开 3D 的坑，改成了 `pcolormesh(shading='gouraud')` 的连续色场。
+技术上没错，但**本质上就是 2D Map 的插值版本** —— 用户直接指出"明显与二维图模式重复，
+并不符合我给你的图片"。这是正确的批评：我把"避免麻烦"当成了"满足需求"。
 
-新增风格 **`Smooth Map (平滑色彩面)`**（DRT 视图）：
+### 第三次：山体阴影（LightSource）—— 光影出不来
 
-```python
-x_mesh, _, z_matrix = build_common_grid(all_data, x_col)
-X_mesh, Y_mesh = np.meshgrid(x_mesh, np.arange(n_steps))
-limits = self._color_limits_for(z_matrix)
-mesh = self.ax.pcolormesh(X_mesh, Y_mesh, z_matrix, shading='gouraud',
-                          cmap=limits.cmap, vmin=limits.vmin, vmax=limits.vmax)
-```
+又试 `LightSource.shade(...)` + `imshow`：在普通二维坐标里伪造立体感。
+但在这组数据上**几乎看不出光影**（强度是平滑的高斯脊，梯度被 `overlay` 混合冲淡）。
 
-* `shading='gouraud'` 在顶点间插值 → **连续渐变**，没有 contourf 的分层色带；
-* 走 `_color_limits_for` → 自动继承"自定义渐变 / 反转 / 越界色 / 手动范围"；
-* 颜色条同样用 `apply_colorbar_style` 并记到 `self._colorbar`，所以**双击颜色条**照样能调；
-* 电压模式同样支持：`Potential (V)` + `1.5 / 4.3 / 1.5` 折叠刻度；
-* 对数 τ 轴正常（pcolormesh 天然支持对数横轴，不像 imshow 需要 extent 换算）。
+### 最终：回到 3D 曲面，把坑一个个填掉
 
-## 61.4 验证
+* `fig.clear()` 再建 3D 轴（解决叠加）；
+* 把 `view_init` / `set_box_aspect` 放到 `_apply_scientific_grid` **之后**（解决被覆盖）；
+* `antialiased=False` + `edgecolor='none'`（去掉面片白缝）；
+* 正交投影 `set_proj_type('ortho')`、隐藏三块灰面板与网格、隐藏 z 轴（γ 由色标表示）；
+* **y 轴含义写进标题**：`DRT 3D Surface (Gamma_Ohm vs Step Index)` ——
+  3D 投影里 y 轴标题会被推到画布边缘、容易被裁，标题里表达更稳；
+* 视角 `elev=32, azim=-112`：y 轴落在**左侧**，避开右侧色标；
+* 对数 τ 在 3D 里只改刻度不改几何，所以横轴直接用 `log10(τ)`（线性轴 + 十年刻度标签）。
 
-`tests/test_smooth_map.py` **4 项**：
+## 61.3 验证
 
-* 风格列表里有 `Smooth Map`；
-* 渲染后标题为 `DRT Smooth Surface Map`、`collections[0]` 是 `QuadMesh`、
-  有颜色条；
-* 手动色标范围 0~20 真的生效（`colorbar.vmin/vmax`）；
-* 电压模式下纵轴标签变 `Potential (V)`、刻度恰为 `1.5 / 4.3 / 1.5`。
+`tests/test_surface_style.py` **6 项**：
 
-出图核对：色场连续、无分层色带，与参考图的柔和渐变一致。
+* 风格目录里有 `3D Surface`，且**旧的 `Smooth Map` 已移除**；
+* 渲染出 `ax.name == '3d'`、`Poly3DCollection`、标题以 `DRT 3D Surface` 开头；
+* **曲面有真实起伏**（高度数组 max−min > 1，这是与 2D Map 的本质区别）；
+* 有颜色条且标签为 `Gamma_Ohm`；
+* 电压模式下 y 刻度为 `1.5 / 4.3 / 1.5`，标题含 `Potential`；
+* **2D Map 仍是普通 2D 坐标系 + 等值线**（两者能区分开）。
 
-## 61.5 诚实边界
+## 61.4 诚实边界
 
-* `gouraud` 只在**单元格内部**插值，所以网格稀疏时仍会看到折线感；
-  想要更"水彩"的效果需要先对 `z_matrix` 做平滑（例如高斯滤波），本轮没做；
+* 3D 曲面在**小窗口**里天生拥挤：即使用"标题表达 y 含义"的办法，
+  刻度数字仍可能与色标贴得较近；窗口拉大或调 Ratio 会更舒服；
+* `set_box_aspect` 会被 Ratio 覆盖，所以曲面纵横比目前**由 Ratio(H:W) 决定**，
+  没有独立的 3D 纵横比设置；
 * 该风格只在 DRT 结果视图提供（EIS 叠加视图没有对应语义）。
+
+*三维曲面报告完。*
