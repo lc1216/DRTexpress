@@ -133,3 +133,26 @@ def test_2d_map_is_still_a_contour_plot(qapp, tmp_workdir):
 
     assert type(module.ax.collections[0]).__name__ == "QuadContourSet"
     assert len(module.ax.images) == 0
+
+
+def test_relief_voltage_ticks_span_the_axis(qapp, tmp_workdir):
+    """回归：电压刻度曾按"行号"来设，而这条轴的坐标是"层基线 + γ"，
+
+    于是 0/12/24 三个刻度全挤在 0~1000 的轴底部（用户看到标签叠在一起）。
+    现在刻度落在**基线**上：行号 × 层间距。
+    """
+    module = _module(tmp_workdir)
+    _select(module, "3D Relief")
+    module.cb_axis_voltage.setChecked(True)
+
+    module._render_current_view()
+
+    labels = [text.get_text() for text in module.ax.get_yticklabels()]
+    assert labels == ["1.5", "4.3", "1.5"], labels
+    ticks = [float(value) for value in module.ax.get_yticks()]
+    y_low, y_high = module.ax.get_ylim()
+    assert len(ticks) == 3
+    assert ticks[0] == pytest.approx(0.0, abs=1e-6)
+    # 中间与顶部刻度应当明显分开（旧实现里它们几乎重合在底部）
+    assert ticks[1] - ticks[0] > 0.2 * (y_high - y_low)
+    assert ticks[2] - ticks[1] > 0.2 * (y_high - y_low)

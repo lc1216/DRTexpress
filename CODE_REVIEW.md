@@ -4017,6 +4017,26 @@ ax.pcolormesh(x_mesh, Y_mesh, masked, shading='gouraud', cmap=..., vmin, vmax)
 `tests/test_voltage_axis.py` 里山脉图相关的两项仍按**原样**通过
 （`Cascade Offset` 标签 + 电压折叠刻度）。
 
+## 61.3b 修：勾选"纵轴用电压"后，三个电压标签挤在轴底部
+
+用户报告：3D Relief 下勾"纵轴用电压"，纵轴显示错误、电压标签压缩在一起。
+
+根因：这条轴的坐标是 **"层基线 + γ"**（范围 0 … n·层间距 + γmax，本例 0~1185），
+而电压刻度用的是 `folded_tick_positions(n_rows, …)` 返回的**行号**（0 / 12 / 24）——
+于是三个刻度全部落在轴的最底部，标签自然叠在一起。
+
+修法：刻度要落在**基线**上，即 `行号 × 层间距`：
+
+```python
+stops = folded_tick_positions(n_rows, bottom_shift, top_shift)
+self.ax.set_yticks([p * vertical_spacing for p in stops])   # 0 / 460 / 921
+```
+
+实测：`ylim 0~1185`、`yticks 0 / 460.4 / 920.8`、标签 `1.5 / 4.3 / 1.5` ✓。
+
+新增回归测试 `test_relief_voltage_ticks_span_the_axis`：断言三个刻度的**间距**
+都大于轴跨度的 20%（旧实现里它们几乎重合在底部），标签仍是 `1.5 / 4.3 / 1.5`。
+
 ## 61.4 诚实边界
 
 * 掩码阈值 12% 固定：太低会让曲面在平段铺满（看起来像色板），太高会切断裙边；

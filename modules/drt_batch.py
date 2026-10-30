@@ -2110,8 +2110,11 @@ class ModDrtBatch(QWidget):
                                     if hasattr(self, "spin_bottom_label_shift") else 0.0)
                     top_shift = (float(self.spin_top_label_shift.value())
                                  if hasattr(self, "spin_top_label_shift") else 0.0)
+                    # 这条轴的坐标是"层基线 + γ"（0 … n·层间距+γmax），
+                    # 所以刻度要落在**基线**上：行号 × 层间距。
+                    # （早先直接用行号当刻度，三个标签全挤在轴底部 —— 用户报过。）
                     stops = folded_tick_positions(n_rows, bottom_shift, top_shift)
-                    self.ax.set_yticks(stops)
+                    self.ax.set_yticks([p * vertical_spacing for p in stops])
                     self.ax.set_yticklabels(
                         [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
                 self.log_ready.emit(f"ℹ️ 立体阴影面 {limits.describe()}")
