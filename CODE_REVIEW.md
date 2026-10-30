@@ -4254,3 +4254,71 @@ def _create_colorbar(self, mappable, extend=None):
 * `fraction`（色条宽度占比）暂未做成控件（只在 `ColorbarStyle` 里留了字段）；
 * 若你反馈的"没效果"具体是某一项（例如"颜色条标签"），告诉我，我按那一项再查 ——
   目前四项实测都是生效的。
+
+---
+
+# 64. 修：颜色条标签不显示 + 整组图偏右
+
+## 64.1 用户报告
+
+> 颜色bar的标签没有显示，我希望图放中间，不要因为调整横纵比例导致图整体看着偏右。
+
+## 64.2 (a) 标签没显示：`set_label()` 把自定义内容顶掉了
+
+`_create_colorbar` 里的顺序原本是：
+
+```python
+cbar = fig.colorbar(...)
+apply_colorbar_style(cbar, style)          # 这里设了自定义标签（用户填的内容）
+...
+cbar.set_label(y_col, fontweight='bold')   # 之后各分支又设了一遍"默认标签"
+```
+
+`cbar.set_label()` 会**覆盖**上一次设的文本 → 用户在「颜色条标签…」里填的内容
+（以及字号/显隐）被默认列名顶掉，表现为"标签没显示 / 没变化"。
+
+修法：把默认标签做成 `_create_colorbar(..., label=y_col)` 的**前置**步骤，
+样式（含自定义标签）在之后应用：
+
+```python
+cbar = fig.colorbar(...)
+if label:
+    cbar.set_label(label, fontweight='bold')   # 默认标签先设
+apply_colorbar_style(cbar, style)              # 自定义内容后设，不会再被覆盖
+```
+
+三个调用点（Nyquist 叠加 / 2D Map / 3D Relief）都改为传 `label=`，
+分支里不再各自 `set_label`。
+
+## 64.3 (b) 整组偏右：色条占位 + 左右边距不对称
+
+`fig.colorbar(ax=…)` 会在主图右侧占位，而各风格的 `subplots_adjust` 左右边距并不对称
+（例如 `left=0.15, right=0.95`），所以"主图 + 色条"整组看起来偏右；调 Ratio 改变画框比例时
+更明显。
+
+修法：新增 `_center_plot_group()`，在渲染末尾按**实际位置**把主图与色条一起平移，
+使两者合起来的中点落在画布中线：
+
+```python
+left, right = main.x0, bar.x1
+shift = (1.0 - (right - left)) / 2.0 - left
+ax.set_position([...x0 + shift...]); colorbar.ax.set_position([...x0 + shift...])
+```
+
+实测：`GROUP left=0.100 right=0.900 center=0.500` ✓（2D Map 与 3D Relief 都是 0.500）。
+
+## 64.4 验证
+
+`tests/test_colorbar_style.py` 现在 **29 项**，新增 4 项：
+
+* `test_custom_label_is_not_overwritten_by_the_default[2D Map|3D Relief]`
+  —— 填 `aOB test` 后色条 ylabel 必须就是它，且字号 16 / 可见；
+* `test_default_label_is_used_when_the_field_is_empty` —— 留空时回落到 `Gamma_Ohm`；
+* `test_plot_and_colorbar_group_is_centred[2D Map|3D Relief]`
+  —— `(main.x0 + bar.x1) / 2 ≈ 0.5`（容差 0.05）。
+
+## 64.5 诚实边界
+
+* `_center_plot_group` 平移的是**原始位置**；`set_box_aspect` 仍会在其中居中收缩，
+  所以画框比例变化时整组依然居中，但主图与色条的间距会随比例略有变化；
+* 该居中只对"主图 + 单个色条"的组合生效（本项目目前都是这种情况）。

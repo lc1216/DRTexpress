@@ -348,3 +348,50 @@ def test_ridge_has_no_colorbar_and_clears_the_stale_reference(qapp, tmp_workdir)
     module._render_current_view()
 
     assert module._colorbar is None, "山脉图没有颜色条，不应残留旧引用"
+
+
+# ------------------------------------------------ 标签不被默认值覆盖 / 图组居中
+@pytest.mark.parametrize("style_keyword", ["2D Map", "3D Relief"])
+def test_custom_label_is_not_overwritten_by_the_default(qapp, tmp_workdir, style_keyword):
+    """回归：`cbar.set_label(默认名)` 曾经在套样式**之后**执行，把自定义内容顶掉了。"""
+    module = _render_map(tmp_workdir)
+    styles = [module.dd_render_style.itemText(i)
+              for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(styles) if style_keyword in text))
+    module.edit_cbar_label.setText("aOB test")
+    module.spin_cbar_label_size.setValue(16.0)
+
+    module._render_current_view()
+
+    colorbar = module._colorbar
+    assert colorbar.ax.get_ylabel() == "aOB test", colorbar.ax.get_ylabel()
+    label = colorbar.ax.yaxis.label
+    assert label.get_fontsize() == pytest.approx(16.0)
+    assert label.get_visible() is True
+
+
+def test_default_label_is_used_when_the_field_is_empty(qapp, tmp_workdir):
+    module = _render_map(tmp_workdir)
+    module.edit_cbar_label.setText("")          # 留空 = 用默认列名
+
+    module._render_current_view()
+
+    assert module._colorbar.ax.get_ylabel() == "Gamma_Ohm"
+
+
+@pytest.mark.parametrize("style_keyword", ["2D Map", "3D Relief"])
+def test_plot_and_colorbar_group_is_centred(qapp, tmp_workdir, style_keyword):
+    """用户要求：不要因为横纵比例/色条占位把整张图推偏右。"""
+    module = _render_map(tmp_workdir)
+    styles = [module.dd_render_style.itemText(i)
+              for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(styles) if style_keyword in text))
+
+    module._render_current_view()
+
+    main = module.ax.get_position()
+    bar = module._colorbar.ax.get_position()
+    center = (main.x0 + bar.x1) / 2.0
+    assert center == pytest.approx(0.5, abs=0.05), f"{style_keyword} 图组未居中：{center:.3f}"

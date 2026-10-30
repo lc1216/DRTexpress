@@ -1426,11 +1426,12 @@ class ModDrtBatch(QWidget):
             pad=_value("spin_cbar_pad", 0.02),
         )
 
-    def _create_colorbar(self, mappable, extend=None):
-        """统一的颜色条创建入口：应用"与图间距/宽度占比/extend/外观"并记录。
+    def _create_colorbar(self, mappable, extend=None, label=None):
+        """统一的颜色条创建入口：先给默认标签，再套"间距/外观/自定义标签"。
 
-        以前每个风格各写一遍 `fig.colorbar(...)`，参数各写各的 ——
-        用户改"间距"这类创建期参数时，很容易某条路径没接上。收敛到一处。
+        **顺序很关键**：`cbar.set_label()` 会覆盖 `apply_colorbar_style()` 里设的文本。
+        早先是"先套样式、后设默认标签"，于是用户在标签窗里填的内容被默认值顶掉
+        （表现为"颜色条标签没有显示"）。
         """
         style = self._colorbar_style()
         cbar = self.fig.colorbar(
@@ -1438,9 +1439,34 @@ class ModDrtBatch(QWidget):
             extend=resolve_extend(extend if extend is not None
                                   else self._color_limits_for([0.0, 1.0]).extend,
                                   style.flat_ends))
-        apply_colorbar_style(cbar, style)
+        if label:
+            cbar.set_label(label, fontweight='bold')     # 默认标签先设
+        apply_colorbar_style(cbar, style)                # 自定义标签/字号/显隐后设
         self._colorbar = cbar
         return cbar
+
+    def _center_plot_group(self):
+        """把"主图 + 颜色条"作为一个整体水平居中。
+
+        `fig.colorbar(ax=…)` 会在右侧占位，而各风格的 `subplots_adjust` 左右边距不等，
+        结果整组看着偏右（用户报过）。这里按实际位置把两者一起平移。
+        """
+        if getattr(self, "_colorbar", None) is None:
+            return
+        try:
+            main = self.ax.get_position()
+            bar = self._colorbar.ax.get_position()
+        except Exception:
+            return
+        left, right = main.x0, bar.x1
+        width = right - left
+        if width <= 0:
+            return
+        shift = (1.0 - width) / 2.0 - left
+        if abs(shift) < 1e-4:
+            return
+        self.ax.set_position([main.x0 + shift, main.y0, main.width, main.height])
+        self._colorbar.ax.set_position([bar.x0 + shift, bar.y0, bar.width, bar.height])
 
     def _open_colorbar_dialog(self):
         """双击颜色条时打开；没有颜色条就提示一下。"""
@@ -1848,9 +1874,8 @@ class ModDrtBatch(QWidget):
                 sm = ScalarMappable(norm=Normalize(vmin=1, vmax=max(2, total_lines)),
                                     cmap=bar_cmap)
                 sm.set_array([])
-                bar = self._create_colorbar(sm, extend="neither")
-                bar.set_label("Sequence / Time index", fontweight='bold')
-                apply_colorbar_style(bar, self._colorbar_style())
+                bar = self._create_colorbar(sm, extend="neither",
+                                            label="Sequence / Time index")
                 # 只有不做纵向上移时才是真正的 Nyquist，等比例才有意义
                 if offset_step <= 0:
                     self.ax.set_aspect('equal', adjustable='box')   # 等比例但不改数据范围
@@ -2002,8 +2027,8 @@ class ModDrtBatch(QWidget):
 
                 # 以前用固定 add_axes([0.85, …]) —— 那样"与图间距"控件就管不到它。
                 # 改成 ax= + pad/fraction，让颜色条设置对所有风格一致生效。
-                cbar = self._create_colorbar(contour_plot, extend=extend_mode)
-                cbar.set_label(y_col, fontweight='bold')     # 记录起来：双击颜色条要弹设置窗
+                cbar = self._create_colorbar(contour_plot, extend=extend_mode,
+                                             label=y_col)     # 双击颜色条可弹设置窗
                 self.log_ready.emit(f"ℹ️ 色标 {limits.describe()}")
 
                 if x_col in ["Tau_s", "Freq_Hz"]:
@@ -2117,8 +2142,7 @@ class ModDrtBatch(QWidget):
                 mesh = self.ax.pcolormesh(X_mesh, Y_mesh, masked, shading='gouraud',
                                           cmap=limits.cmap, vmin=limits.vmin,
                                           vmax=limits.vmax)
-                cbar = self._create_colorbar(mesh, extend=limits.extend)
-                cbar.set_label(y_col, fontweight='bold')
+                cbar = self._create_colorbar(mesh, extend=limits.extend, label=y_col)
 
                 if x_col in ["Tau_s", "Freq_Hz"]:
                     self.ax.set_xscale('log')
@@ -2141,6 +2165,7 @@ class ModDrtBatch(QWidget):
                         [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
                 self.log_ready.emit(f"ℹ️ 立体阴影面 {limits.describe()}")
 
+            self._center_plot_group()
             self.canvas.draw()
 
     def _verify_project(self):
