@@ -174,3 +174,43 @@ def test_step_index_axis_is_used_when_voltage_mode_is_off(qapp, tmp_workdir):
     module._render_current_view()
 
     assert "Step Index" in module.ax.get_ylabel()
+
+
+# ------------------------------------------------- 山脉图（Ridge Plot）
+def _ridge_module(tmp_workdir):
+    work = _drt_dir(tmp_workdir, count=9)
+    module = ModDrtBatch()
+    module.resize(1300, 900)
+    module.edit_drt_dir.setText(str(work))
+    module.dd_panel_view.setCurrentText("DRT Results Overlay")
+    styles = [module.dd_render_style.itemText(i) for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(styles) if "Ridge" in text))
+    module.dd_drt_y.setCurrentText("Gamma_Ohm")
+    return module
+
+
+def test_ridge_plot_uses_cascade_label_without_voltage(qapp, tmp_workdir):
+    module = _ridge_module(tmp_workdir)
+    module.cb_axis_voltage.setChecked(False)
+
+    module._render_current_view()
+
+    assert "Cascade Offset" in module.ax.get_ylabel()
+
+
+def test_ridge_plot_shows_potential_axis_when_voltage_is_on(qapp, tmp_workdir):
+    """用户报告：山脉图勾了"纵轴用电压"后，标签和刻度数字都没跟着变。"""
+    module = _ridge_module(tmp_workdir)
+    module.cb_axis_voltage.setChecked(True)
+
+    module._render_current_view()
+
+    assert module.ax.get_ylabel() == "Potential (V)"
+    labels = [text.get_text() for text in module.ax.get_yticklabels()]
+    assert labels == ["1.5", "4.3", "1.5"], labels
+    positions = [float(value) for value in module.ax.get_yticks()]
+    assert len(positions) == 3
+    assert positions[0] < positions[1] < positions[2]
+    # 中间刻度应落在上下两端的中点（折叠轴）
+    assert positions[1] == pytest.approx((positions[0] + positions[2]) / 2.0, rel=1e-6)

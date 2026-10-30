@@ -3910,3 +3910,56 @@ size      = style.label_size                           # 轴标签
 * 标签内容为空时**保留**自动标签（例如 `Tau_s`），而不是显示空白 ——
   想显示空白请填一个空格；
 * 颜色条标签沿用调用方给的默认（`Gamma_Ohm`），只有当你在标签窗里填了内容才覆盖。
+
+---
+
+# 60. 山脉图（Ridge Plot）也接上电压轴
+
+## 60.1 用户报告
+
+> 山脉图的纵轴用电压勾选，山脉图的纵轴标签和数字刻度没有匹配的变化。
+
+准确：§44 那套"折叠电压轴"当时只接到了 **2D 热图**，**山脉图**分支完全没读
+`cb_axis_voltage` —— 标签仍是 `Gamma_Ohm + Cascade Offset`，刻度仍是一堆普通数值。
+
+## 60.2 修法
+
+山脉图的纵轴本质是"序号 × 层间距"（`y_base = idx * vertical_spacing`），
+所以折叠刻度必须**换算到数值位置**：
+
+```python
+v_enabled, v_start, v_end, v_back = self._voltage_axis()
+ridge_ylabel = "Potential (V)" if v_enabled else f"{y_col} + Cascade Offset"
+self._apply_scientific_grid(self.ax, "DRT Ridge Plot Profile", x_col, ridge_ylabel)
+
+if v_enabled and valid_files_count >= 2:
+    index_positions = folded_tick_positions(valid_files_count, bottom_shift, top_shift)
+    self.ax.set_yticks([p * vertical_spacing for p in index_positions])
+    self.ax.set_yticklabels([f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
+```
+
+* 复用 `folded_tick_positions`（§47），所以"上下边沿标签各自上下移动"的偏移同样生效，
+  只是单位从"序号"换成"序号 × 层间距"；
+* 依然只标三处（下边沿 / 中间 / 上边沿），与 2D 热图一致；
+* 手动 Y 范围在电压模式下本来就会被 `_apply_scientific_grid` 忽略（§44 的逻辑，
+  它检查 `cb_axis_voltage`），所以山脉图也自动受益。
+
+## 60.3 验证
+
+实测（9 条谱线，层间距 ≈ 3.24）：
+
+| 电压模式 | ylabel | 刻度 |
+|---|---|---|
+| 关 | `Gamma_Ohm + Cascade Offset` | 8 个普通数值刻度 |
+| 开 | **`Potential (V)`** | 3 个刻度：`1.5 / 4.3 / 1.5`，位置 `0 / 13.0 / 25.9` |
+
+新增 2 条测试（`tests/test_voltage_axis.py`）：关闭时保留 Cascade 标签、
+开启时标签为 `Potential (V)` 且刻度恰为三个、中间刻度落在上下两端的中点。
+
+## 60.4 诚实边界
+
+* 山脉图与 2D 热图的"层间距"不同（前者由数据峰值自动算 `vertical_spacing`），
+  所以两个图在电压模式下的刻度**数值位置**不同，但**标签**一致（1.5 / 4.3 / 1.5）——
+  这是设计使然（一个按行、一个按层间距换算）；
+* 边沿偏移 `上边沿标签下移 / 下边沿标签上移` 在山脉图里按"序号"解释后乘以层间距，
+  所以同样的输入值在两种图里视觉位移比例不同。
