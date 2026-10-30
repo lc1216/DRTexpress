@@ -3966,119 +3966,62 @@ if v_enabled and valid_files_count >= 2:
 
 ---
 
-# 61. 新渲染风格：3D Relief（立体阴影面）—— 四次返工后的结论
+# 61. 新渲染风格：3D Relief（立体阴影面）
 
-## 61.1 需求演进（每一步都是用户当场纠正的）
+## 61.1 我们最后做对了什么（用户逐轮纠正的过程）
 
 | 回合 | 我的做法 | 用户反馈 |
 |---|---|---|
 | 1 | 真三维 `plot_surface`（没清画布） | 图坏了（3D 轴与 2D 轴叠加） |
-| 2 | 改成 `pcolormesh(shading='gouraud')` | **与 2D Map 重复**，不符合参考图 |
-| 3 | 又做回 3D 曲面（隐藏面板） | **没有边框**，而且**不希望三维拖动** |
-| 4 | **二维坐标 + 山体阴影** | —— 边框恢复、不可拖动、有光影 |
+| 2 | 改成 `pcolormesh(shading='gouraud')` | **与 2D Map 重复** |
+| 3 | 又做回 3D 曲面（隐藏面板） | **没有边框**、**不想三维拖动** |
+| 4 | 二维轴 + `shade_rgb` 山体阴影 | 还不够近 —— 我错把"改山脉图"当成了目标 |
+| 5 | 在山脉图上做"彩色带" | 用户澄清：**要改的是新加的那个类型**，不是山脉图 |
+| 6 | **曲面着色、曲线下方不填充** | —— 本轮 |
 
-关键认知：参考图的三块面板**边框都是正矩形**、刻度在左/下 —— 它压根不是三维轴，
-而是"二维坐标框 + 内部带光影的强度场"。我前几轮把"立体感"误读成了"3D 坐标系统"。
-
-## 61.2 最终实现（`3D Relief (立体阴影面)`）
+## 61.2 最终实现：把"曲面"按曲线几何着色，且低强度留白
 
 ```python
-norm = Normalize(vmin=limits.vmin, vmax=limits.vmax)
-rgb = np.asarray(limits.cmap(norm(z_matrix)))[:, :, :3]     # 先按色标上色
-shaded = LightSource(azdeg=315, altdeg=42).shade_rgb(
-    rgb, z_matrix, vert_exag=12.0, blend_mode='overlay')    # 再叠光影
-self.ax.imshow(shaded, origin='lower', aspect='auto',
-               extent=[log10τ_min, log10τ_max, -0.5, n-0.5],
-               interpolation='bilinear')
+x_mesh, _, z_matrix = build_common_grid(all_data, x_col)     # 每行一条谱
+rows = np.arange(n_rows)
+vertical_spacing = np.nanmax(z_matrix) * 0.12
+Y_mesh = rows[:, None] * vertical_spacing + z_matrix          # 曲面几何 = 基线 + γ
+masked = np.ma.masked_less(z_matrix, limits.vmin + 0.12 * span)   # 低强度不画
+ax.pcolormesh(x_mesh, Y_mesh, masked, shading='gouraud', cmap=..., vmin, vmax)
 ```
 
-* **普通二维轴**：可拖动的是窗口/缩放，不存在 3D 旋转；四边 spine 全保留 → **有边框**；
-* `shade_rgb` 保留原配色，只调制亮度 → 色标语义不变；
-* `vert_exag=12` 是必需的：默认 1.0 在这类平滑数据上几乎看不出光影（踩过两次）；
-* 横轴取 `log10(τ)`（十年刻度，最多 4 个标签防止拥挤）；
-* 继承配色（自定义渐变/反转/越界色/手动范围）与颜色条设置（双击可调）；
-* 电压纵轴同样生效：`1.5 / 4.3 / 1.5` 折叠刻度。
+要点：
 
-## 61.3 两个必须记住的坑
+* **Y 取"基线 + γ"** → 曲面**穿过每一条曲线**（这就是"把曲线连成曲面"）；
+* **不给"基线→曲线"做填充** → 曲线下方是白的（对比山脉图的 `fill_between`）；
+* **低强度单元被掩码**（< 12% 量程）→ 更白的留白、峰与峰之间不连成实心板；
+* 普通二维轴、四边 spine 保留 → **有边框、不可拖动**；
+* 对数 τ 轴正常；`aspect='auto'` 防止被等比例压成细条（x 跨多个数量级）；
+* 颜色条共用 `apply_colorbar_style`，双击可调；电压模式仍贴 `1.5 / 4.3 / 1.5`。
 
-### 坑 1：等比例坐标把画框压成细条
+**山脉图（Ridge Plot）已恢复原样**（`fill_between` + 黑色描边 + `Gamma_Ohm + Cascade Offset`
+纵轴）—— 用户明确那个不是要改的对象。
 
-`_apply_scientific_grid` 在"等比例"勾选且两条轴都是 linear 时会 `set_aspect('equal')`。
-本风格横轴跨 8 个 decade、纵轴跨几十行 → 画框被压成 **18.5% 宽**的细条，
-刻度标签全挤重叠。修法：该分支显式 `set_aspect('auto')`。
-
-（2D Map 没这个问题，因为它的横轴是 log 尺度，等比例分支直接跳过了。）
-
-### 坑 2：手动 X 范围在 log10 坐标上被二次换算
-
-`apply_axis_limits` 会把"手动 X 范围（勾了 log10 输入）"换算成实际 τ 值（10**x），
-而本风格的横轴坐标本身已经是 log10(τ) → 范围被错误地设成 1e-4~1e2（数值），
-刻度挤在左端。修法：分支末尾按 log10 语义重新 `set_xlim`。
-
-## 61.4 验证
+## 61.3 验证
 
 `tests/test_surface_style.py` **6 项**：
 
-* 风格目录有 `3D Relief`，旧的 `Smooth Map` / `3D Surface` 均已移除；
-* **是普通二维轴**（`ax.name != '3d'`）且**四条 spine 都可见**；
-* 画出**一张 RGB 图像**，且亮度 `max-min > 0.01`（证明确实有光影，不是纯色块）；
-* **等比例不会压扁画框**（`get_aspect() == 'auto'`，宽度 > 0.5）；
-* 颜色条标签为 `Gamma_Ohm`、电压模式刻度为 `1.5 / 4.3 / 1.5`；
-* 与 2D Map 可区分：那边是 `QuadContourSet`、`ax.images` 为空。
+* 风格目录有 `3D Relief`，旧的 `Smooth Map` / `3D Surface` 已移除；
+* **普通二维轴**（`ax.name != '3d'`）且**四条 spine 都可见**；
+* **只给曲面着色**：`collections[0]` 是 `QuadMesh`，且数据**存在被掩码的单元**
+  （`0 < 遮挡比例 < 98%`）—— 这条直接对应"下方不填充、低强度留白"；
+* **等比例不会压扁画框**（`get_aspect() == 'auto'`，宽度 > 0.4）；
+* 颜色条标签 `Gamma_Ohm`、电压模式刻度 `1.5 / 4.3 / 1.5`；
+* 与 2D Map 可区分：那边是 `QuadContourSet`、无掩码。
 
-## 61.5 诚实边界
+`tests/test_voltage_axis.py` 里山脉图相关的两项仍按**原样**通过
+（`Cascade Offset` 标签 + 电压折叠刻度）。
 
-* 光影强度（`vert_exag=12`）是固定值，没有做界面滑条 ——
-  不同数据的最优强度不同，需要的话可以加；
-* `shade_rgb` 对**已经很尖锐**的峰会有轻微过曝（peak 顶部偏亮），
-  这是山体阴影的固有表现，不是配色错误；
+## 61.4 诚实边界
+
+* 掩码阈值 12% 固定：太低会让曲面在平段铺满（看起来像色板），太高会切断裙边；
+* gouraud 插值 + 逐单元掩码会让边缘略显锯齿（参考图更平滑）；
 * 该风格只在 DRT 结果视图提供。
-
-## 61.6 追加：山脉图（Ridge Plot）改成"把曲线连成连续场"
-
-用户对照两张图给出判断：
-
-> 右图是从左图得来，只是将曲线连成曲面，你觉得这个判断是不是正确的，如果是，请按将曲线连成曲面方案修改。
-
-**判断正确。** 左图（我们的 Ridge Plot）与右图（参考图）是同一份数据
-`z = γ(τ, 第几条谱)`，差别只在**呈现方式**：左图画成一条条独立曲线 + 黑色描边，
-右图把它们连成一张连续场，因此出现"峰间留白 + 波浪形边界 + 连续渐变"。
-
-### 试过但不合适的做法
-
-1. **`pcolormesh(X, 基线+γ, γ)`**：曲面确实穿过每条曲线，但每一行都把"基线→峰顶"
-   整段填实，结果是一块实心板，峰间不留白 —— 与参考图不符。
-2. 保留黑描边、只把填充连起来：仍能看到一条条曲线，观感没变。
-
-### 最终做法：带阈值的等值填色
-
-```python
-floor = limits.vmin + 0.20 * (limits.vmax - limits.vmin)   # 低于 20% 视为背景
-levels = np.linspace(floor, limits.vmax, 80)
-rows = np.arange(n_rows)
-X_mesh, Y_mesh = np.meshgrid(x_mesh, rows)
-ax.contourf(X_mesh, Y_mesh, z_matrix, levels=levels, cmap=..., extend='neither')
-```
-
-* 只在**强度高于阈值**处着色 → 峰与峰之间、低强度行自然留白（参考图的白色区域就是这些）；
-* 纵轴改为**行号**（`Chronological Step Index`），不再是"γ + 层偏移"，
-  因为这张图不再叠曲线；电压模式下仍贴 `1.5 / 4.3 / 1.5` 折叠刻度；
-* 不再画黑色描边，也不再有单独的 `fill_between`/`plot`（`collections` 从 25 个降到 1 个）；
-* 颜色条与其它风格共用 `apply_colorbar_style`，双击仍可调。
-
-### 验证
-
-* 实际渲染：`collections == 1`、类型 `QuadContourSet`、纵轴标签为 `Step Index`、
-  峰间与顶部留白；
-* `tests/test_voltage_axis.py` 里"无电压时应显示 Cascade Offset"已同步改为 `Step Index`
-  （语义变了：这张图不再是叠曲线）；其余 19 项仍通过。
-
-### 诚实边界
-
-* 阈值固定为 20%：太低会让整片区域着色（看起来像 2D Map），太高会把真峰的裙边切掉。
-  若你的数据动态范围特别大，可以把它做成控件（本轮没做）；
-* 该图与 2D Map 的区别现在只剩"是否留白 + 纵轴含义"，视觉上会比以前更接近 ——
-  这是这条需求本身的必然结果（都是 z(τ, index) 的场图）。
 
 *立体阴影面报告完。*
 

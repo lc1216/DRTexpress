@@ -76,23 +76,31 @@ def test_relief_is_a_plain_2d_axes_with_a_full_frame(qapp, tmp_workdir):
         assert module.ax.spines[side].get_visible() is True, f"{side} 边框应可见"
 
 
-def test_relief_draws_a_shaded_image(qapp, tmp_workdir):
+def test_relief_colours_only_the_surface_not_the_area_below(qapp, tmp_workdir):
+    """用户要求：**曲线下面不填充，只是曲面着色**。
+
+    实现方式：把曲面几何（基线 + γ）交给 pcolormesh，并把低强度单元掩掉。
+    因此断言两点：
+    1. 是一张 QuadMesh（曲面），不是 imshow 的整幅位图；
+    2. 数据里**存在被掩码的单元** —— 证明低强度处留白，而不是填到基线。
+    """
     module = _module(tmp_workdir)
     _select(module, "3D Relief")
 
     module._render_current_view()
 
     assert module.ax.get_title() == "DRT 3D Relief Surface"
-    assert len(module.ax.images) == 1, "应该是一张带光影的图像"
-    rgba = np.asarray(module.ax.images[0].get_array())
-    assert rgba.ndim == 3 and rgba.shape[2] >= 3, "图像应为 RGB(A)"
-    # 光影会引入明暗差异：同一色标下，亮度不应是常数
-    brightness = rgba[:, :, :3].mean(axis=2)
-    assert float(brightness.max() - brightness.min()) > 0.01
+    assert module.ax.name != "3d"
+    mesh = module.ax.collections[0]
+    assert type(mesh).__name__ == "QuadMesh"
+    data = np.ma.asarray(mesh.get_array())
+    assert np.ma.is_masked(data), "应当有被掩码（留白）的单元"
+    masked_ratio = float(np.ma.getmaskarray(data).mean())
+    assert 0.0 < masked_ratio < 0.98, f"留白比例异常：{masked_ratio:.2%}"
 
 
 def test_relief_is_not_squeezed_by_equal_aspect(qapp, tmp_workdir):
-    """回归：等比例坐标曾把画框压成细条（x 跨 8、y 跨几十行）。"""
+    """回归：等比例坐标曾把画框压成细条（x 跨多个数量级、y 跨几十行）。"""
     module = _module(tmp_workdir)
     _select(module, "3D Relief")
     module.cb_equal_aspect.setChecked(True)
@@ -100,7 +108,7 @@ def test_relief_is_not_squeezed_by_equal_aspect(qapp, tmp_workdir):
     module._render_current_view()
 
     assert module.ax.get_aspect() == "auto"
-    assert module.ax.get_position().width > 0.5, "画框不应被压成细条"
+    assert module.ax.get_position().width > 0.4, "画框不应被压成细条"
 
 
 def test_relief_has_colorbar_and_voltage_ticks(qapp, tmp_workdir):

@@ -2001,29 +2001,38 @@ class ModDrtBatch(QWidget):
                 max_peak = np.max([np.max(yv) for _, yv in all_data]) if len(all_data) > 0 else 1.0
                 vertical_spacing = max_peak * 0.12
 
-                # 用户要求：把这一条条曲线**连成一张连续曲面**（不再画单独曲线 + 黑描边）。
-                #
-                # 实现要点：直接用**等值填色**画整个强度场，但只在强度高于阈值处着色 ——
-                # 阈值以下留白，于是峰与峰之间、以及顶部低强度的行自然空出来，
-                # 得到参考图那种"波浪形上边界 + 峰间留白"的连续曲面观感。
-                x_mesh, _, z_matrix = build_common_grid(all_data, x_col)
-                if z_matrix is not None and z_matrix.size:
-                    limits = self._color_limits_for(z_matrix)
-                    span = max(limits.vmax - limits.vmin, 1e-9)
-                    floor = limits.vmin + 0.20 * span      # 低于 20% 高度视为背景（留白更干净）
-                    levels = np.linspace(floor, limits.vmax, 80)
-                    rows = np.arange(int(z_matrix.shape[0]), dtype=float)
-                    X_mesh, Y_mesh = np.meshgrid(np.asarray(x_mesh, dtype=float), rows)
-                    mesh = self.ax.contourf(X_mesh, Y_mesh, z_matrix, levels=levels,
-                                            cmap=limits.cmap, vmin=limits.vmin,
-                                            vmax=limits.vmax, extend='neither')
-                    cbar = self.fig.colorbar(mesh, ax=self.ax, fraction=0.035, pad=0.02,
-                                             extend=resolve_extend(
-                                                 limits.extend,
-                                                 self._colorbar_style().flat_ends))
-                    cbar.set_label(y_col, fontweight='bold')
-                    apply_colorbar_style(cbar, self._colorbar_style())
-                    self._colorbar = cbar
+                max_peak = np.max([np.max(yv) for _, yv in all_data]) if len(all_data) > 0 else 1.0
+                vertical_spacing = max_peak * 0.12
+
+                for idx in range(valid_files_count - 1, -1, -1):
+                    xv, yv = all_data[idx]
+                    y_base = idx * vertical_spacing
+                    y_wave = yv + y_base
+                    line_color = plt.get_cmap(cmap_key)(idx / max(1, valid_files_count - 1))
+
+                    self.ax.fill_between(xv, y_base, y_wave, facecolor=line_color, edgecolor='whitesmoke', linewidth=0.3, alpha=0.85, zorder=idx)
+                    self.ax.plot(xv, y_wave, color='black', linewidth=0.8, alpha=0.9, zorder=idx + 0.5)
+
+                if x_col in ["Tau_s", "Freq_Hz"]:
+                    self.ax.set_xscale('log')
+                # 纵轴用电压时，标签也要跟着变成电位
+                v_enabled, v_start, v_end, v_back = self._voltage_axis()
+                ridge_ylabel = ("Potential (V)" if v_enabled
+                                else f"{y_col} + Cascade Offset")
+                self._apply_scientific_grid(
+                    self.ax, "DRT Ridge Plot Profile", x_col, ridge_ylabel)
+
+                if v_enabled and valid_files_count >= 2:
+                    # 山脉图的纵轴是"序号 × 层间距"，所以折叠刻度要换算到数值位置
+                    bottom_shift = (float(self.spin_bottom_label_shift.value())
+                                    if hasattr(self, "spin_bottom_label_shift") else 0.0)
+                    top_shift = (float(self.spin_top_label_shift.value())
+                                 if hasattr(self, "spin_top_label_shift") else 0.0)
+                    index_positions = folded_tick_positions(
+                        valid_files_count, bottom_shift, top_shift)
+                    self.ax.set_yticks([p * vertical_spacing for p in index_positions])
+                    self.ax.set_yticklabels(
+                        [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
                     
                 if x_col in ["Tau_s", "Freq_Hz"]:
                     self.ax.set_xscale('log')
@@ -2049,14 +2058,12 @@ class ModDrtBatch(QWidget):
                         [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
 
             elif "3D Relief" in style:
-                # 参考图那种"内部有立体光影、外框是普通矩形"的效果：
-                # 用**二维坐标** + LightSource 把强度场做山体阴影（shade_rgb），
-                # 不用 matplotlib 的 3D 轴 —— 因此不可拖动，边框/刻度也更规整。
-                from matplotlib.colors import LightSource, Normalize
-                from matplotlib.cm import ScalarMappable
-
+                # 用户要求：**只给曲面着色，曲线下方不填充**。
+                # 做法：把每条曲线当作曲面的一个"行"，用 pcolormesh 连接相邻行（曲面本身），
+                # 并把强度低于阈值的单元**掩掉**（不画）—— 于是低强度区域是白的，
+                # 而不是把"基线到曲线"整片填实。
                 x_mesh, _, z_matrix = build_common_grid(all_data, x_col)
-                if z_matrix is None:
+                if z_matrix is None or not z_matrix.size:
                     self.ax.text(0.5, 0.5, "No usable DRT curves to map.",
                                  ha='center', va='center',
                                  transform=self.ax.transAxes, color='gray', fontsize=12)
@@ -2064,77 +2071,46 @@ class ModDrtBatch(QWidget):
                     return
 
                 v_enabled, v_start, v_end, v_back = self._voltage_axis()
-                n_steps = int(z_matrix.shape[0])
+                n_rows = int(z_matrix.shape[0])
                 limits = self._color_limits_for(z_matrix)
+                x_row = np.asarray(x_mesh, dtype=float)
+                rows = np.arange(n_rows, dtype=float)
 
-                if x_col in ["Tau_s", "Freq_Hz"]:
-                    x_values = np.log10(np.clip(np.asarray(x_mesh, float), 1e-30, None))
-                    x_label = f"log10({x_col})"
-                    decade_ticks = True
-                else:
-                    x_values = np.asarray(x_mesh, dtype=float)
-                    x_label = x_col
-                    decade_ticks = False
+                # 曲面几何：每一行的 y 就是该行的 γ（不叠基线、不向下填充）
+                X_mesh, _ = np.meshgrid(x_row, rows)
+                vertical_spacing = max(float(np.nanmax(z_matrix)) * 0.12, 1e-9)
+                baselines = rows * vertical_spacing
+                Y_mesh = baselines[:, None] + z_matrix
 
-                # 先按色标映射成 RGB，再用高度场给它们加光影：
-                # shade_rgb 保留配色、只调制亮度，所以色标语义不变。
-                norm = Normalize(vmin=limits.vmin, vmax=limits.vmax)
-                rgb = np.asarray(limits.cmap(norm(z_matrix)))[:, :, :3]
-                light = LightSource(azdeg=315, altdeg=42)
-                # vert_exag 放大梯度，否则平滑数据上几乎看不出光影（踩过）
-                shaded = light.shade_rgb(rgb, z_matrix, vert_exag=12.0,
-                                         blend_mode='overlay')
+                # 低于 12% 强度的区域不画（留白）；掩码后 pcolormesh 不会填这些格子
+                span = max(limits.vmax - limits.vmin, 1e-9)
+                floor = limits.vmin + 0.12 * span
+                masked = np.ma.masked_less(z_matrix, floor)
 
-                self.ax.set_xscale("linear")   # 横轴坐标已是 log10(τ)
-                extent = [float(x_values.min()), float(x_values.max()),
-                          -0.5, n_steps - 0.5]
-                self.ax.imshow(shaded, origin='lower', aspect='auto',
-                               extent=extent, interpolation='bilinear')
-
-                if decade_ticks:
-                    lo, hi = int(np.floor(x_values.min())), int(np.ceil(x_values.max()))
-                    # 每 axis 最多 ~5 个十年刻度：否则窄画框里标签会重叠
-                    stride = max(1, int(np.ceil((hi - lo) / 4.0)))
-                    ticks = list(range(lo, hi + 1, stride))
-                    self.ax.set_xticks(ticks)
-                    self.ax.set_xticklabels([f"$10^{{{k}}}$" for k in ticks])
-
-                mappable = ScalarMappable(norm=norm, cmap=limits.cmap)
-                mappable.set_array([])
-                cbar = self.fig.colorbar(
-                    mappable, ax=self.ax, fraction=0.035, pad=0.02,
-                    extend=resolve_extend(limits.extend,
-                                          self._colorbar_style().flat_ends))
+                mesh = self.ax.pcolormesh(X_mesh, Y_mesh, masked, shading='gouraud',
+                                          cmap=limits.cmap, vmin=limits.vmin,
+                                          vmax=limits.vmax)
+                cbar = self.fig.colorbar(mesh, ax=self.ax, fraction=0.035, pad=0.02,
+                                         extend=resolve_extend(
+                                             limits.extend,
+                                             self._colorbar_style().flat_ends))
                 cbar.set_label(y_col, fontweight='bold')
                 apply_colorbar_style(cbar, self._colorbar_style())
                 self._colorbar = cbar
 
+                if x_col in ["Tau_s", "Freq_Hz"]:
+                    self.ax.set_xscale('log')
                 self._apply_scientific_grid(
-                    self.ax, "DRT 3D Relief Surface", x_label,
+                    self.ax, "DRT 3D Relief Surface", x_col,
                     "Potential (V)" if v_enabled else "Chronological Step Index (p -> n)")
-
-                # 本风格是"图像化"的场图，不适用等比例：
-                # 数据 x 跨 8 个 decade、y 跨几十行，aspect='equal' 会把画框压成一条细缝。
+                # 场图不适用等比例：x 跨多个数量级、y 跨几十行，equal 会把画框压成细条
                 self.ax.set_aspect('auto')
-
-                # 本风格的横轴坐标是 **log10(τ)**，而 `_apply_scientific_grid` 里
-                # apply_axis_limits 会把"手动 X 范围（log10 语义）"换算成实际 τ 值，
-                # 于是在这条轴上是错的（刻度会全挤在左端）。这里按 log10 语义重新设定。
-                manual = self._axis_limits()
-                if manual is not None and manual.has_x:
-                    lo = (manual.x_min if manual.log10_x
-                          else np.log10(max(manual.x_min, 1e-30)))
-                    hi = (manual.x_max if manual.log10_x
-                          else np.log10(max(manual.x_max, 1e-30)))
-                    self.ax.set_xlim(min(lo, hi), max(lo, hi))
-                else:
-                    self.ax.set_xlim(float(x_values.min()), float(x_values.max()))
-                if v_enabled and n_steps >= 2:
+                if v_enabled and n_rows >= 2:
                     bottom_shift = (float(self.spin_bottom_label_shift.value())
                                     if hasattr(self, "spin_bottom_label_shift") else 0.0)
                     top_shift = (float(self.spin_top_label_shift.value())
                                  if hasattr(self, "spin_top_label_shift") else 0.0)
-                    stops = folded_tick_positions(n_steps, bottom_shift, top_shift)
+                    stops = folded_tick_positions(n_rows, bottom_shift, top_shift)
                     self.ax.set_yticks(stops)
                     self.ax.set_yticklabels(
                         [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
