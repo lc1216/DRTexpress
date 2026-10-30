@@ -3963,3 +3963,61 @@ if v_enabled and valid_files_count >= 2:
   这是设计使然（一个按行、一个按层间距换算）；
 * 边沿偏移 `上边沿标签下移 / 下边沿标签上移` 在山脉图里按"序号"解释后乘以层间距，
   所以同样的输入值在两种图里视觉位移比例不同。
+
+---
+
+# 61. 新渲染风格：平滑色彩面（Smooth Map）
+
+## 61.1 需求
+
+用户给了一张参考图（时间–角度–强度的**连续渐变色彩面**，没有分层色带），
+要求在 Render Style 里增加这种风格。
+
+## 61.2 先说走过的弯路：我一开始做成了真三维曲面
+
+第一版按字面理解成 `plot_surface` 的三维曲面，结果：
+
+* 与分支开头已经建好的 2D 轴**叠在一起**（3D 轴是另建的，画布没清）；
+* `_apply_scientific_grid` 的 3D 分支会用 `Ratio(H:W)` 覆盖 `set_box_aspect`，
+  视角/比例怎么调都被重置；
+* 出来的图是"扁蓝板 + 灰面板"，与参考图**完全不像**。
+
+关键判断：参考图里三块面板的**边框都是正的矩形**、刻度在左/下，
+所谓"上边缘翘起"只是数据边界（顶行不满），不是三维透视。
+所以正确的实现是**二维连续插值色场**，不是 3D。
+
+## 61.3 最终实现
+
+新增风格 **`Smooth Map (平滑色彩面)`**（DRT 视图）：
+
+```python
+x_mesh, _, z_matrix = build_common_grid(all_data, x_col)
+X_mesh, Y_mesh = np.meshgrid(x_mesh, np.arange(n_steps))
+limits = self._color_limits_for(z_matrix)
+mesh = self.ax.pcolormesh(X_mesh, Y_mesh, z_matrix, shading='gouraud',
+                          cmap=limits.cmap, vmin=limits.vmin, vmax=limits.vmax)
+```
+
+* `shading='gouraud'` 在顶点间插值 → **连续渐变**，没有 contourf 的分层色带；
+* 走 `_color_limits_for` → 自动继承"自定义渐变 / 反转 / 越界色 / 手动范围"；
+* 颜色条同样用 `apply_colorbar_style` 并记到 `self._colorbar`，所以**双击颜色条**照样能调；
+* 电压模式同样支持：`Potential (V)` + `1.5 / 4.3 / 1.5` 折叠刻度；
+* 对数 τ 轴正常（pcolormesh 天然支持对数横轴，不像 imshow 需要 extent 换算）。
+
+## 61.4 验证
+
+`tests/test_smooth_map.py` **4 项**：
+
+* 风格列表里有 `Smooth Map`；
+* 渲染后标题为 `DRT Smooth Surface Map`、`collections[0]` 是 `QuadMesh`、
+  有颜色条；
+* 手动色标范围 0~20 真的生效（`colorbar.vmin/vmax`）；
+* 电压模式下纵轴标签变 `Potential (V)`、刻度恰为 `1.5 / 4.3 / 1.5`。
+
+出图核对：色场连续、无分层色带，与参考图的柔和渐变一致。
+
+## 61.5 诚实边界
+
+* `gouraud` 只在**单元格内部**插值，所以网格稀疏时仍会看到折线感；
+  想要更"水彩"的效果需要先对 `z_matrix` 做平滑（例如高斯滤波），本轮没做；
+* 该风格只在 DRT 结果视图提供（EIS 叠加视图没有对应语义）。

@@ -967,7 +967,9 @@ class ModDrtBatch(QWidget):
                                             "Nyquist Overlay (序列彩色叠加)",
                                             "3D Waterfall Point-Line (三维瀑布点线)"])
         else:
-            self.dd_render_style.addItems(["Plane Curve (平面曲线)", "2D Map (二维图)", "Ridge Plot (山脉图)"])
+            self.dd_render_style.addItems(["Plane Curve (平面曲线)", "2D Map (二维图)",
+                                            "Ridge Plot (山脉图)",
+                                            "Smooth Map (平滑色彩面)"])
         self.dd_render_style.blockSignals(False)
         self._render_current_view()
 
@@ -2025,7 +2027,53 @@ class ModDrtBatch(QWidget):
                     self.ax.set_yticks([p * vertical_spacing for p in index_positions])
                     self.ax.set_yticklabels(
                         [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
-                
+
+            elif "Smooth Map" in style:
+                # 参考图那种"平滑色彩面"：x=τ、y=序号（或电位）、颜色=γ，
+                # 用 pcolormesh 的 gouraud 插值得到连续渐变（不是真三维曲面）。
+                # 注意：z_matrix / x_mesh 只在 2D Map 分支里算过，这里必须自己建一份。
+                x_mesh, _, z_matrix = build_common_grid(all_data, x_col)
+                if z_matrix is None:
+                    self.ax.text(0.5, 0.5, "No usable DRT curves to map.",
+                                 ha='center', va='center',
+                                 transform=self.ax.transAxes, color='gray', fontsize=12)
+                    self._apply_scientific_grid(
+                        self.ax, "DRT Smooth Surface", x_col,
+                        "Chronological Step Index (p -> n)")
+                    return
+
+                v_enabled, v_start, v_end, v_back = self._voltage_axis()
+                n_steps = int(z_matrix.shape[0])
+                X_mesh, Y_mesh = np.meshgrid(x_mesh, np.arange(n_steps))
+
+                limits = self._color_limits_for(z_matrix)
+                mesh = self.ax.pcolormesh(
+                    X_mesh, Y_mesh, z_matrix, shading='gouraud',
+                    cmap=limits.cmap, vmin=limits.vmin, vmax=limits.vmax)
+                cbar = self.fig.colorbar(mesh, ax=self.ax, fraction=0.035, pad=0.02,
+                                         extend=resolve_extend(
+                                             limits.extend,
+                                             self._colorbar_style().flat_ends))
+                cbar.set_label(y_col, fontweight='bold')
+                apply_colorbar_style(cbar, self._colorbar_style())
+                self._colorbar = cbar
+
+                if x_col in ["Tau_s", "Freq_Hz"]:
+                    self.ax.set_xscale('log')
+                self._apply_scientific_grid(
+                    self.ax, "DRT Smooth Surface Map", x_col,
+                    "Potential (V)" if v_enabled else "Chronological Step Index (p -> n)")
+                if v_enabled and n_steps >= 2:
+                    bottom_shift = (float(self.spin_bottom_label_shift.value())
+                                    if hasattr(self, "spin_bottom_label_shift") else 0.0)
+                    top_shift = (float(self.spin_top_label_shift.value())
+                                 if hasattr(self, "spin_top_label_shift") else 0.0)
+                    stops = folded_tick_positions(n_steps, bottom_shift, top_shift)
+                    self.ax.set_yticks(stops)
+                    self.ax.set_yticklabels(
+                        [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
+                self.log_ready.emit(f"ℹ️ 平滑色彩面 {limits.describe()}")
+
             self.canvas.draw()
 
     def _verify_project(self):
