@@ -1999,36 +1999,52 @@ class ModDrtBatch(QWidget):
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)
                 
                 max_peak = np.max([np.max(yv) for _, yv in all_data]) if len(all_data) > 0 else 1.0
-                vertical_spacing = max_peak * 0.12  
-                
-                for idx in range(valid_files_count - 1, -1, -1):
-                    xv, yv = all_data[idx]
-                    y_base = idx * vertical_spacing
-                    y_wave = yv + y_base
-                    line_color = plt.get_cmap(cmap_key)(idx / max(1, valid_files_count - 1))
-                    
-                    self.ax.fill_between(xv, y_base, y_wave, facecolor=line_color, edgecolor='whitesmoke', linewidth=0.3, alpha=0.85, zorder=idx)
-                    self.ax.plot(xv, y_wave, color='black', linewidth=0.8, alpha=0.9, zorder=idx + 0.5)
+                vertical_spacing = max_peak * 0.12
+
+                # 用户要求：把这一条条曲线**连成一张连续曲面**（不再画单独曲线 + 黑描边）。
+                #
+                # 实现要点：直接用**等值填色**画整个强度场，但只在强度高于阈值处着色 ——
+                # 阈值以下留白，于是峰与峰之间、以及顶部低强度的行自然空出来，
+                # 得到参考图那种"波浪形上边界 + 峰间留白"的连续曲面观感。
+                x_mesh, _, z_matrix = build_common_grid(all_data, x_col)
+                if z_matrix is not None and z_matrix.size:
+                    limits = self._color_limits_for(z_matrix)
+                    span = max(limits.vmax - limits.vmin, 1e-9)
+                    floor = limits.vmin + 0.20 * span      # 低于 20% 高度视为背景（留白更干净）
+                    levels = np.linspace(floor, limits.vmax, 80)
+                    rows = np.arange(int(z_matrix.shape[0]), dtype=float)
+                    X_mesh, Y_mesh = np.meshgrid(np.asarray(x_mesh, dtype=float), rows)
+                    mesh = self.ax.contourf(X_mesh, Y_mesh, z_matrix, levels=levels,
+                                            cmap=limits.cmap, vmin=limits.vmin,
+                                            vmax=limits.vmax, extend='neither')
+                    cbar = self.fig.colorbar(mesh, ax=self.ax, fraction=0.035, pad=0.02,
+                                             extend=resolve_extend(
+                                                 limits.extend,
+                                                 self._colorbar_style().flat_ends))
+                    cbar.set_label(y_col, fontweight='bold')
+                    apply_colorbar_style(cbar, self._colorbar_style())
+                    self._colorbar = cbar
                     
                 if x_col in ["Tau_s", "Freq_Hz"]:
                     self.ax.set_xscale('log')
                 # 纵轴用电压时，标签也要跟着变成电位（之前只有 2D 热图接了这套，
                 # 山脉图仍显示 "Gamma_Ohm + Cascade Offset"，用户报告过）
                 v_enabled, v_start, v_end, v_back = self._voltage_axis()
+                # 这张图现在画的是**连续场**（行号 × τ），不再是"γ + 层偏移"的叠曲线，
+                # 所以纵轴标签与刻度都按行号来（电压模式下贴折叠刻度标签）。
+                v_enabled, v_start, v_end, v_back = self._voltage_axis()
                 ridge_ylabel = ("Potential (V)" if v_enabled
-                                else f"{y_col} + Cascade Offset")
+                                else "Chronological Step Index (p -> n)")
                 self._apply_scientific_grid(
                     self.ax, "DRT Ridge Plot Profile", x_col, ridge_ylabel)
 
                 if v_enabled and valid_files_count >= 2:
-                    # 山脉图的纵轴是"序号 × 层间距"，所以折叠刻度要换算到数值位置
                     bottom_shift = (float(self.spin_bottom_label_shift.value())
                                     if hasattr(self, "spin_bottom_label_shift") else 0.0)
                     top_shift = (float(self.spin_top_label_shift.value())
                                  if hasattr(self, "spin_top_label_shift") else 0.0)
-                    index_positions = folded_tick_positions(
-                        valid_files_count, bottom_shift, top_shift)
-                    self.ax.set_yticks([p * vertical_spacing for p in index_positions])
+                    stops = folded_tick_positions(valid_files_count, bottom_shift, top_shift)
+                    self.ax.set_yticks(stops)
                     self.ax.set_yticklabels(
                         [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
 

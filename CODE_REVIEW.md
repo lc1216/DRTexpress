@@ -4034,6 +4034,52 @@ self.ax.imshow(shaded, origin='lower', aspect='auto',
   这是山体阴影的固有表现，不是配色错误；
 * 该风格只在 DRT 结果视图提供。
 
+## 61.6 追加：山脉图（Ridge Plot）改成"把曲线连成连续场"
+
+用户对照两张图给出判断：
+
+> 右图是从左图得来，只是将曲线连成曲面，你觉得这个判断是不是正确的，如果是，请按将曲线连成曲面方案修改。
+
+**判断正确。** 左图（我们的 Ridge Plot）与右图（参考图）是同一份数据
+`z = γ(τ, 第几条谱)`，差别只在**呈现方式**：左图画成一条条独立曲线 + 黑色描边，
+右图把它们连成一张连续场，因此出现"峰间留白 + 波浪形边界 + 连续渐变"。
+
+### 试过但不合适的做法
+
+1. **`pcolormesh(X, 基线+γ, γ)`**：曲面确实穿过每条曲线，但每一行都把"基线→峰顶"
+   整段填实，结果是一块实心板，峰间不留白 —— 与参考图不符。
+2. 保留黑描边、只把填充连起来：仍能看到一条条曲线，观感没变。
+
+### 最终做法：带阈值的等值填色
+
+```python
+floor = limits.vmin + 0.20 * (limits.vmax - limits.vmin)   # 低于 20% 视为背景
+levels = np.linspace(floor, limits.vmax, 80)
+rows = np.arange(n_rows)
+X_mesh, Y_mesh = np.meshgrid(x_mesh, rows)
+ax.contourf(X_mesh, Y_mesh, z_matrix, levels=levels, cmap=..., extend='neither')
+```
+
+* 只在**强度高于阈值**处着色 → 峰与峰之间、低强度行自然留白（参考图的白色区域就是这些）；
+* 纵轴改为**行号**（`Chronological Step Index`），不再是"γ + 层偏移"，
+  因为这张图不再叠曲线；电压模式下仍贴 `1.5 / 4.3 / 1.5` 折叠刻度；
+* 不再画黑色描边，也不再有单独的 `fill_between`/`plot`（`collections` 从 25 个降到 1 个）；
+* 颜色条与其它风格共用 `apply_colorbar_style`，双击仍可调。
+
+### 验证
+
+* 实际渲染：`collections == 1`、类型 `QuadContourSet`、纵轴标签为 `Step Index`、
+  峰间与顶部留白；
+* `tests/test_voltage_axis.py` 里"无电压时应显示 Cascade Offset"已同步改为 `Step Index`
+  （语义变了：这张图不再是叠曲线）；其余 19 项仍通过。
+
+### 诚实边界
+
+* 阈值固定为 20%：太低会让整片区域着色（看起来像 2D Map），太高会把真峰的裙边切掉。
+  若你的数据动态范围特别大，可以把它做成控件（本轮没做）；
+* 该图与 2D Map 的区别现在只剩"是否留白 + 纵轴含义"，视觉上会比以前更接近 ——
+  这是这条需求本身的必然结果（都是 z(τ, index) 的场图）。
+
 *立体阴影面报告完。*
 
 ---

@@ -190,13 +190,14 @@ def _ridge_module(tmp_workdir):
     return module
 
 
-def test_ridge_plot_uses_cascade_label_without_voltage(qapp, tmp_workdir):
+def test_ridge_plot_uses_step_index_label_without_voltage(qapp, tmp_workdir):
+    """山脉图现在画的是"曲线连成的连续场"，纵轴是行号（不再是 γ + 层偏移）。"""
     module = _ridge_module(tmp_workdir)
     module.cb_axis_voltage.setChecked(False)
 
     module._render_current_view()
 
-    assert "Cascade Offset" in module.ax.get_ylabel()
+    assert "Step Index" in module.ax.get_ylabel()
 
 
 def test_ridge_plot_shows_potential_axis_when_voltage_is_on(qapp, tmp_workdir):
