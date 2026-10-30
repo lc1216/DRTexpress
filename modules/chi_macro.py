@@ -136,9 +136,14 @@ def _split_segments(gcd_x, gcd_y):
     return [(gcd_x[index], gcd_y[index]) for index in index_sets]
 
 
-# 目标电压与实测窗口的容差（5 mV）：GCD 的第一/最后一点常常差几 mV 才到端点，
-# 若用极严的判据，正常的 Eh/El 也会被误判"不可达"（用户遇到过）。
-_UNREACHABLE_TOLERANCE_V = 0.005
+# 目标电压与实测窗口的**弛豫容差**：50 mV。
+#
+# 为什么需要它：GCD 的充/放电段在转入 EIS 之前，电位会因弛豫/内阻回落几个到几十 mV，
+# 所以实测端点几乎不可能精确等于预设的 Eh/El（真实数据里常见 10~20 mV 的差距）。
+# 这不是数据质量问题，因此不该判为"不可达"。
+# 注意：**目标电压仍严格使用预设的 Eh/El**，不会吸附到实测值；
+# 这个容差只影响"要不要拦下这次导出"的判断。
+_UNREACHABLE_TOLERANCE_V = 0.05
 
 
 def _measured_voltage_window(gcd_y) -> tuple:
@@ -148,6 +153,18 @@ def _measured_voltage_window(gcd_y) -> tuple:
     if values.size == 0:
         return 0.0, 0.0
     return float(np.min(values)), float(np.max(values))
+
+
+def _endpoint_deviation(params, gcd_y) -> tuple:
+    """预设 Eh/El 与实测窗口两端的偏差（正数 = 实测范围比预设窄多少伏）。
+
+    返回 `(dev_low, dev_high)`；用于在导出日志里提示"落在弛豫容差内"，
+    而不是把它当错误。
+    """
+    low, high = _measured_voltage_window(gcd_y)
+    preset_low = float(params.get('El', 0.0) or 0.0)
+    preset_high = float(params.get('Eh', 0.0) or 0.0)
+    return max(0.0, low - preset_low), max(0.0, preset_high - high)
 
 
 def _unreachable_targets(params, gcd_x, gcd_y) -> list:
@@ -219,7 +236,8 @@ class ModChiMacro(QWidget):
             low, high = _measured_voltage_window(gcd_y)
             problems.append(
                 f"以下目标电压在实测 GCD 数据中不可达: {shown}{more}；"
-                f"实测电位范围 {low:.3f} ~ {high:.3f} V，"
+                f"实测电位范围 {low:.3f} ~ {high:.3f} V"
+                f"（已按 {_UNREACHABLE_TOLERANCE_V * 1000:.0f} mV 弛豫容差放宽），"
                 f"请把 Eh / El 收进该范围（当前 Eh={float(params.get('Eh', 0) or 0):.3f}、"
                 f"El={float(params.get('El', 0) or 0):.3f} V）"
             )
@@ -448,6 +466,13 @@ class ModChiMacro(QWidget):
                 self.log_ready.emit("❌ " + detail.replace("\n", " "))
                 QMessageBox.critical(self, "Invalid Macro Plan", detail)
                 return
+            dev_low, dev_high = _endpoint_deviation(params, self.gcd_y)
+            if dev_low > 0 or dev_high > 0:
+                self.log_ready.emit(
+                    f"ℹ️ 预设 Eh/El 与实测端点相差 {dev_low * 1000:.0f} / "
+                    f"{dev_high * 1000:.0f} mV（弛豫），"
+                    f"在 {_UNREACHABLE_TOLERANCE_V * 1000:.0f} mV 容差内，"
+                    f"仍按预设电压生成")
             self.generate_macro(self.gcd_x, self.gcd_y, save_path, params)
             QMessageBox.information(self, "导出成功", f"CHI 宏脚本已成功保存至:\n{save_path}")
             self.log_ready.emit(f"宏脚本成功输出至: {save_path}")

@@ -179,6 +179,80 @@ def test_unreachable_message_includes_the_measured_range(qapp):
     assert "2.000" in message and "3.000" in message
 
 
+# --------------------------------------------------- 弛豫容差（用户要求放宽）
+def test_relaxation_tolerance_accepts_a_small_inset(qapp):
+    """充/放电转入 EIS 前电位会弛豫，实测端点内缩几十 mV 属正常 —— 应放行。"""
+    from modules.chi_macro import _UNREACHABLE_TOLERANCE_V
+
+    assert _UNREACHABLE_TOLERANCE_V == pytest.approx(0.05), "容差应为 50 mV"
+
+    mod = ModChiMacro()
+    params = _ready_params(mod, {"Eh": 4.0, "El": 2.0})
+    x, _ = _gcd()
+    inset = np.concatenate([
+        np.linspace(2.030, 3.970, 100),
+        np.linspace(3.970, 2.030, 100),
+    ])
+
+    problems = mod.validate_plan(params, x, inset)
+
+    assert not any("不可达" in problem for problem in problems), problems
+
+
+def test_relaxation_tolerance_still_rejects_a_large_inset(qapp):
+    mod = ModChiMacro()
+    params = _ready_params(mod, {"Eh": 4.0, "El": 2.0})
+    x, _ = _gcd()
+    inset = np.concatenate([
+        np.linspace(2.080, 3.920, 100),
+        np.linspace(3.920, 2.080, 100),
+    ])
+
+    problems = mod.validate_plan(params, x, inset)
+
+    assert any("不可达" in problem for problem in problems), problems
+
+
+def test_endpoint_deviation_reports_how_far_the_data_falls_short(qapp):
+    from modules.chi_macro import _endpoint_deviation
+
+    params = {"Eh": 4.0, "El": 2.0}
+    # 两端都比预设内缩 30 mV
+    y = np.concatenate([np.linspace(2.030, 3.970, 50), np.linspace(3.970, 2.030, 50)])
+
+    dev_low, dev_high = _endpoint_deviation(params, y)
+
+    assert dev_low == pytest.approx(0.030, abs=1e-9)
+    assert dev_high == pytest.approx(0.030, abs=1e-9)
+
+
+def test_targets_stay_exactly_at_the_preset_limits(qapp, tmp_workdir, monkeypatch,
+                                                   no_blocking_dialogs):
+    """关键语义：**目标电压严格用预设 Eh/El**，不会吸附到实测的 2.03/3.97。"""
+    import re
+
+    mod = ModChiMacro()
+    _ready_params(mod, {"Eh": 4.0, "El": 2.0})
+    # 实测端点比预设内缩 30 mV（模拟弛豫）
+    mod.gcd_x, mod.gcd_y = _gcd()
+    mod.gcd_y = np.concatenate([
+        np.linspace(2.030, 3.970, 100),
+        np.linspace(3.970, 2.030, 100),
+    ])
+    target = tmp_workdir / "preset_limits.mcr"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: (str(target), "")))
+
+    mod._export_macro()
+
+    assert target.exists(), "在弛豫容差内应当能导出"
+    text = target.read_text(encoding="utf-8")
+    eh_values = [float(v) for v in re.findall(r"^eh:\s*([\d.]+)", text, re.MULTILINE)]
+    el_values = [float(v) for v in re.findall(r"^el:\s*([\d.]+)", text, re.MULTILINE)]
+    assert max(eh_values) == pytest.approx(4.0), f"上限应严格是预设 4.0，实际 {max(eh_values)}"
+    assert min(el_values) == pytest.approx(2.0), f"下限应严格是预设 2.0，实际 {min(el_values)}"
+
+
 # ------------------------------------------------------------------ 导出行为
 def test_export_is_blocked_when_validation_fails(qapp, tmp_workdir, monkeypatch, no_blocking_dialogs):
     mod = ModChiMacro()
