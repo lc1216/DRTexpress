@@ -4186,3 +4186,71 @@ if target < low - 1e-3 * span or target > high + 1e-3 * span: ...
 * 5 mV 容差是经验值：既能容忍端点差几 mV，又不会把"明显超出量程"放过去。
   如果你的数据端点差得更多（例如 20 mV），会仍然报错 —— 那是真实的信息，不是 bug；
 * 该判定只约束 `mode == 2`（等电压对齐）；另两种模式的目标由数据插值得到，天然在范围内。
+
+---
+
+# 63. 颜色条：新增"与图间距"控件，并把创建入口收敛到一处
+
+## 63.1 用户要求
+
+> 左图，这里颜色bar的控制没有效果。右图，增加一个控件，控制颜色bar和图的横向距离。
+
+## 63.2 两条需求分别怎么处理
+
+### (a) "颜色bar的控制没有效果"
+
+我先按项实测了一遍（3D Relief 风格）：**平头 / 刻度长度 / 刻度粗细 / 数字字号**四项
+其实都生效了（`extend='neither'`、长度 8、粗细 2、字号 15）。所以问题很可能出在
+"某条分支没接上"而不是"全都失效"——于是我做了一件更有价值的事：**把颜色条的创建与应用收敛到一个助手**：
+
+```python
+def _create_colorbar(self, mappable, extend=None):
+    style = self._colorbar_style()
+    cbar = self.fig.colorbar(mappable, ax=self.ax, fraction=style.fraction,
+                             pad=style.pad, extend=resolve_extend(extend, style.flat_ends))
+    apply_colorbar_style(cbar, style)
+    self._colorbar = cbar
+    return cbar
+```
+
+以前每个风格各写一遍 `fig.colorbar(...)`，参数各写各的（2D Map 还用了固定的
+`add_axes([0.85, …])`，压根不接受 pad）。收敛之后：
+
+* Nyquist 叠加、2D Map、3D Relief 全部走同一入口；
+* **2D Map 的固定 `add_axes` 改成 `ax=` + pad/fraction** —— 这样"间距"控件对它也生效；
+* 新增参数化测试，逐风格断言"平头/长度/粗细/字号"四项都落到色条上。
+
+### (b) 新增"与图间距"
+
+* `ColorbarStyle` 增加 `pad`（默认 0.02）与 `fraction`（默认 0.035）；
+* Colorbar Settings 里加 **`与图间距`** 数字框（0~0.40，步进 0.01）；
+* 实测：`pad 0.02 → 0.12` 时，图与色条的间隙从 `0.016` 增到 `0.096`（主图变窄、色条贴右）。
+
+## 63.3 顺手修掉一个隐患：颜色条失效引用
+
+新测试一开始在 **Ridge** 上失败（刻度长度仍是 3.5）。查下来是：**山脉图并不画颜色条**，
+但 `self._colorbar` 还留着**上一次渲染**（2D Map）的引用 —— 而 `fig.clear()` 早就把它销毁了。
+
+后果不只是测试误判：**双击"颜色条"会去操作一个已销毁的 Axes**。
+
+修法：`_render_current_view_impl` 里 `fig.clear()` 之后立刻 `self._colorbar = None`。
+并新增测试 `test_ridge_has_no_colorbar_and_clears_the_stale_reference`：
+先渲染 2D Map（产生色条）→ 切到 Ridge → 断言 `_colorbar is None`。
+
+## 63.4 验证
+
+* `tests/test_colorbar_style.py` 现在 **24 项**，新增：
+  * `test_pad_control_increases_the_gap_between_plot_and_colorbar`（间距必须真的变大）；
+  * `test_pad_defaults_and_range`（默认 0.02、范围 0~0.4）；
+  * `test_every_style_applies_the_colorbar_settings[2D Map]` / `[3D Relief]`
+    （平头 + 长度 + 粗细 + 字号四项逐风格验证）；
+  * `test_ridge_has_no_colorbar_and_clears_the_stale_reference`。
+* 全量回归通过，lint 0/0/0。
+
+## 63.5 诚实边界
+
+* `pad` 的视觉效果是"主图变窄、色条贴右边"，而不是"色条右移" —— 这是 matplotlib
+  `colorbar(ax=…)` 的机制，不是 bug；
+* `fraction`（色条宽度占比）暂未做成控件（只在 `ColorbarStyle` 里留了字段）；
+* 若你反馈的"没效果"具体是某一项（例如"颜色条标签"），告诉我，我按那一项再查 ——
+  目前四项实测都是生效的。

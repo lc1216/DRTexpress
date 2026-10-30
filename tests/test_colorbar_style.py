@@ -284,3 +284,67 @@ def test_tick_font_and_label_font_are_independent(qapp, tmp_workdir):
     assert tick.label1.get_fontfamily() == [tick_font], "刻度数字用刻度字体"
     assert module._colorbar.ax.yaxis.label.get_fontfamily() == [label_font], \
         "标签用标签字体，且不跟随刻度字体"
+
+
+# ------------------------------------------------- 间距（与图的横向距离）
+def test_pad_control_increases_the_gap_between_plot_and_colorbar(qapp, tmp_workdir):
+    module = _render_map(tmp_workdir)
+    gaps = []
+    for pad in (0.02, 0.12):
+        module.spin_cbar_pad.setValue(pad)
+        module._render_current_view()
+        main = module.ax.get_position()
+        bar = module._colorbar.ax.get_position()
+        gaps.append(bar.x0 - (main.x0 + main.width))
+
+    assert gaps[1] > gaps[0] + 0.03, f"间距没有变大：{gaps}"
+
+
+def test_pad_defaults_and_range(qapp):
+    module = ModDrtBatch()
+    assert module.spin_cbar_pad.value() == pytest.approx(0.02)
+    assert module.spin_cbar_pad.minimum() == pytest.approx(0.0)
+    assert module.spin_cbar_pad.maximum() >= 0.3
+
+
+# --------------------------------- 每个带色条的风格都必须真的套用设置
+@pytest.mark.parametrize("style_keyword", ["2D Map", "3D Relief"])
+def test_every_style_applies_the_colorbar_settings(qapp, tmp_workdir, style_keyword):
+    """回归：曾经只有部分分支调用了 apply_colorbar_style / 用了旧参数。
+
+    现在统一走 `_create_colorbar`，这里逐风格验证：
+    平头、刻度长度、刻度粗细、数字字号四项都要落到色条上。
+    """
+    module = _render_map(tmp_workdir)
+    styles = [module.dd_render_style.itemText(i)
+              for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(styles) if style_keyword in text))
+    module.cb_cbar_flat.setChecked(True)
+    module.spin_cbar_tick_len.setValue(7.5)
+    module.spin_cbar_tick_width.setValue(1.9)
+    module.spin_cbar_tick_font_size.setValue(14.0)
+
+    module._render_current_view()
+
+    colorbar = module._colorbar
+    assert colorbar is not None, f"{style_keyword} 应当有颜色条"
+    assert colorbar.extend == "neither", f"{style_keyword}: 平头未生效（{colorbar.extend}）"
+    tick = colorbar.ax.yaxis.get_major_ticks()[0]
+    assert tick.tick1line.get_markersize() == pytest.approx(7.5), style_keyword
+    assert tick.tick1line.get_markeredgewidth() == pytest.approx(1.9), style_keyword
+    assert tick.label1.get_fontsize() == pytest.approx(14.0), style_keyword
+
+
+def test_ridge_has_no_colorbar_and_clears_the_stale_reference(qapp, tmp_workdir):
+    """山脉图不画颜色条；渲染后 `_colorbar` 必须是 None，不能留上一次的失效引用。"""
+    module = _render_map(tmp_workdir)          # 先渲染 2D Map，产生一个颜色条
+    assert module._colorbar is not None
+    styles = [module.dd_render_style.itemText(i)
+              for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(styles) if "Ridge" in text))
+
+    module._render_current_view()
+
+    assert module._colorbar is None, "山脉图没有颜色条，不应残留旧引用"

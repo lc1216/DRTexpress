@@ -33,11 +33,16 @@ class ColorbarStyle:
     label_family: str = "DejaVu Sans"
     label_text: Optional[str] = None     # None = 沿用调用方给的标签（如 Gamma_Ohm）
     label_visible: bool = True
+    # 颜色条与图的**横向距离**（matplotlib 的 pad）以及色条宽度占比（fraction）。
+    # 这两个是创建 colorbar 时的参数，改完必须重绘才生效。
+    pad: float = 0.02
+    fraction: float = 0.035
 
     def describe(self) -> str:
         parts = ["平头" if self.flat_ends else "尖头"]
         parts.append(f"间隔 {self.tick_step:g}" if self.tick_step > 0 else "间隔 自动")
         parts.append(f"{self.label_family} {self.label_size:g}pt")
+        parts.append(f"间距 {self.pad:g}")
         return "，".join(parts)
 
 

@@ -1372,6 +1372,16 @@ class ModDrtBatch(QWidget):
         self.spin_cbar_tick_font_size.valueChanged.connect(self._render_current_view)
         grid.addWidget(self.spin_cbar_tick_font_size, 3, 1)
 
+        grid.addWidget(QLabel("与图间距"), 4, 0)
+        self.spin_cbar_pad = QDoubleSpinBox()
+        self.spin_cbar_pad.setRange(0.0, 0.40)
+        self.spin_cbar_pad.setDecimals(2)
+        self.spin_cbar_pad.setSingleStep(0.01)
+        self.spin_cbar_pad.setValue(0.02)
+        self.spin_cbar_pad.setMaximumWidth(110)
+        self.spin_cbar_pad.setToolTip("颜色条与主图之间的横向距离（改完会重绘）")
+        self.spin_cbar_pad.valueChanged.connect(self._render_current_view)
+        grid.addWidget(self.spin_cbar_pad, 4, 1)
         grid.addWidget(QLabel("刻度数字字体"), 3, 2)
         self.dd_cbar_font = QComboBox()
         for family in available_font_families():
@@ -1385,9 +1395,9 @@ class ModDrtBatch(QWidget):
         self.btn_cbar_label = QPushButton("🏷️ 颜色条标签…")
         self.btn_cbar_label.setToolTip("设置颜色条标签的内容（支持 $…$ 上下标）、字号与显隐")
         self.btn_cbar_label.clicked.connect(lambda: self._cbar_label_dialog.exec())
-        grid.addWidget(self.btn_cbar_label, 4, 0, 1, 4)
+        grid.addWidget(self.btn_cbar_label, 5, 0, 1, 4)
 
-        grid.addWidget(buttons, 5, 0, 1, 4)
+        grid.addWidget(buttons, 6, 0, 1, 4)
 
     # ------------------------------------------------------ 颜色条（双击弹窗）
     def _colorbar_style(self) -> ColorbarStyle:
@@ -1413,7 +1423,24 @@ class ModDrtBatch(QWidget):
             label_family=(self._cbar_label_spec().family or DEFAULT_LABEL_FONT),
             label_text=self._cbar_label_spec().text,
             label_visible=self._cbar_label_spec().visible,
+            pad=_value("spin_cbar_pad", 0.02),
         )
+
+    def _create_colorbar(self, mappable, extend=None):
+        """统一的颜色条创建入口：应用"与图间距/宽度占比/extend/外观"并记录。
+
+        以前每个风格各写一遍 `fig.colorbar(...)`，参数各写各的 ——
+        用户改"间距"这类创建期参数时，很容易某条路径没接上。收敛到一处。
+        """
+        style = self._colorbar_style()
+        cbar = self.fig.colorbar(
+            mappable, ax=self.ax, fraction=style.fraction, pad=style.pad,
+            extend=resolve_extend(extend if extend is not None
+                                  else self._color_limits_for([0.0, 1.0]).extend,
+                                  style.flat_ends))
+        apply_colorbar_style(cbar, style)
+        self._colorbar = cbar
+        return cbar
 
     def _open_colorbar_dialog(self):
         """双击颜色条时打开；没有颜色条就提示一下。"""
@@ -1747,6 +1774,9 @@ class ModDrtBatch(QWidget):
 
     def _render_current_view_impl(self):
         self.fig.clear()
+        # 清掉上一次的颜色条引用：`fig.clear()` 已把它销毁，
+        # 若不清空，双击颜色条会去操作一个已销毁的轴（且测试里会误判"设置生效"）。
+        self._colorbar = None
         current_mode = self.dd_panel_view.currentText()
         style = self.dd_render_style.currentText()
         cmap_key = self.dd_cmap.currentData()
@@ -1818,11 +1848,9 @@ class ModDrtBatch(QWidget):
                 sm = ScalarMappable(norm=Normalize(vmin=1, vmax=max(2, total_lines)),
                                     cmap=bar_cmap)
                 sm.set_array([])
-                bar = self.fig.colorbar(sm, ax=self.ax, fraction=0.035, pad=0.02,
-                                        extend=resolve_extend("neither", cbar_style.flat_ends))
+                bar = self._create_colorbar(sm, extend="neither")
                 bar.set_label("Sequence / Time index", fontweight='bold')
-                apply_colorbar_style(bar, cbar_style)
-                self._colorbar = bar      # 记录起来：双击颜色条要弹设置窗
+                apply_colorbar_style(bar, self._colorbar_style())
                 # 只有不做纵向上移时才是真正的 Nyquist，等比例才有意义
                 if offset_step <= 0:
                     self.ax.set_aspect('equal', adjustable='box')   # 等比例但不改数据范围
@@ -1972,11 +2000,10 @@ class ModDrtBatch(QWidget):
                     X_mesh, Y_mesh, z_plot, levels=levels, cmap=plot_cmap,
                     vmin=limits.vmin, vmax=limits.vmax, extend=extend_mode)
 
-                cbar_ax = self.fig.add_axes([0.85, 0.15, 0.03, 0.77])
-                cbar = self.fig.colorbar(contour_plot, cbar_ax, extend=extend_mode)
-                cbar.set_label(y_col, fontweight='bold')
-                apply_colorbar_style(cbar, cbar_style)
-                self._colorbar = cbar     # 记录起来：双击颜色条要弹设置窗
+                # 以前用固定 add_axes([0.85, …]) —— 那样"与图间距"控件就管不到它。
+                # 改成 ax= + pad/fraction，让颜色条设置对所有风格一致生效。
+                cbar = self._create_colorbar(contour_plot, extend=extend_mode)
+                cbar.set_label(y_col, fontweight='bold')     # 记录起来：双击颜色条要弹设置窗
                 self.log_ready.emit(f"ℹ️ 色标 {limits.describe()}")
 
                 if x_col in ["Tau_s", "Freq_Hz"]:
@@ -2090,13 +2117,8 @@ class ModDrtBatch(QWidget):
                 mesh = self.ax.pcolormesh(X_mesh, Y_mesh, masked, shading='gouraud',
                                           cmap=limits.cmap, vmin=limits.vmin,
                                           vmax=limits.vmax)
-                cbar = self.fig.colorbar(mesh, ax=self.ax, fraction=0.035, pad=0.02,
-                                         extend=resolve_extend(
-                                             limits.extend,
-                                             self._colorbar_style().flat_ends))
+                cbar = self._create_colorbar(mesh, extend=limits.extend)
                 cbar.set_label(y_col, fontweight='bold')
-                apply_colorbar_style(cbar, self._colorbar_style())
-                self._colorbar = cbar
 
                 if x_col in ["Tau_s", "Freq_Hz"]:
                     self.ax.set_xscale('log')
