@@ -1168,17 +1168,23 @@ class ModDrtBatch(QWidget):
         self.btn_plot_settings.setText("⚙️ Plot: " + ", ".join(bits) if bits else "⚙️ Plot Settings")
 
     def _pick_cbar_tick_color(self):
-        """给颜色条刻度线选颜色；已经选过再点一次即恢复默认黑。"""
-        if self._cbar_tick_color:
-            self._cbar_tick_color = ""
-            self.btn_cbar_tick_color.setText("默认黑")
-            self._render_current_view()
-            return
-        chosen = QColorDialog.getColor(QColor("#000000"), self, "选择刻度线颜色")
+        """给颜色条刻度线选颜色。
+
+        注意：**每次点击都打开取色器**。早先做成"再点一次=恢复默认"的开关，
+        用户选完颜色又点了一下确认，结果颜色被清掉，看起来像"选择失效"。
+        """
+        initial = QColor(self._cbar_tick_color) if self._cbar_tick_color else QColor("#000000")
+        chosen = QColorDialog.getColor(initial, self, "选择刻度线颜色")
         if not chosen.isValid():
             return
         self._cbar_tick_color = chosen.name()
         self.btn_cbar_tick_color.setText(self._cbar_tick_color)
+        self._render_current_view()
+
+    def _reset_cbar_tick_color(self):
+        """恢复默认黑色刻度线。"""
+        self._cbar_tick_color = ""
+        self.btn_cbar_tick_color.setText("默认黑")
         self._render_current_view()
 
     def _pick_color(self, target: QLineEdit):
@@ -1446,11 +1452,18 @@ class ModDrtBatch(QWidget):
         grid.addWidget(self.dd_cbar_tick_dir, 5, 1)
 
         grid.addWidget(QLabel("刻度颜色"), 5, 2)
+        hb_tick_color = QHBoxLayout()
+        hb_tick_color.setContentsMargins(0, 0, 0, 0)
         self.btn_cbar_tick_color = QPushButton("默认黑")
-        self.btn_cbar_tick_color.setToolTip("只改刻度线颜色；点右键/再点一次可恢复默认")
-        self.btn_cbar_tick_color.clicked.connect(
-            lambda: self._pick_cbar_tick_color())
-        grid.addWidget(self.btn_cbar_tick_color, 5, 3)
+        self.btn_cbar_tick_color.setToolTip("点一下打开取色器（只改刻度线，不改数字）")
+        self.btn_cbar_tick_color.clicked.connect(self._pick_cbar_tick_color)
+        hb_tick_color.addWidget(self.btn_cbar_tick_color)
+        self.btn_cbar_tick_color_reset = QPushButton("↺")
+        self.btn_cbar_tick_color_reset.setFixedWidth(28)
+        self.btn_cbar_tick_color_reset.setToolTip("恢复默认黑色刻度线")
+        self.btn_cbar_tick_color_reset.clicked.connect(self._reset_cbar_tick_color)
+        hb_tick_color.addWidget(self.btn_cbar_tick_color_reset)
+        grid.addLayout(hb_tick_color, 5, 3)
         self._cbar_tick_color = ""
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)

@@ -473,3 +473,54 @@ def test_colorbar_tick_colour_defaults_to_black(qapp):
     module = ModDrtBatch()
     assert module._colorbar_style().tick_color == ""
     assert module._colorbar_style().tick_direction == "out"
+
+
+def test_tick_colour_button_always_opens_the_picker(qapp, tmp_workdir, monkeypatch):
+    """回归：按钮曾经是"开关"，选完颜色再点一次就把颜色清掉，像"选择失效"。"""
+    from PyQt6.QtGui import QColor
+
+    from modules import drt_batch as batch
+
+    module = _render_map(tmp_workdir)
+    monkeypatch.setattr(batch.QColorDialog, "getColor",
+                        staticmethod(lambda *a, **k: QColor("#1e90ff")))
+
+    module.btn_cbar_tick_color.click()
+    first = module._colorbar.ax.yaxis.get_major_ticks()[0].tick1line.get_color()
+    assert first == "#1e90ff"
+    assert module.btn_cbar_tick_color.text() == "#1e90ff"
+
+    # 再点一次：应该继续取色（同一个色），而不是清空
+    module.btn_cbar_tick_color.click()
+    second = module._colorbar.ax.yaxis.get_major_ticks()[0].tick1line.get_color()
+    assert second == "#1e90ff", "第二次点击不应把颜色清掉"
+
+
+def test_tick_colour_reset_button_restores_black(qapp, tmp_workdir, monkeypatch):
+    from PyQt6.QtGui import QColor
+
+    from modules import drt_batch as batch
+
+    module = _render_map(tmp_workdir)
+    monkeypatch.setattr(batch.QColorDialog, "getColor",
+                        staticmethod(lambda *a, **k: QColor("#1e90ff")))
+    module.btn_cbar_tick_color.click()
+
+    module.btn_cbar_tick_color_reset.click()
+
+    tick = module._colorbar.ax.yaxis.get_major_ticks()[0]
+    assert tick.tick1line.get_color() in ("black", "#000000")
+    assert module.btn_cbar_tick_color.text() == "默认黑"
+
+
+def test_tick_colour_survives_extra_redraws(qapp, tmp_workdir):
+    """颜色写在 tick artist 上，多次 draw 后不能丢。"""
+    module = _render_map(tmp_workdir)
+    module._cbar_tick_color = "#ff0000"
+
+    module._render_current_view()
+    module.canvas.draw()
+    module.canvas.draw()
+
+    tick = module._colorbar.ax.yaxis.get_major_ticks()[0]
+    assert tick.tick1line.get_color() == "#ff0000"
