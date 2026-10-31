@@ -4445,3 +4445,54 @@ cbar = self.fig.colorbar(mappable, cax=cax, extend=...)
 * `fraction`（色条宽度占比）现在**完全由我们设定**，不再受 `shrink` 影响；
 * 色条位置在每次渲染时重新计算，因此窗口缩放或改 Ratio 后都会自动跟随；
 * 该实现假定"一个主图 + 一个色条"，若将来需要双色条得扩展。
+
+---
+
+# 67. 导出宏脚本失败：目标文件被占用（Errno 13）
+
+## 67.1 现场
+
+用户导出时弹出：
+
+```
+导出失败
+写入宏文件时出错:
+[Errno 13] Permission denied: 'D:/MobaXterm/pba/chi_macro.txt'
+```
+
+## 67.2 原因
+
+`chi_macro.txt` **正被别的程序打开**（截图里目标目录正是 MobaXterm 的工作目录，
+之前也一直往那里写）。Windows 上对已打开的文件执行 `open(path, 'w')` 就是
+`PermissionError(13)`；只读属性、杀软拦截同样报这个错。
+
+原来的提示只有 `str(e)`，用户看不出该做什么。
+
+## 67.3 改法
+
+1. 新增 `describe_write_error(path, exc)`：把 Errno 13 翻译成**可操作**的说明——
+   列出三种常见原因（被占用 / 只读 / 杀软拦截），并提示可以另存；
+2. `_export_macro` 区分 `PermissionError` 与其它异常：
+   * `PermissionError` -> 日志写明确的失败原因，并调 `_retry_export_elsewhere`；
+   * 其它异常 -> 仍用 `describe_write_error` 兜底；
+3. `_retry_export_elsewhere`：弹"文件被占用"询问框（是/否），
+   选"是"就再弹一次保存对话框，换个路径重新生成；成功/失败都给出明确提示。
+
+**没有**做"强制覆盖"或"自动改权限"——那会掩盖问题（占用中强行写入可能写坏对方的文档）。
+
+## 67.4 验证
+
+`tests/test_chi_macro.py` 现在 **28 项**，新增 3 项：
+
+* `test_write_error_message_tells_the_user_what_to_do`：提示里必须出现路径、
+  "关闭"、"只读"、"杀毒"、"另存"；
+* `test_locked_target_offers_save_as_and_writes_elsewhere`：
+  第一次写目标抛 `PermissionError` -> 询问框出现 -> 另存路径写成功，
+  且文件内容含 `tech: imp`；
+* `test_locked_target_can_be_abandoned`：选"否"时不写文件、不抛异常。
+
+## 67.5 诚实边界
+
+* 无法绕过 Windows 的占用锁：**必须**关掉占用它的程序（或另存），这是系统级限制；
+* 另存时不改扩展名推断逻辑（沿用用户选择的过滤器），所以另存成 `.txt` 也允许；
+* 该提示只在写入阶段触发；生成阶段（校验不通过）仍走原来的 `Invalid Macro Plan` 弹窗。

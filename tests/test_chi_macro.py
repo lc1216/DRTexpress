@@ -10,7 +10,7 @@
 
 import numpy as np
 import pytest
-from PyQt6.QtWidgets import QFileDialog
+from PyQt6.QtWidgets import QFileDialog, QMessageBox
 
 from modules.chi_macro import ModChiMacro
 
@@ -359,3 +359,80 @@ def test_boundary_voltage_still_gets_an_eis_point(qapp, tmp_workdir, monkeypatch
     text = target.read_text(encoding="utf-8")
     assert "Boundary EIS at 2.000 V" in text, "边界电位应保留 EIS 测量"
     assert not _audit_macro_text(text), "边界 EIS 不应引入 eh<=el 的无效指令"
+
+
+# ------------------------------------------------ 目标文件被占用 / 只读
+def test_write_error_message_tells_the_user_what_to_do():
+    from modules.chi_macro import describe_write_error
+
+    text = describe_write_error("D:/MobaXterm/pba/chi_macro.txt",
+                                PermissionError(13, "Permission denied"))
+
+    assert "D:/MobaXterm/pba/chi_macro.txt" in text
+    assert "关闭" in text, "应提示关闭正在占用它的程序"
+    assert "只读" in text
+    assert "杀毒" in text
+    assert "另存" in text
+
+
+def test_locked_target_offers_save_as_and_writes_elsewhere(qapp, tmp_workdir,
+                                                           monkeypatch,
+                                                           no_blocking_dialogs):
+    """模拟 Linux 上不可能、Windows 上很常见的一步：目标被占用 -> 另存为。"""
+    from modules import chi_macro as chi
+
+    mod = ModChiMacro()
+    _ready_params(mod, {"Eh": 4.0, "El": 2.0, "n_points": 21})
+    mod.gcd_x = np.arange(1000, dtype=float)
+    mod.gcd_y = np.concatenate([np.linspace(2.0, 4.0, 500), np.linspace(4.0, 2.0, 500)])
+
+    locked = tmp_workdir / "chi_macro.txt"
+    alt = tmp_workdir / "chi_macro_alt.mcr"
+
+    calls = {"save_as": 0, "question": 0}
+
+    def fake_get_save(parent, caption, directory, filters):
+        calls["save_as"] += 1
+        return (str(locked), "") if calls["save_as"] == 1 else (str(alt), "")
+
+    def fake_question(*args, **kwargs):
+        calls["question"] += 1
+        return QMessageBox.StandardButton.Yes
+
+    real_generate = mod.generate_macro
+
+    def flaky_generate(x, y, path, params):
+        if str(path) == str(locked):
+            raise PermissionError(13, "Permission denied", str(locked))
+        return real_generate(x, y, path, params)
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(fake_get_save))
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(fake_question))
+    monkeypatch.setattr(mod, "generate_macro", flaky_generate)
+
+    mod._export_macro()
+
+    assert calls["question"] == 1, "应询问是否另存"
+    assert alt.exists(), "另存路径应被写出"
+    assert "tech: imp" in alt.read_text(encoding="utf-8")
+
+
+def test_locked_target_can_be_abandoned(qapp, tmp_workdir, monkeypatch,
+                                        no_blocking_dialogs):
+    """用户选择"否"时不写任何文件，也不抛异常。"""
+    mod = ModChiMacro()
+    _ready_params(mod, {"Eh": 4.0, "El": 2.0, "n_points": 21})
+    mod.gcd_x = np.arange(1000, dtype=float)
+    mod.gcd_y = np.concatenate([np.linspace(2.0, 4.0, 500), np.linspace(4.0, 2.0, 500)])
+    locked = tmp_workdir / "locked.txt"
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: (str(locked), "")))
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: QMessageBox.StandardButton.No))
+    monkeypatch.setattr(mod, "generate_macro",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            PermissionError(13, "Permission denied")))
+
+    mod._export_macro()          # 不应抛出
+    assert not locked.exists()

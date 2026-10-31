@@ -98,6 +98,20 @@ class AdvancedParamsDialog(QDialog):
         }
 
 
+def describe_write_error(path: str, exc: BaseException) -> str:
+    """把写入失败翻译成"用户能照着做"的提示。"""
+    if isinstance(exc, PermissionError):
+        return (
+            f"无法写入：\n{path}\n\n"
+            "常见原因（按可能性排序）：\n"
+            "• 该文件正被别的程序打开 —— MobaXterm / 记事本 / Excel 等，关闭后重试\n"
+            "• 文件或所在文件夹是只读的\n"
+            "• 杀毒软件/同步盘拦截了写入\n\n"
+            "可以点“是”换一个文件名或目录另存。"
+        )
+    return f"写入宏文件时出错：\n{exc}"
+
+
 def step_limits(target_voltage, is_charge, upper_limit, lower_limit):
     """一个 CP 步的 (eh, el)。CHI 要求 eh 严格大于 el，否则指令无效。"""
     if is_charge:
@@ -485,9 +499,49 @@ class ModChiMacro(QWidget):
             self.generate_macro(self.gcd_x, self.gcd_y, save_path, params)
             QMessageBox.information(self, "导出成功", f"CHI 宏脚本已成功保存至:\n{save_path}")
             self.log_ready.emit(f"宏脚本成功输出至: {save_path}")
+        except PermissionError as exc:
+            # 文件被占用 / 只读：给出可操作提示，并允许换路径重试
+            self.log_ready.emit(f"❌ 无法写入 {save_path}（文件被占用或只读）")
+            self._retry_export_elsewhere(save_path, exc)
         except Exception as e:
-            QMessageBox.critical(self, "导出失败", f"写入宏文件时出错:\n{str(e)}")
+            QMessageBox.critical(self, "导出失败", describe_write_error(save_path, e))
             self.log_ready.emit(f"导出宏文件异常: {str(e)}")
+
+    def _retry_export_elsewhere(self, failed_path: str, exc: BaseException) -> bool:
+        """询问用户是否另存；成功返回 True。
+
+        抽成独立方法是为了可测试：测试里替换掉两个对话框即可。
+        """
+        answer = QMessageBox.question(
+            self, "文件被占用",
+            describe_write_error(failed_path, exc),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+
+        try:
+            params = self._get_params_dict()
+        except Exception:            # noqa: BLE001 - 取值失败就没法重试了
+            return False
+
+        alt_path, _ = QFileDialog.getSaveFileName(
+            self, "另存 CHI 宏脚本",
+            os.path.basename(failed_path) or "chi_macro.mcr",
+            "Macro Files (*.mcr);;Text Files (*.txt);;All Files (*)")
+        if not alt_path:
+            return False
+
+        try:
+            self.generate_macro(self.gcd_x, self.gcd_y, alt_path, params)
+        except Exception as second:      # noqa: BLE001 - 直接把原因报给用户
+            QMessageBox.critical(self, "导出失败", describe_write_error(alt_path, second))
+            self.log_ready.emit(f"导出宏文件异常: {second}")
+            return False
+
+        QMessageBox.information(self, "导出成功", f"CHI 宏脚本已成功保存至:\n{alt_path}")
+        self.log_ready.emit(f"宏脚本成功输出至: {alt_path}")
+        return True
 
     def _get_params_dict(self) -> dict:
         """合并界面基础参数与弹窗的高级参数"""
