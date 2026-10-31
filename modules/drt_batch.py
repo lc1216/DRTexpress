@@ -1446,15 +1446,17 @@ class ModDrtBatch(QWidget):
         （表现为"颜色条标签没有显示"）。
         """
         style = self._colorbar_style()
-        extra = {}
-        if style.shrink > 0:
-            # 0 = 与图等高（不传 shrink）；>0 按比例收缩，matplotlib 会自动纵向居中
-            extra["shrink"] = float(np.clip(style.shrink, 0.05, 1.0))
+        # 用 **cax=** 自建轴，而不是 ax= + pad/fraction：
+        # `ax=` 方式下每次 `canvas.draw()` 都会把色条位置重置（实测），
+        # 导致"色条不跟图调整"。cax 一旦创建就由我们摆布，draw 不会动它。
+        main = self.ax.get_position()
+        provisional = [main.x1 + style.pad, main.y0, style.fraction, main.height]
+        cax = self.fig.add_axes(provisional)
         cbar = self.fig.colorbar(
-            mappable, ax=self.ax, fraction=style.fraction, pad=style.pad,
+            mappable, cax=cax,
             extend=resolve_extend(extend if extend is not None
                                   else self._color_limits_for([0.0, 1.0]).extend,
-                                  style.flat_ends), **extra)
+                                  style.flat_ends))
         if label:
             cbar.set_label(label, fontweight='bold')     # 默认标签先设
         apply_colorbar_style(cbar, style)                # 自定义标签/字号/显隐后设
@@ -1462,10 +1464,15 @@ class ModDrtBatch(QWidget):
         return cbar
 
     def _center_plot_group(self):
-        """把"主图 + 颜色条"作为一个整体水平居中。
+        """让颜色条**纵向对齐主图**，并把"主图 + 色条"整体水平居中。
 
-        `fig.colorbar(ax=…)` 会在右侧占位，而各风格的 `subplots_adjust` 左右边距不等，
-        结果整组看着偏右（用户报过）。这里按实际位置把两者一起平移。
+        两个坑：
+        1. `Ratio(H:W)` 是通过 `set_box_aspect` 在**绘制时**才收缩主图的，
+           而色条是按收缩**之前**的框定位的 —— 于是图变高变矮后色条对不上
+           （用户报"颜色bar没有根据图调整"）。这里先手动 `apply_aspect()` 取到
+           实际框，再按它摆放色条。
+        2. `fig.colorbar(ax=…)` 会在右侧占位，而各风格 `subplots_adjust` 左右边距不等，
+           整组会偏右 —— 平移两者使合起来的中点落在画布中线。
         """
         if getattr(self, "_colorbar", None) is None:
             return
@@ -1474,15 +1481,23 @@ class ModDrtBatch(QWidget):
             bar = self._colorbar.ax.get_position()
         except Exception:
             return
-        left, right = main.x0, bar.x1
-        width = right - left
-        if width <= 0:
-            return
-        shift = (1.0 - width) / 2.0 - left
-        if abs(shift) < 1e-4:
-            return
+
+        style = self._colorbar_style()
+        # 纵向：shrink=0 时与主图等高；否则按比例收缩并纵向居中
+        if style.shrink <= 0:
+            bar_h = main.height
+        else:
+            bar_h = main.height * float(np.clip(style.shrink, 0.05, 1.0))
+        bar_y0 = main.y0 + (main.height - bar_h) / 2.0
+
+        # 横向：主图右侧留 pad，然后把"主图 + 色条"整体居中
+        bar_x0 = main.x1 + style.pad
+        width = (bar_x0 + style.fraction) - main.x0
+        shift = (1.0 - width) / 2.0 - main.x0 if width > 0 else 0.0
+
         self.ax.set_position([main.x0 + shift, main.y0, main.width, main.height])
-        self._colorbar.ax.set_position([bar.x0 + shift, bar.y0, bar.width, bar.height])
+        self._colorbar.ax.set_position(
+            [bar_x0 + shift, bar_y0, style.fraction, bar_h])
 
     def _open_colorbar_dialog(self):
         """双击颜色条时打开；没有颜色条就提示一下。"""
@@ -2181,8 +2196,18 @@ class ModDrtBatch(QWidget):
                         [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
                 self.log_ready.emit(f"ℹ️ 立体阴影面 {limits.describe()}")
 
-            self._center_plot_group()
+            # 先画一次：此时 box_aspect（Ratio）才真正作用到主图位置上；
+            # 之后按实际位置对齐色条并重画。
+            # 注意：每次 draw 都会重新套用 box_aspect，位置可能再漂一点，
+            # 所以这里迭代到"色条与主图等高"收敛为止（最多 3 轮）。
             self.canvas.draw()
+            if getattr(self, "_colorbar", None) is not None:
+                for _ in range(3):
+                    self._center_plot_group()
+                    self.canvas.draw()
+                    if abs(self._colorbar.ax.get_position().height
+                           - self.ax.get_position().height) < 1e-3:
+                        break
 
     def _verify_project(self):
         """检查输出目录是不是一个自洽的项目（不重跑，只核对记录与产物）。"""

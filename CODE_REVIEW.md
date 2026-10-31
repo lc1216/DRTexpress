@@ -4383,3 +4383,65 @@ ax.set_position([...x0 + shift...]); colorbar.ax.set_position([...x0 + shift...]
 * `shrink` 比例非严格线性（见上表），若要"精确 50% 高度"需要自己算 rect，
   这里优先用 matplotlib 的标准语义；
 * `与图长度` 只影响纵向，横向宽度由 `fraction` 控制（尚未做成控件）。
+
+---
+
+# 66. 修：颜色条不跟随主图（高矮对不上）
+
+## 66.1 用户报告
+
+> 颜色bar没有根据图调整。
+
+截图里主图（Ratio 3:4 的 2D 热图）从顶部到底部都在，而色条明显更短、上下都缺一截。
+
+## 66.2 根因：`ax=` 方式的色条会在每次 draw 时被重置
+
+用 `fig.colorbar(mappable, ax=self.ax, fraction=…, pad=…)` 时，matplotlib 会：
+
+1. 创建时按主图**当时**的框切一块给色条；
+2. **每次 `canvas.draw()` 再按主图当时的框重算一次**。
+
+而 `Ratio(H:W)` 是通过 `set_box_aspect` 在**绘制时**才收缩主图的 —— 于是：
+
+```
+AFTER_RENDER main h=0.770  bar h=0.625
+AFTER_ALIGN  main h=0.770  bar h=0.770   ← 我手动对齐成功
+AFTER_DRAW   main h=0.770  bar h=0.625   ← draw 又把它重置回去
+```
+
+我先试过"draw → 对齐 → draw"，以及"迭代 3 次对齐"，都不收敛（每次 draw 都重置）。
+
+## 66.3 修法：改用 `cax=` 自建轴
+
+```python
+cax = self.fig.add_axes([main.x1 + pad, main.y0, fraction, main.height])
+cbar = self.fig.colorbar(mappable, cax=cax, extend=...)
+```
+
+`cax=` 方式下 matplotlib **不会**再动这个轴的几何，位置完全由我们控制。
+随后 `_center_plot_group()` 按主图**绘制后**的真实位置摆放：
+
+* 纵向：`bar_h = main.height`（`shrink=0`）或 `main.height × shrink`；纵向居中；
+* 横向：`bar_x0 = main.x1 + pad`，再把"主图 + 色条"整体平移使合成中点落在画布中线。
+
+顺带把 `shrink` 变成**严格线性**（以前是 matplotlib 的"可用区域"语义，0.6 会得到 0.73），
+现在 0.5 就是恰好一半高。
+
+## 66.4 验证
+
+三种 Ratio 下实测（2D Map）：
+
+| Ratio | 主图高 | 色条高 | 高度差 | 中心差 |
+|---|---|---|---|---|
+| 3:4 | 0.670 | 0.670 | **0.0000** | 0.0000 |
+| 6:4 | 0.770 | 0.770 | **0.0000** | 0.0000 |
+| 2:8 | 0.223 | 0.223 | **0.0000** | 0.0000 |
+
+`tests/test_colorbar_style.py` 34 项全部通过（含既有的间距/长度/居中/平头四项），
+全量回归通过，lint 0/0/0。
+
+## 66.5 诚实边界
+
+* `fraction`（色条宽度占比）现在**完全由我们设定**，不再受 `shrink` 影响；
+* 色条位置在每次渲染时重新计算，因此窗口缩放或改 Ratio 后都会自动跟随；
+* 该实现假定"一个主图 + 一个色条"，若将来需要双色条得扩展。
