@@ -11,3 +11,7 @@ tests/_artifacts/
 .vscode/settings.json
 Thumbs.db
 desktop.ini
+
+# PyInstaller 打包产物（用 DRTexpress.spec 生成，不入库）
+build/
+dist/

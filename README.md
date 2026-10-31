@@ -562,3 +562,57 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
 
 5. **分峰解卷积时提示不收敛或初值偏移过大？**
 * 建议先在单谱模块通过鼠标拖拽与滚轮微调将各特征峰的中心时间常数 $\tau_0$ 和宽度 $\sigma$ 调整到与原始 DRT 曲线大致吻合，然后再点击分峰或导出模板，以提供高精度的非线性拟合初始猜测。
+
+## 打包成可执行文件（Windows）
+
+前提：在**要发布的那台机器/环境**里装 PyInstaller（本项目验证版本 6.20）：
+
+```powershell
+pip install pyinstaller
+```
+
+然后在本仓库根目录（与 `main.py` 同级）执行：
+
+```powershell
+python -m PyInstaller --noconfirm --clean DRTexpress.spec
+```
+
+产物在 `dist\DRTexpress\`，双击 `dist\DRTexpress\DRTexpress.exe` 即可；
+**整个 `dist\DRTexpress` 文件夹一起拷给别人**（不能只拷 exe）。
+
+### 为什么用"目录版"而不是单文件
+
+| | 目录版（默认） | 单文件 |
+|---|---|---|
+| 启动 | 快 | 每次运行都要把 ~900 MB 解包到 `%TEMP%` |
+| 排查缺库 | 直接看 `_internal` | 难 |
+| 分发 | 整个文件夹 | 一个 exe |
+
+要单文件版：把 `DRTexpress.spec` 末尾的 `EXE(..., exclude_binaries=True, ...)` 与
+`COLLECT(...)` 换成 `EXE(pyz, a.scripts, a.binaries, a.datas, [], name="DRTexpress", console=False)`。
+
+### 打包时踩过的三个坑（已在 spec 里处理好）
+
+1. **`scipy.sparse.linalg._arpack` 报 `DLL load failed`** —— conda 环境的 MKL/OpenBLAS 在
+   `Library\bin`，PyInstaller 不会自动收。spec 里已把该目录的 DLL 补进 `binaries`。
+2. **`osqp` 报 `No algebra backend available!`** —— osqp 1.x 的求解后端是独立扩展
+   （`ext_builtin*.pyd`），静态分析看不到。spec 里用 `collect_submodules("osqp")` 收全。
+3. **体积 1.5 GB** —— 整目录拷 DLL 会带进 CUDA 的 `cufft64`（274 MB）、`nvrtc64`（2×86 MB）
+   和 numba 的 `llvmlite.dll`（102 MB）。spec 已按黑名单剔除，**降到约 920 MB**。
+
+### 常见问题
+
+* **杀软报毒**：PyInstaller 产物常被误报，spec 里已关闭 UPX；必要时加白名单或做代码签名。
+* **`Failed to create parent directory structure`**：只在单文件版出现，说明 `%TEMP%` 不可写
+  （被策略限制）。改目录版，或把 TEMP 指到可写目录。
+* **`attempt to collect multiple Qt bindings packages`**：环境里同时装了 PyQt5/PySide。
+  spec 已显式排除 `PyQt5 / PySide2 / PySide6 / qtpy / pyqtgraph`。
+* **换了机器闪退**：先在命令行跑一次看报错：
+  `dist\DRTexpress\DRTexpress.exe`（若无输出，把 spec 的 `console` 临时改成 `True` 重新打包）。
+
+### 实测结果（本仓库当前配置）
+
+* 构建耗时约 2 分钟；产物体积 **922 MB**（目录 1500+ 个文件）；
+* 启动后窗口标题 `Pro Electrochemical Workstation Assistant (Modular Core V4)`，
+  持续运行正常；
+* 唯一无害警告：沙箱/受限环境里 matplotlib 字体缓存写不进去（正常桌面环境不会出现）。
