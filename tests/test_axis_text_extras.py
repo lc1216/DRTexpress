@@ -157,3 +157,44 @@ def test_voltage_edge_labels_can_be_moved(qapp, tmp_workdir):
     assert len(positions) == 3 and len(labels) == 3, (positions, labels)
     assert positions[0] > 0.0 and positions[-1] < 4.0, positions
     assert labels == ["1.5", "4.3", "1.5"], labels
+
+
+# ------------------------------------------------ 纵轴刻度线方向 + 标签加粗
+@pytest.mark.parametrize("index,expected_dir,zero_length", [
+    (0, "out", False),
+    (1, "in", False),
+    (2, "out", True),
+])
+def test_y_tick_direction_has_three_states(qapp, tmp_workdir, index, expected_dir,
+                                           zero_length):
+    module = _map_module(tmp_workdir)
+    module.dd_y_tick_dir.setCurrentIndex(index)
+
+    module._render_current_view()
+
+    tick = module.ax.yaxis.get_major_ticks()[0]
+    assert tick._tickdir == expected_dir
+    if zero_length:
+        assert tick.tick1line.get_markersize() == pytest.approx(0.0)
+    else:
+        assert tick.tick1line.get_markersize() > 0
+
+
+@pytest.mark.parametrize("x_bold,y_bold", [(True, True), (False, True),
+                                           (True, False), (False, False)])
+def test_x_and_y_labels_have_independent_bold_switches(qapp, tmp_workdir,
+                                                       x_bold, y_bold):
+    module = _map_module(tmp_workdir)
+    module.cb_x_label_bold.setChecked(x_bold)
+    module.cb_y_label_bold.setChecked(y_bold)
+
+    module._render_current_view()
+
+    assert module.ax.xaxis.label.get_fontweight() == ("bold" if x_bold else "normal")
+    assert module.ax.yaxis.label.get_fontweight() == ("bold" if y_bold else "normal")
+
+
+def test_label_bold_defaults_to_bold(qapp):
+    module = ModDrtBatch()
+    assert module.cb_x_label_bold.isChecked() is True
+    assert module.cb_y_label_bold.isChecked() is True

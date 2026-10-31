@@ -811,7 +811,12 @@ class ModDrtBatch(QWidget):
         self.cb_show_xtick_labels.setChecked(True)
         self.cb_show_xtick_labels.stateChanged.connect(self._render_current_view)
         xg.addWidget(self.cb_show_xtick_labels, 4, 2, 1, 2)
-        xg.addWidget(xb, 5, 0, 1, 4)
+        self.cb_x_label_bold = QCheckBox("横轴标签加粗")
+        self.cb_x_label_bold.setChecked(True)
+        self.cb_x_label_bold.setToolTip("只影响横轴标签（X/Y 可分别设置）")
+        self.cb_x_label_bold.stateChanged.connect(self._render_current_view)
+        xg.addWidget(self.cb_x_label_bold, 5, 0, 1, 2)
+        xg.addWidget(xb, 6, 0, 1, 4)
 
         # ---- Y 轴 ----
         self._y_axis_dialog, yg, yb = _make_dialog("Y Axis")
@@ -859,7 +864,19 @@ class ModDrtBatch(QWidget):
         self.cb_show_ytick_labels.setChecked(True)
         self.cb_show_ytick_labels.stateChanged.connect(self._render_current_view)
         yg.addWidget(self.cb_show_ytick_labels, 6, 2, 1, 2)
-        yg.addWidget(yb, 7, 0, 1, 4)
+        yg.addWidget(QLabel("Y 刻度线"), 7, 0)
+        self.dd_y_tick_dir = QComboBox()
+        for _label, _value in (("向外", "out"), ("向内", "in"), ("不显示", "none")):
+            self.dd_y_tick_dir.addItem(_label, _value)
+        self.dd_y_tick_dir.setToolTip("纵轴刻度线的方向；选「不显示」时长设 0")
+        self.dd_y_tick_dir.currentIndexChanged.connect(self._render_current_view)
+        yg.addWidget(self.dd_y_tick_dir, 7, 1)
+        self.cb_y_label_bold = QCheckBox("纵轴标签加粗")
+        self.cb_y_label_bold.setChecked(True)
+        self.cb_y_label_bold.setToolTip("只影响纵轴标签（X/Y 可分别设置）")
+        self.cb_y_label_bold.stateChanged.connect(self._render_current_view)
+        yg.addWidget(self.cb_y_label_bold, 7, 2, 1, 2)
+        yg.addWidget(yb, 8, 0, 1, 4)
 
         # ---- 画框与比例 ----
         self._ratio_dialog, rg, rb = _make_dialog("Frame & Ratio")
@@ -1065,6 +1082,12 @@ class ModDrtBatch(QWidget):
                                 if hasattr(self, "cb_show_xtick_labels") else True),
             show_tick_labels_y=(self.cb_show_ytick_labels.isChecked()
                                 if hasattr(self, "cb_show_ytick_labels") else True),
+            y_tick_direction=((self.dd_y_tick_dir.currentData() or "out")
+                              if hasattr(self, "dd_y_tick_dir") else "out"),
+            x_label_bold=(self.cb_x_label_bold.isChecked()
+                          if hasattr(self, "cb_x_label_bold") else True),
+            y_label_bold=(self.cb_y_label_bold.isChecked()
+                          if hasattr(self, "cb_y_label_bold") else True),
             **self._label_style_kwargs(),
         )
 
@@ -1143,6 +1166,20 @@ class ModDrtBatch(QWidget):
         if getattr(self, "dd_curve_style", None) is not None:
             bits.append(self.dd_curve_style.currentText().split(" (")[0])
         self.btn_plot_settings.setText("⚙️ Plot: " + ", ".join(bits) if bits else "⚙️ Plot Settings")
+
+    def _pick_cbar_tick_color(self):
+        """给颜色条刻度线选颜色；已经选过再点一次即恢复默认黑。"""
+        if self._cbar_tick_color:
+            self._cbar_tick_color = ""
+            self.btn_cbar_tick_color.setText("默认黑")
+            self._render_current_view()
+            return
+        chosen = QColorDialog.getColor(QColor("#000000"), self, "选择刻度线颜色")
+        if not chosen.isValid():
+            return
+        self._cbar_tick_color = chosen.name()
+        self.btn_cbar_tick_color.setText(self._cbar_tick_color)
+        self._render_current_view()
 
     def _pick_color(self, target: QLineEdit):
         """取色器选颜色，写回文本框（HEX）；空值表示用色阶自身的边界色。"""
@@ -1400,15 +1437,31 @@ class ModDrtBatch(QWidget):
         self.dd_cbar_font.currentIndexChanged.connect(self._render_current_view)
         grid.addWidget(self.dd_cbar_font, 3, 3)
 
+        grid.addWidget(QLabel("刻度方向"), 5, 0)
+        self.dd_cbar_tick_dir = QComboBox()
+        for _label, _value in (("向外", "out"), ("向内", "in"), ("不显示", "none")):
+            self.dd_cbar_tick_dir.addItem(_label, _value)
+        self.dd_cbar_tick_dir.setToolTip("颜色条刻度线的方向；选「不显示」时长设 0")
+        self.dd_cbar_tick_dir.currentIndexChanged.connect(self._render_current_view)
+        grid.addWidget(self.dd_cbar_tick_dir, 5, 1)
+
+        grid.addWidget(QLabel("刻度颜色"), 5, 2)
+        self.btn_cbar_tick_color = QPushButton("默认黑")
+        self.btn_cbar_tick_color.setToolTip("只改刻度线颜色；点右键/再点一次可恢复默认")
+        self.btn_cbar_tick_color.clicked.connect(
+            lambda: self._pick_cbar_tick_color())
+        grid.addWidget(self.btn_cbar_tick_color, 5, 3)
+        self._cbar_tick_color = ""
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self._colorbar_dialog.reject)
         buttons.clicked.connect(lambda _: self._colorbar_dialog.accept())
         self.btn_cbar_label = QPushButton("🏷️ 颜色条标签…")
         self.btn_cbar_label.setToolTip("设置颜色条标签的内容（支持 $…$ 上下标）、字号与显隐")
         self.btn_cbar_label.clicked.connect(lambda: self._cbar_label_dialog.exec())
-        grid.addWidget(self.btn_cbar_label, 5, 0, 1, 4)
+        grid.addWidget(self.btn_cbar_label, 6, 0, 1, 4)
 
-        grid.addWidget(buttons, 6, 0, 1, 4)
+        grid.addWidget(buttons, 7, 0, 1, 4)
 
     # ------------------------------------------------------ 颜色条（双击弹窗）
     def _colorbar_style(self) -> ColorbarStyle:
@@ -1436,6 +1489,9 @@ class ModDrtBatch(QWidget):
             label_visible=self._cbar_label_spec().visible,
             pad=_value("spin_cbar_pad", 0.02),
             shrink=_value("spin_cbar_shrink", 0.0),
+            tick_direction=((self.dd_cbar_tick_dir.currentData() or "out")
+                            if hasattr(self, "dd_cbar_tick_dir") else "out"),
+            tick_color=(getattr(self, "_cbar_tick_color", "") or ""),
         )
 
     def _create_colorbar(self, mappable, extend=None, label=None):

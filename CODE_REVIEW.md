@@ -4496,3 +4496,69 @@ cbar = self.fig.colorbar(mappable, cax=cax, extend=...)
 * 无法绕过 Windows 的占用锁：**必须**关掉占用它的程序（或另存），这是系统级限制；
 * 另存时不改扩展名推断逻辑（沿用用户选择的过滤器），所以另存成 `.txt` 也允许；
 * 该提示只在写入阶段触发；生成阶段（校验不通过）仍走原来的 `Invalid Macro Plan` 弹窗。
+
+---
+
+# 68. 刻度方向/颜色与"标签分别加粗"
+
+## 68.1 用户要求
+
+> 对颜色bar增加可以将刻度刻向内部的选项，同时可以选择刻度颜色，增加这个控件。
+> 同时增加纵轴刻度线是否显示的指令，有无显示，out和in三种选择。颜色bar的刻度线也要有这三个选择。
+> 同时横纵和纵轴的标签看起来都像是加粗后的字体，我希望对于横纵轴分别设置加粗与否的控制。
+
+三组需求：
+
+1. 颜色条刻度**朝内** + **刻度颜色**；
+2. 纵轴刻度线三档（无 / 向外 / 向内），颜色条同样三档；
+3. X / Y 轴标签**分别**控制加粗。
+
+## 68.2 实现
+
+### (a) 刻度线三档：matplotlib 没有 "none" 这个 direction
+
+三档统一用"`direction` + `length`"组合表达：
+
+| 选项 | direction | length |
+|---|---|---|
+| 向外 | `out` | 用户设定值 |
+| 向内 | `in` | 用户设定值 |
+| 不显示 | `out`（占位） | **0** |
+
+`TextStyle` 增加 `y_tick_direction`；`ColorbarStyle` 增加 `tick_direction`。
+"不显示"时 minor tick 的长度也一起归零，否则会残留短小刻度。
+
+### (b) 刻度颜色只改线，不改数字
+
+`ColorbarStyle.tick_color`（默认空 = 黑）。实现上遍历 `major/minor ticks` 的
+`tick1line`/`tick2line` 调 `set_color()`，**不碰** `label1/label2`——
+用户说的是"刻度颜色"，若连数字一起改就不符合预期（已有测试断言这一点）。
+
+选色用 `QColorDialog`；按钮文字显示当前色号，再点一次恢复"默认黑"。
+
+### (c) 标签加粗：X / Y 各自一个开关
+
+`TextStyle` 增加 `x_label_bold` / `y_label_bold`（默认 `True`，保持原有观感），
+`apply_text_and_frame` 里按轴设置 `fontweight`。两个开关分别在
+「X Axis」「Y Axis」对话框里，符合"分别设置"的要求。
+
+## 68.3 验证
+
+新增测试 9 项（颜色条 5 + 坐标轴 4）：
+
+* `test_colorbar_tick_direction[out|in|none]`：`_tickdir` 与 `markersize`；
+* `test_colorbar_tick_colour_applies_to_the_lines_only`：线变红、数字不变；
+* `test_colorbar_tick_colour_defaults_to_black`；
+* `test_y_tick_direction_has_three_states[out|in|none]`；
+* `test_x_and_y_labels_have_independent_bold_switches`（4 种组合）；
+* `test_label_bold_defaults_to_bold`。
+
+`tests/test_axis_text_extras.py` + `tests/test_colorbar_style.py` 共 **57 项**通过；
+对话框布局测试（无重叠单元格断言）也通过。
+
+## 68.4 诚实边界
+
+* 刻度颜色只作用于颜色条（用户只要求颜色条）；纵轴刻度线若要颜色需另外加控件；
+* "不显示"仍占一个刻度位置（只是长度为 0），所以数字还在——若要连数字一起隐藏，
+  用旁边的"显示刻度数字"开关；
+* 加粗只有"粗/正常"两档，没有字重数值（matplotlib 对多数中文字体只有这两档）。

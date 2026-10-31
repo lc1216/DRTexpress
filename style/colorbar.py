@@ -37,6 +37,10 @@ class ColorbarStyle:
     # 这两个是创建 colorbar 时的参数，改完必须重绘才生效。
     pad: float = 0.02
     fraction: float = 0.035
+    # 刻度线方向：out（向外，默认）/ in（向内）/ none（不显示）
+    tick_direction: str = "out"
+    # 刻度线颜色；空字符串 = 沿用默认（黑）
+    tick_color: str = ""
     # 颜色条的**纵向长短**：0 表示与主图等高；0.5 表示一半高度（matplotlib 的 shrink）
     shrink: float = 0.0
 
@@ -116,12 +120,27 @@ def apply_colorbar_style(colorbar, style: Optional[ColorbarStyle]) -> bool:
     size = max(1.0, float(style.label_size))
     # 刻度数字的字体：独立于标签字体（没给才回落到标签字体，兼容旧调用）
     tick_family = style.tick_font_family or style.label_family
+    # 刻度方向：matplotlib 没有 "不显示" 这个 direction，用 length=0 表达
+    direction = (style.tick_direction or "out").strip().lower()
+    if direction not in ("out", "in", "none"):
+        direction = "out"
+    length_eff = 0.0 if direction == "none" else length
+    tick_kwargs = dict(length=length_eff, width=width, labelsize=tick_size,
+                       direction="out" if direction == "none" else direction)
     try:
-        colorbar.ax.tick_params(length=length, width=width, labelsize=tick_size,
-                                labelfontfamily=tick_family)
+        colorbar.ax.tick_params(labelfontfamily=tick_family, **tick_kwargs)
     except Exception:
-        # 老版本 matplotlib 不支持 labelfontfamily，退回只设字号
-        colorbar.ax.tick_params(length=length, width=width, labelsize=tick_size)
+        # 老版本 matplotlib 不支持 labelfontfamily，退回只设几何
+        colorbar.ax.tick_params(**tick_kwargs)
+
+    # 刻度线颜色（只改线，不改数字颜色）
+    if style.tick_color:
+        for axis in (colorbar.ax.yaxis, colorbar.ax.xaxis):
+            for tick in list(axis.get_major_ticks()) + list(axis.get_minor_ticks()):
+                for line in (getattr(tick, "tick1line", None),
+                             getattr(tick, "tick2line", None)):
+                    if line is not None:
+                        line.set_color(style.tick_color)
 
     # 标签：内容可手填（支持 $…$ 上下标），字号/显隐独立控制
     if style.label_text is not None:

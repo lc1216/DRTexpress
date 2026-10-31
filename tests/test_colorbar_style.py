@@ -435,3 +435,41 @@ def test_flat_ends_still_work_with_custom_overflow_colour(qapp, tmp_workdir):
     module.cb_cbar_flat.setChecked(True)
     module._render_current_view()
     assert module._colorbar.extend == "neither", "平头未生效"
+
+
+# ------------------------------------------------ 刻度方向 / 刻度颜色
+@pytest.mark.parametrize("index,expected_dir,none_length", [
+    (0, "out", False),
+    (1, "in", False),
+    (2, "out", True),          # "不显示" 用 length=0 表达，direction 退回 out
+])
+def test_colorbar_tick_direction(qapp, tmp_workdir, index, expected_dir, none_length):
+    module = _render_map(tmp_workdir)
+    module.dd_cbar_tick_dir.setCurrentIndex(index)
+
+    module._render_current_view()
+
+    tick = module._colorbar.ax.yaxis.get_major_ticks()[0]
+    assert tick._tickdir == expected_dir
+    if none_length:
+        assert tick.tick1line.get_markersize() == pytest.approx(0.0)
+    else:
+        assert tick.tick1line.get_markersize() > 0
+
+
+def test_colorbar_tick_colour_applies_to_the_lines_only(qapp, tmp_workdir):
+    module = _render_map(tmp_workdir)
+    module._cbar_tick_color = "#ff0000"
+
+    module._render_current_view()
+
+    tick = module._colorbar.ax.yaxis.get_major_ticks()[0]
+    assert tick.tick1line.get_color() == "#ff0000"
+    # 数字颜色不该被改（用户要的是"刻度颜色"）
+    assert tick.label1.get_color() != "#ff0000"
+
+
+def test_colorbar_tick_colour_defaults_to_black(qapp):
+    module = ModDrtBatch()
+    assert module._colorbar_style().tick_color == ""
+    assert module._colorbar_style().tick_direction == "out"

@@ -197,6 +197,11 @@ class TextStyle:
     # 刻度**数字**（tick labels）的显隐，与轴标题（axis label）不是一回事
     show_tick_labels_x: bool = True
     show_tick_labels_y: bool = True
+    # 纵轴刻度线方向：out（默认）/ in / none（不显示）
+    y_tick_direction: str = "out"
+    # 轴标签是否加粗（X / Y 分别控制）
+    x_label_bold: bool = True
+    y_label_bold: bool = True
     # 轴标签单独的字体 / 字号 / 内容
     # （None = 沿用上面的 family / size，以及渲染时自动生成的文字）
     x_label_family: Optional[str] = None
@@ -236,11 +241,11 @@ def apply_text_and_frame(ax, style: Optional[TextStyle]) -> bool:
         ax.title.set_fontfamily(family)
 
     # 轴标签：内容可手填（支持 $…$ 上下标），字体与字号都可各自覆盖，显隐也独立
-    for axis, visible, text, own_size, own_family in (
+    for axis, visible, text, own_size, own_family, bold in (
             (ax.xaxis, style.show_x_label, style.x_label_text,
-             style.x_label_size, style.x_label_family),
+             style.x_label_size, style.x_label_family, style.x_label_bold),
             (ax.yaxis, style.show_y_label, style.y_label_text,
-             style.y_label_size, style.y_label_family)):
+             style.y_label_size, style.y_label_family, style.y_label_bold)):
         if text is not None:
             ok, _message = validate_mathtext(text)
             # 不成对时退化为纯文本 —— 宁可显示难看，也不让整张图渲染失败
@@ -249,15 +254,24 @@ def apply_text_and_frame(ax, style: Optional[TextStyle]) -> bool:
         if visible:
             axis.label.set_fontsize(max(1.0, float(own_size if own_size else size)))
             axis.label.set_fontfamily(resolve_font(own_family) if own_family else family)
+            axis.label.set_fontweight("bold" if bold else "normal")
 
     # 刻度：粗细与**长度**都可分别控制；标签字号按同一个 size
     # labelbottom / labelleft 控制刻度**数字**是否显示（用户要求纵轴数字可关）
     ax.tick_params(axis="x", width=tick_x, length=length_x, labelsize=size,
                    labelfontfamily=family, labelbottom=bool(style.show_tick_labels_x))
-    ax.tick_params(axis="y", width=tick_y, length=length_y, labelsize=size,
-                   labelfontfamily=family, labelleft=bool(style.show_tick_labels_y))
+    # 纵轴刻度线：三条路（无 / 向外 / 向内）；"不显示" 用 length=0 表达
+    y_dir = (style.y_tick_direction or "out").strip().lower()
+    if y_dir not in ("out", "in", "none"):
+        y_dir = "out"
+    y_len = 0.0 if y_dir == "none" else length_y
+    ax.tick_params(axis="y", width=tick_y, length=y_len, labelsize=size,
+                   labelfontfamily=family, labelleft=bool(style.show_tick_labels_y),
+                   direction="out" if y_dir == "none" else y_dir)
     ax.tick_params(which="minor", axis="x", width=tick_x, length=length_x * 0.6)
-    ax.tick_params(which="minor", axis="y", width=tick_y, length=length_y * 0.6)
+    ax.tick_params(which="minor", axis="y", width=tick_y,
+                   length=0.0 if y_dir == "none" else y_len * 0.6,
+                   direction="out" if y_dir == "none" else y_dir)
 
     for spine_object in ax.spines.values():
         spine_object.set_linewidth(spine)
