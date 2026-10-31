@@ -4620,3 +4620,66 @@ if self._cbar_tick_color:      # 已经选过 -> 再点一次 = 恢复默认
 
 **带状态的切换按钮**（再点一次 = 反向操作）在"确认型"操作上极易误伤。
 颜色、文件这类"设置一次"的控件应保持幂等：点一次就取一次，恢复默认单独给入口。
+
+---
+
+# 70. 修：刻度颜色"改了没变化"的两处真坑
+
+## 70.1 现象
+
+用户设 `刻度方向 = 向内`、`刻度颜色 = #ffffff`，画面仍看不到任何变化。
+
+## 70.2 两个独立原因（都不是"没绑定控件"）
+
+### 坑 1：直接 `line.set_color()` 会被绘制时重建冲掉
+
+`Colorbar.update_ticks()` 会在每次绘制时按 `_major_tick_kw` **重建**刻度 artist，
+我原先直接对 `tick1line/tick2line` 调 `set_color()`，颜色只在"重建前"有效：
+
+```
+apply_colorbar_style 里设成绿色 -> update_ticks() 重建 -> 又变回黑色
+```
+
+修法：改走 `tick_params(color=...)`（matplotlib 会把它存进 `_major_tick_kw`，
+重建后仍然生效），**然后**把 `labelcolor` 还原成变化前的颜色 ——
+因为 `tick_params(color=)` 会连数字一起染色，而用户明确要求"只改刻度线"。
+
+### 坑 2：`direction='in'` 的刻度被色块整片盖住
+
+色条的 `QuadMesh` 默认 zorder 更高，向内刻度画在色条内部就被吞掉：
+
+```
+zorder: tickLine ~2   QuadMesh ~0? 实测刻度在下层
+```
+
+修法：把所有 major/minor 刻度线 `set_zorder(10)`，确保画在色块之上。
+
+## 70.3 验证方式升级：数像素，而不是读属性
+
+前两次我都是"读 `tick1line.get_color()` 断言等于设定值"，两次都通过了，
+但画面其实没变 —— 属性对不等于画出来了。现在改为**在最终画布上数像素**：
+
+```python
+buffer = np.asarray(module.canvas.buffer_rgba())[:, :, :3]
+green = ((buffer[:,:,1] > 200) & (buffer[:,:,0] < 80) & (buffer[:,:,2] < 80)).sum()
+assert green > 50
+```
+
+实测：`LINE #00ff00 / LABEL black / GREEN_PIXELS 405`，渲染图里刻度清晰可见，
+数字保持黑色。
+
+## 70.4 新增测试
+
+* `test_tick_colour_is_actually_visible_in_the_final_canvas`（像素计数 > 50）；
+* `test_tick_colour_lines_are_above_the_colour_mesh`（`zorder >= 10`）；
+* 保留既有的"数字不变色"断言。
+
+`tests/test_colorbar_style.py` 现在 **44 项**全部通过。
+
+## 70.5 教训
+
+对 matplotlib 的**刻度**做外观修改时：
+
+1. 优先用 `tick_params(...)`，别直接摸 artist —— 它们会被重建；
+2. `tick_params(color=)` 一定同时染数字，需要"只改线"就得随后还原 `labelcolor`；
+3. 验证要看画面（像素/截图），只看属性会漏掉"被遮挡""被重建"这两类问题。

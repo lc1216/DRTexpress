@@ -39,7 +39,7 @@ class ColorbarStyle:
     fraction: float = 0.035
     # 刻度线方向：out（向外，默认）/ in（向内）/ none（不显示）
     tick_direction: str = "out"
-    # 刻度线颜色；空字符串 = 沿用默认（黑）
+    # 刻度线颜色；空字符串 = 沿用默认（黑）。**只作用于刻度线**，数字保持原色
     tick_color: str = ""
     # 颜色条的**纵向长短**：0 表示与主图等高；0.5 表示一半高度（matplotlib 的 shrink）
     shrink: float = 0.0
@@ -133,14 +133,34 @@ def apply_colorbar_style(colorbar, style: Optional[ColorbarStyle]) -> bool:
         # 老版本 matplotlib 不支持 labelfontfamily，退回只设几何
         colorbar.ax.tick_params(**tick_kwargs)
 
-    # 刻度线颜色（只改线，不改数字颜色）
+    # 刻度线：**只改线**，不动数字（用户明确要求数字保持原本颜色）。
+    #
+    # 两个坑（都实测踩过）：
+    # 1) 直接 `line.set_color()` 会被 `Colorbar.update_ticks()` 在绘制时重建刻度而冲掉，
+    #    必须走 `tick_params(color=...)`（它写进 `_major_tick_kw`，重建后仍生效）；
+    # 2) `tick_params(color=...)` 会连**数字**一起染色，所以随后要把 labelcolor 还原成
+    #    变化前的颜色，保证"只改线"。
     if style.tick_color:
-        for axis in (colorbar.ax.yaxis, colorbar.ax.xaxis):
-            for tick in list(axis.get_major_ticks()) + list(axis.get_minor_ticks()):
-                for line in (getattr(tick, "tick1line", None),
-                             getattr(tick, "tick2line", None)):
-                    if line is not None:
-                        line.set_color(style.tick_color)
+        label_colour = "black"
+        try:
+            major = colorbar.ax.yaxis.get_major_ticks()
+            if major:
+                label_colour = major[0].label1.get_color()
+        except Exception:
+            pass
+        try:
+            colorbar.ax.tick_params(axis="both", which="both", color=style.tick_color)
+            colorbar.ax.tick_params(axis="both", which="both", labelcolor=label_colour)
+        except Exception:
+            pass
+
+    # 提到色块之上：`direction='in'` 时刻度画在色条内部，zorder 低于 QuadMesh 会被盖住
+    for axis in (colorbar.ax.yaxis, colorbar.ax.xaxis):
+        for tick in list(axis.get_major_ticks()) + list(axis.get_minor_ticks()):
+            for line in (getattr(tick, "tick1line", None),
+                         getattr(tick, "tick2line", None)):
+                if line is not None:
+                    line.set_zorder(10.0)
 
     # 标签：内容可手填（支持 $…$ 上下标），字号/显隐独立控制
     if style.label_text is not None:

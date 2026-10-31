@@ -524,3 +524,36 @@ def test_tick_colour_survives_extra_redraws(qapp, tmp_workdir):
 
     tick = module._colorbar.ax.yaxis.get_major_ticks()[0]
     assert tick.tick1line.get_color() == "#ff0000"
+
+
+def test_tick_colour_is_actually_visible_in_the_final_canvas(qapp, tmp_workdir):
+    """回归：直接 `line.set_color()` 会被 `Colorbar.update_ticks()` 在绘制时冲掉，
+
+    而且 `direction='in'` 的刻度 zorder 低于色块会被整片颜色盖住 ——
+    两者都会让"改了颜色但画面没变化"。这里数像素，确保真的画出来了。
+    """
+    import numpy as np
+
+    module = _render_map(tmp_workdir)
+    module.spin_cbar_tick_len.setValue(12.0)
+    module.spin_cbar_tick_width.setValue(2.0)
+    module.dd_cbar_tick_dir.setCurrentIndex(1)        # 向内
+    module._cbar_tick_color = "#00ff00"               # 纯绿，便于计数
+
+    module._render_current_view()
+
+    buffer = np.asarray(module.canvas.buffer_rgba())[:, :, :3]
+    green = int(((buffer[:, :, 1] > 200) & (buffer[:, :, 0] < 80)
+                 & (buffer[:, :, 2] < 80)).sum())
+    assert green > 50, f"画面上几乎看不到绿色刻度线（{green} 个像素）"
+
+
+def test_tick_colour_lines_are_above_the_colour_mesh(qapp, tmp_workdir):
+    module = _render_map(tmp_workdir)
+    module.dd_cbar_tick_dir.setCurrentIndex(1)
+    module._cbar_tick_color = "#00ff00"
+
+    module._render_current_view()
+
+    tick = module._colorbar.ax.yaxis.get_major_ticks()[0]
+    assert tick.tick1line.get_zorder() >= 10.0, "向内刻度必须画在色块之上"
