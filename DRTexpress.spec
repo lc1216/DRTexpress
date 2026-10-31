@@ -88,7 +88,8 @@ a = Analysis(
     hiddenimports=_hidden,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    # 把 matplotlib 缓存指到 %LOCALAPPDATA%，避免在程序目录生成 tmpXXXX
+    runtime_hooks=[os.path.join("packaging", "rthook_mplconfig.py")],
     excludes=_excludes,
     noarchive=False,
 )

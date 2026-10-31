@@ -610,6 +610,23 @@ python -m PyInstaller --noconfirm --clean DRTexpress.spec
 * **换了机器闪退**：先在命令行跑一次看报错：
   `dist\DRTexpress\DRTexpress.exe`（若无输出，把 spec 的 `console` 临时改成 `True` 重新打包）。
 
+### 如果 exe 旁边出现 `tmpXXXX` 文件夹
+
+里面只有一个 `fontlist-v390.json`（约 86 KB），这是 **matplotlib 的字体缓存**。
+matplotlib 找不到可写的配置/缓存目录时会退回 `tempfile.mkdtemp()`；若 `%TEMP%` 也不可写，
+`tempfile.gettempdir()` 会回退到**当前工作目录**（也就是 exe 所在目录）。
+
+打包版已加运行时钩子 `packaging/rthook_mplconfig.py`，按顺序尝试：
+
+1. `%MPLCONFIGDIR%`（若已指定则不抢）
+2. `%LOCALAPPDATA%\DRTexpress\mplconfig`
+3. `%APPDATA%\DRTexpress\mplconfig`
+4. `%TEMP%\DRTexpress\mplconfig`
+
+正常情况下缓存会落到第 2 项，**不会**在程序目录生成 `tmpXXXX`。
+若仍然出现，说明这台机器上 1~4 全部不可写（受限账户/组策略锁了 TEMP），
+此时删掉该文件夹即可，不影响程序功能。
+
 ### 实测结果（本仓库当前配置）
 
 * 构建耗时约 2 分钟；产物体积 **922 MB**（目录 1500+ 个文件）；
