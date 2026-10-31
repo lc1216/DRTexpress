@@ -190,14 +190,34 @@ def _ridge_module(tmp_workdir):
     return module
 
 
-def test_ridge_plot_uses_step_index_label_without_voltage(qapp, tmp_workdir):
-    """山脉图现在画的是"曲线连成的连续场"，纵轴是行号（不再是 γ + 层偏移）。"""
+def test_ridge_plot_uses_cascade_label_without_voltage(qapp, tmp_workdir):
+    """山脉图是"叠曲线 + 层偏移"，所以纵轴标签是 "γ + Cascade Offset"。"""
     module = _ridge_module(tmp_workdir)
     module.cb_axis_voltage.setChecked(False)
 
     module._render_current_view()
 
-    assert "Step Index" in module.ax.get_ylabel()
+    assert "Cascade Offset" in module.ax.get_ylabel()
+
+
+def test_ridge_voltage_ticks_span_the_axis(qapp, tmp_workdir):
+    """回归：Ridge 分支里曾有一段重复代码用**行号**设刻度，
+
+    覆盖了"行号 × 层间距"的换算，于是 1.5/4.3/1.5 三个标签全挤在轴底部。
+    """
+    module = _ridge_module(tmp_workdir)
+    module.cb_axis_voltage.setChecked(True)
+
+    module._render_current_view()
+
+    labels = [text.get_text() for text in module.ax.get_yticklabels()]
+    assert labels == ["1.5", "4.3", "1.5"], labels
+    ticks = [float(value) for value in module.ax.get_yticks()]
+    low, high = module.ax.get_ylim()
+    span = high - low
+    assert len(ticks) == 3
+    assert ticks[1] - ticks[0] > 0.2 * span, f"刻度未铺开：{ticks}"
+    assert ticks[2] - ticks[1] > 0.2 * span, f"刻度未铺开：{ticks}"
 
 
 def test_ridge_plot_shows_potential_axis_when_voltage_is_on(qapp, tmp_workdir):

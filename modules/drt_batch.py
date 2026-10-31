@@ -2200,26 +2200,6 @@ class ModDrtBatch(QWidget):
                     
                 if x_col in ["Tau_s", "Freq_Hz"]:
                     self.ax.set_xscale('log')
-                # 纵轴用电压时，标签也要跟着变成电位（之前只有 2D 热图接了这套，
-                # 山脉图仍显示 "Gamma_Ohm + Cascade Offset"，用户报告过）
-                v_enabled, v_start, v_end, v_back = self._voltage_axis()
-                # 这张图现在画的是**连续场**（行号 × τ），不再是"γ + 层偏移"的叠曲线，
-                # 所以纵轴标签与刻度都按行号来（电压模式下贴折叠刻度标签）。
-                v_enabled, v_start, v_end, v_back = self._voltage_axis()
-                ridge_ylabel = ("Potential (V)" if v_enabled
-                                else "Chronological Step Index (p -> n)")
-                self._apply_scientific_grid(
-                    self.ax, "DRT Ridge Plot Profile", x_col, ridge_ylabel)
-
-                if v_enabled and valid_files_count >= 2:
-                    bottom_shift = (float(self.spin_bottom_label_shift.value())
-                                    if hasattr(self, "spin_bottom_label_shift") else 0.0)
-                    top_shift = (float(self.spin_top_label_shift.value())
-                                 if hasattr(self, "spin_top_label_shift") else 0.0)
-                    stops = folded_tick_positions(valid_files_count, bottom_shift, top_shift)
-                    self.ax.set_yticks(stops)
-                    self.ax.set_yticklabels(
-                        [f"{v_start:g}", f"{v_end:g}", f"{v_back:g}"])
 
             elif "3D Relief" in style:
                 # 用户要求：**只给曲面着色，曲线下方不填充**。
