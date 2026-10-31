@@ -4322,3 +4322,64 @@ ax.set_position([...x0 + shift...]); colorbar.ax.set_position([...x0 + shift...]
 * `_center_plot_group` 平移的是**原始位置**；`set_box_aspect` 仍会在其中居中收缩，
   所以画框比例变化时整组依然居中，但主图与色条的间距会随比例略有变化；
 * 该居中只对"主图 + 单个色条"的组合生效（本项目目前都是这种情况）。
+
+---
+
+# 65. 颜色条"纵向长短"控件 + 平头复核
+
+## 65.1 用户要求
+
+> 我希望可以控制颜色bar的纵向的长短，0.0 表示长短与左图纵向一致，其他值则是根据值来变动。
+> 箭头平头控制失效了。
+
+## 65.2 纵向长短
+
+* `ColorbarStyle` 增加 `shrink`（默认 **0.0**）；
+* `_create_colorbar` 里：`shrink > 0` 才把它传给 `fig.colorbar(..., shrink=…)`，
+  `0` 表示**不传**（= 与主图等高），正好对上"0.0 表示与图纵向一致"；
+* Colorbar Settings 新增 **`与图长度`** 数字框（0~1，步进 0.05），tooltip 写明"0 = 与主图等高"；
+* 收缩后 matplotlib 会自动纵向居中，无需额外处理。
+
+实测（主图高 0.633）：
+
+| `与图长度` | 色条高 | 与主图之比 |
+|---|---|---|
+| 0.00 | 0.625 | **0.99**（等高） |
+| 0.60 | 0.462 | 0.73 |
+| 0.30 | 0.231 | 0.36 |
+
+注意这是 matplotlib `shrink` 的语义：它按"可用区域"收缩，所以比例不是严格线性
+（0.6 得到 0.73），但方向单调、可预期。
+
+## 65.3 "平头失效"复核：代码里是好的
+
+我在本机复现（含用户那种"设了越界颜色 → extend=both"的场景）：
+
+```
+2D Map    flat=False  colorbar.extend=both   contour.extend=both
+2D Map    flat=True   colorbar.extend=neither contour.extend=neither
+3D Relief flat=False  colorbar.extend=both
+3D Relief flat=True   colorbar.extend=neither
+```
+
+勾选后确实从 `both` 变成 `neither`（箭头消失）。并且新增了回归测试
+`test_flat_ends_still_work_with_custom_overflow_colour` 钉住这个场景。
+
+**最可能的原因：应用没有重启。** 我改的是 Python 源码，正在运行的 GUI 进程不会热更新 ——
+必须关掉窗口重新启动，才能看到新行为。之前"颜色条标签不显示"也属于同一类现象
+（修复提交在前、截图在后，但进程仍是旧的）。
+
+## 65.4 验证
+
+`tests/test_colorbar_style.py` **34 项**，新增 5 项：
+
+* `test_shrink_default_means_same_height_as_the_plot`（默认 0 且描述里写"与图等高"）；
+* `test_shrink_controls_the_colorbar_height[0.0|0.6|0.3]`（0 时比值 >0.9，
+  收缩时 <0.9 且**纵向居中**）；
+* `test_flat_ends_still_work_with_custom_overflow_colour`（越界颜色存在时平头依然生效）。
+
+## 65.5 诚实边界
+
+* `shrink` 比例非严格线性（见上表），若要"精确 50% 高度"需要自己算 rect，
+  这里优先用 matplotlib 的标准语义；
+* `与图长度` 只影响纵向，横向宽度由 `fraction` 控制（尚未做成控件）。

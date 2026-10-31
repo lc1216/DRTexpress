@@ -37,12 +37,15 @@ class ColorbarStyle:
     # 这两个是创建 colorbar 时的参数，改完必须重绘才生效。
     pad: float = 0.02
     fraction: float = 0.035
+    # 颜色条的**纵向长短**：0 表示与主图等高；0.5 表示一半高度（matplotlib 的 shrink）
+    shrink: float = 0.0
 
     def describe(self) -> str:
         parts = ["平头" if self.flat_ends else "尖头"]
         parts.append(f"间隔 {self.tick_step:g}" if self.tick_step > 0 else "间隔 自动")
         parts.append(f"{self.label_family} {self.label_size:g}pt")
         parts.append(f"间距 {self.pad:g}")
+        parts.append("长度 与图等高" if self.shrink <= 0 else f"长度 {self.shrink:g}×")
         return "，".join(parts)
 
 

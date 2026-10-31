@@ -395,3 +395,43 @@ def test_plot_and_colorbar_group_is_centred(qapp, tmp_workdir, style_keyword):
     bar = module._colorbar.ax.get_position()
     center = (main.x0 + bar.x1) / 2.0
     assert center == pytest.approx(0.5, abs=0.05), f"{style_keyword} 图组未居中：{center:.3f}"
+
+
+# ------------------------------------------------ 纵向长短（与图等高 = 0）
+def test_shrink_default_means_same_height_as_the_plot(qapp):
+    module = ModDrtBatch()
+    assert module.spin_cbar_shrink.value() == pytest.approx(0.0)
+    assert "与图等高" in module._colorbar_style().describe()
+
+
+@pytest.mark.parametrize("shrink", [0.0, 0.6, 0.3])
+def test_shrink_controls_the_colorbar_height(qapp, tmp_workdir, shrink):
+    module = _render_map(tmp_workdir)
+    module.spin_cbar_shrink.setValue(shrink)
+
+    module._render_current_view()
+
+    main = module.ax.get_position()
+    bar = module._colorbar.ax.get_position()
+    ratio = bar.height / main.height
+    if shrink <= 0:
+        assert ratio > 0.9, f"0 应当与图等高，实际 {ratio:.2f}"
+    else:
+        assert ratio < 0.9, f"{shrink} 应当明显更短，实际 {ratio:.2f}"
+        # 收缩后纵向仍居中
+        assert bar.y0 + bar.height / 2 == pytest.approx(
+            main.y0 + main.height / 2, abs=0.06)
+
+
+def test_flat_ends_still_work_with_custom_overflow_colour(qapp, tmp_workdir):
+    """用户遇到的场景：设了越界颜色（extend=both）后，勾平头应当消掉箭头。"""
+    module = _render_map(tmp_workdir)
+    module.edit_over.setText("#b40927")
+
+    module.cb_cbar_flat.setChecked(False)
+    module._render_current_view()
+    assert module._colorbar.extend in ("both", "max"), module._colorbar.extend
+
+    module.cb_cbar_flat.setChecked(True)
+    module._render_current_view()
+    assert module._colorbar.extend == "neither", "平头未生效"

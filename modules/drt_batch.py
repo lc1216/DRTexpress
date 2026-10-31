@@ -1382,6 +1382,17 @@ class ModDrtBatch(QWidget):
         self.spin_cbar_pad.setToolTip("颜色条与主图之间的横向距离（改完会重绘）")
         self.spin_cbar_pad.valueChanged.connect(self._render_current_view)
         grid.addWidget(self.spin_cbar_pad, 4, 1)
+
+        grid.addWidget(QLabel("与图长度"), 4, 2)
+        self.spin_cbar_shrink = QDoubleSpinBox()
+        self.spin_cbar_shrink.setRange(0.0, 1.0)
+        self.spin_cbar_shrink.setDecimals(2)
+        self.spin_cbar_shrink.setSingleStep(0.05)
+        self.spin_cbar_shrink.setValue(0.0)
+        self.spin_cbar_shrink.setMaximumWidth(110)
+        self.spin_cbar_shrink.setToolTip("0 = 与主图等高；0.5 = 半高；数值越小色条越短")
+        self.spin_cbar_shrink.valueChanged.connect(self._render_current_view)
+        grid.addWidget(self.spin_cbar_shrink, 4, 3)
         grid.addWidget(QLabel("刻度数字字体"), 3, 2)
         self.dd_cbar_font = QComboBox()
         for family in available_font_families():
@@ -1424,6 +1435,7 @@ class ModDrtBatch(QWidget):
             label_text=self._cbar_label_spec().text,
             label_visible=self._cbar_label_spec().visible,
             pad=_value("spin_cbar_pad", 0.02),
+            shrink=_value("spin_cbar_shrink", 0.0),
         )
 
     def _create_colorbar(self, mappable, extend=None, label=None):
@@ -1434,11 +1446,15 @@ class ModDrtBatch(QWidget):
         （表现为"颜色条标签没有显示"）。
         """
         style = self._colorbar_style()
+        extra = {}
+        if style.shrink > 0:
+            # 0 = 与图等高（不传 shrink）；>0 按比例收缩，matplotlib 会自动纵向居中
+            extra["shrink"] = float(np.clip(style.shrink, 0.05, 1.0))
         cbar = self.fig.colorbar(
             mappable, ax=self.ax, fraction=style.fraction, pad=style.pad,
             extend=resolve_extend(extend if extend is not None
                                   else self._color_limits_for([0.0, 1.0]).extend,
-                                  style.flat_ends))
+                                  style.flat_ends), **extra)
         if label:
             cbar.set_label(label, fontweight='bold')     # 默认标签先设
         apply_colorbar_style(cbar, style)                # 自定义标签/字号/显隐后设
