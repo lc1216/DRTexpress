@@ -4683,3 +4683,53 @@ assert green > 50
 1. 优先用 `tick_params(...)`，别直接摸 artist —— 它们会被重建；
 2. `tick_params(color=)` 一定同时染数字，需要"只改线"就得随后还原 `labelcolor`；
 3. 验证要看画面（像素/截图），只看属性会漏掉"被遮挡""被重建"这两类问题。
+
+---
+
+# 71. 山脉图缺少颜色条（颜色编码层序号却没有色标）
+
+## 71.1 问题
+
+用户指出：Ridge Plot 模式没有颜色条。
+
+而这条图的**颜色本身编码了信息**——每条曲线按层序号取色：
+
+```python
+line_color = plt.get_cmap(cmap_key)(idx / max(1, valid_files_count - 1))
+```
+
+没有色标，这条映射就是"隐形的"：读者只能猜颜色代表什么。
+
+## 71.2 改法
+
+在 Ridge 分支里补一条 `ScalarMappable` 色标，值域就是层序号 `0 … n-1`：
+
+```python
+mappable = ScalarMappable(norm=Normalize(0, valid_files_count - 1),
+                          cmap=plt.get_cmap(cmap_key))
+self._create_colorbar(mappable, extend="neither", label="Step index (p → n)")
+```
+
+* 走统一的 `_create_colorbar`，所以"间距/长度/平头/刻度方向/刻度颜色/标签"全部照样生效；
+* 与其它风格一致：与主图**等高**、整体**居中**（实测 `dh=0.0000 center=0.500`）；
+* 顺手删掉 Ridge 分支里重复的两行 `max_peak/vertical_spacing` 初始化。
+
+## 71.3 验证
+
+* 实测：`CB True`，标签 `Step index (p → n)`，刻度 `0 5 10 15 20 25`；
+* 渲染图确认色标在右侧、与图等高、刻度方向/颜色等设置同样作用于它。
+
+## 71.4 测试调整
+
+* 原先的 `test_ridge_has_no_colorbar_and_clears_the_stale_reference` 语义已过时
+  （Ridge 现在**有**色标）。拆成两条：
+  * `test_style_without_colorbar_clears_the_stale_reference` —— 用 **Plane Curve**
+    （确实不画色标）验证"旧引用被清空"；
+  * `test_ridge_has_a_step_index_colorbar` —— 断言有标签、有刻度、与主图等高居中。
+
+`tests/test_colorbar_style.py` + `tests/test_voltage_axis.py` 共 58 项通过。
+
+## 71.5 诚实边界
+
+* 色标显示的是**层序号**（0 起），不是电压；电压模式下纵轴已有电压刻度，
+  若色标也标电压会重复。需要的话可以改成"电压"标签，但两者含义不同（色 → 第几条谱）。

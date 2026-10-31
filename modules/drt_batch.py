@@ -2165,6 +2165,18 @@ class ModDrtBatch(QWidget):
                     self.ax.fill_between(xv, y_base, y_wave, facecolor=line_color, edgecolor='whitesmoke', linewidth=0.3, alpha=0.85, zorder=idx)
                     self.ax.plot(xv, y_wave, color='black', linewidth=0.8, alpha=0.9, zorder=idx + 0.5)
 
+
+                # 颜色编码"第几条谱"（层序号），却没有色标 —— 这里补一条
+                if valid_files_count >= 2:
+                    from matplotlib.cm import ScalarMappable
+                    from matplotlib.colors import Normalize
+
+                    mappable = ScalarMappable(
+                        norm=Normalize(vmin=0, vmax=valid_files_count - 1),
+                        cmap=plt.get_cmap(cmap_key))
+                    mappable.set_array([])
+                    self._create_colorbar(mappable, extend="neither",
+                                          label="Step index (p → n)")
                 if x_col in ["Tau_s", "Freq_Hz"]:
                     self.ax.set_xscale('log')
                 # 纵轴用电压时，标签也要跟着变成电位

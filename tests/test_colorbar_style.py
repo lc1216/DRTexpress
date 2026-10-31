@@ -336,10 +336,23 @@ def test_every_style_applies_the_colorbar_settings(qapp, tmp_workdir, style_keyw
     assert tick.label1.get_fontsize() == pytest.approx(14.0), style_keyword
 
 
-def test_ridge_has_no_colorbar_and_clears_the_stale_reference(qapp, tmp_workdir):
-    """山脉图不画颜色条；渲染后 `_colorbar` 必须是 None，不能留上一次的失效引用。"""
+def test_style_without_colorbar_clears_the_stale_reference(qapp, tmp_workdir):
+    """不画颜色条的风格（Plane Curve）渲染后，`_colorbar` 必须是 None。"""
     module = _render_map(tmp_workdir)          # 先渲染 2D Map，产生一个颜色条
     assert module._colorbar is not None
+    styles = [module.dd_render_style.itemText(i)
+              for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(styles) if "Plane Curve" in text))
+
+    module._render_current_view()
+
+    assert module._colorbar is None, "不画颜色条时不应残留旧引用"
+
+
+def test_ridge_has_a_step_index_colorbar(qapp, tmp_workdir):
+    """山脉图用颜色编码"第几条谱"，因此必须有色标（用户指出缺色标）。"""
+    module = _render_map(tmp_workdir)
     styles = [module.dd_render_style.itemText(i)
               for i in range(module.dd_render_style.count())]
     module.dd_render_style.setCurrentIndex(
@@ -347,7 +360,16 @@ def test_ridge_has_no_colorbar_and_clears_the_stale_reference(qapp, tmp_workdir)
 
     module._render_current_view()
 
-    assert module._colorbar is None, "山脉图没有颜色条，不应残留旧引用"
+    colorbar = module._colorbar
+    assert colorbar is not None, "山脉图应当有颜色条"
+    assert "Step index" in colorbar.ax.get_ylabel()
+    ticks = [float(value) for value in colorbar.get_ticks()]
+    assert len(ticks) >= 3 and ticks[0] == pytest.approx(0.0)
+    # 色标与主图等高且居中
+    main = module.ax.get_position()
+    bar = colorbar.ax.get_position()
+    assert bar.height == pytest.approx(main.height, abs=1e-3)
+    assert (main.x0 + bar.x1) / 2 == pytest.approx(0.5, abs=0.05)
 
 
 # ------------------------------------------------ 标签不被默认值覆盖 / 图组居中
