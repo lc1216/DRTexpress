@@ -187,7 +187,10 @@ def solve_nonneg_qp(A, b, penalty, lam, n_base, l1_shift=None, ridge=1e-7):
     # 而那个解仍满足它自己问题的 KKT 条件，因此自检发现不了。
     P = 2.0 * H
     candidate = _osqp_solution(P, f)
-    if candidate is None or _kkt_violation(P, f, candidate) > _KKT_TOLERANCE:
+    if candidate is None:
+        candidate = _nnls_via_augmented_design(A, b, penalty, lam, f, n_base=n_base, ridge=ridge)
+    elif _kkt_violation(P, f, candidate) > _KKT_TOLERANCE:
+        _warn_osqp_fallback("KKT 残差超过容差")
         candidate = _nnls_via_augmented_design(A, b, penalty, lam, f, n_base=n_base, ridge=ridge)
     return _clip_non_negative(candidate)
 
@@ -212,8 +215,10 @@ def _osqp_solution(P, f):
                 solver="osqp", eps_abs=1e-9, eps_rel=1e-9, max_iter=100000,
             )
     except Exception:
+        _warn_osqp_fallback("调用 OSQP 失败")
         return None
     if y is None:
+        _warn_osqp_fallback("OSQP 返回 None")
         return None
     return y * inv_scale
 
@@ -255,6 +260,18 @@ def _nnls_via_augmented_design(A, b, penalty, lam, f, n_base=0, ridge=1e-7):
 
 
 _WARNED_NON_NEGATIVE = False
+_WARNED_OSQP_FALLBACK = False
+
+
+def _warn_osqp_fallback(reason: str) -> None:
+    """OSQP 快速路径不可用时只提示一次（每个进程），避免每次反演都刷日志。"""
+    global _WARNED_OSQP_FALLBACK
+    if _WARNED_OSQP_FALLBACK:
+        return
+    _WARNED_OSQP_FALLBACK = True
+    _LOGGER.warning(
+        "OSQP 快速路径不可用或未通过 KKT 校验（%s），已回退到 NNLS 求解；"
+        "结果仍可用，但反演会更慢。请检查 osqp 是否正确安装。", reason)
 
 
 def _clip_non_negative(x, tol=1e-9):

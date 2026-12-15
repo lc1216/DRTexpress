@@ -180,6 +180,7 @@ class ModDrtSingle(QWidget):
         self.worker = None
         self.peak_worker = None
         self.kk_worker = None
+        self.robustness_worker = None
         self.plot_panel = PlotPanel()
         self.current_filename = "EIS_Data"
         self._init_ui()
@@ -212,7 +213,48 @@ class ModDrtSingle(QWidget):
         self.log_ready.emit(f"🖐️ 峰位更新: 共 {len(taus)} 个峰，中心时间常数: " + 
                             ", ".join([f"{t:.2e}s" for t in taus]))
 
+    # ------------------------------------------------------------ 任务状态
+    def _running_workers(self):
+        return [worker for worker in (self.worker, self.peak_worker, self.kk_worker,
+                                      self.robustness_worker)
+                if worker is not None and worker.isRunning()]
+
+    def _is_busy(self) -> bool:
+        """是否有后台计算在跑。
+
+        多个 QThread 共用同一个 `data_state`：反演/分峰/KK/稳健性任一在运行时
+        不允许再启动另一个，也不允许加载或裁剪数据（迟到的结果会按旧数据覆盖新数据）。
+        """
+        return bool(self._running_workers())
+
+    def _begin_task(self) -> bool:
+        if self._is_busy():
+            self.log_ready.emit("⏳ 上一个计算尚未完成，请等待其结束后再试。")
+            return False
+        self.ctrl_panel.enable_processing(False)
+        self.ctrl_panel.enable_post_processing(False)
+        return True
+
+    def _finish_task(self) -> None:
+        """后台任务结束（成功/失败/取消）后的统一交还：按钮按现有数据状态恢复。"""
+        self.ctrl_panel.enable_processing(True)
+        state = self.data_state
+        ready = state.gamma is not None or state.kk_result is not None
+        self.ctrl_panel.enable_post_processing(bool(ready))
+
+    def _invalidate_derived(self) -> None:
+        """基线结果变了（新反演 / 换数据 / 裁剪）：清掉按旧结果算出的派生输出。"""
+        self.data_state.gamma_peaks = None
+        self.data_state.gamma_peak_sum = None
+        self.data_state.peak_params = None
+        self.data_state.robustness = None
+        self.data_state.kk_fit_residual = None
+        self.plot_panel.interactive_peaks = []
+
     def _handle_data_load(self):
+        if self._is_busy():
+            self.log_ready.emit("⏳ 计算进行中，暂不能加载新数据（请等待当前任务结束）。")
+            return
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Load EIS Data", "", "Text/CSV Files (*.txt *.csv);;All Files (*)"
         )
@@ -232,6 +274,7 @@ class ModDrtSingle(QWidget):
 
             self.data_state.clear_results()
             self.data_state.robustness = None
+            self.plot_panel.interactive_peaks = []
             self.data_state.freq = f_vec
             self.data_state.Z_exp = Z
             self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
@@ -248,6 +291,9 @@ class ModDrtSingle(QWidget):
             self.log_ready.emit(f"❌ 文件读取崩溃: {str(e)}")
 
     def _handle_freq_trim(self, f_min: float, f_max: float):
+        if self._is_busy():
+            self.log_ready.emit("⏳ 计算进行中，暂不能裁剪频段（请等待当前任务结束）。")
+            return
         if self.raw_freq is None or self.raw_Z is None:
             QMessageBox.warning(self, "Warning", "请先加载原始 EIS 数据！")
             return
@@ -261,6 +307,7 @@ class ModDrtSingle(QWidget):
             return
 
         self.data_state.clear_results()
+        self.plot_panel.interactive_peaks = []
         self.data_state.freq = self.raw_freq[mask]
         self.data_state.Z_exp = self.raw_Z[mask]
 
@@ -270,16 +317,19 @@ class ModDrtSingle(QWidget):
         self._refresh_plot()
 
     def _start_inversion(self, config: DRTConfig):
-        self.ctrl_panel.enable_processing(False)
+        if not self._begin_task():
+            return
         self.worker = GlobalInversionWorker(self.data_state, config)
         self.worker.log_msg.connect(self.log_ready.emit)
         self.worker.error.connect(self.log_ready.emit)
         self.worker.result_ready.connect(self._handle_inversion_result)
-        self.worker.work_done.connect(lambda: self.ctrl_panel.enable_processing(True))
+        self.worker.work_done.connect(self._finish_task)
         self.worker.start()
 
     def _handle_inversion_result(self, result):
         """接收 DRTResult（唯一引擎的产出）。"""
+        # 旧的峰形/稳健性/拟合残差都是按旧 γ 算的，新反演一来必须失效
+        self._invalidate_derived()
         self.data_state.tau_vec = result.tau
         self.data_state.gamma = result.gamma
         self.data_state.gamma_lower = result.gamma_lower
@@ -300,18 +350,19 @@ class ModDrtSingle(QWidget):
         if self.data_state.gamma is None:
             self.log_ready.emit("❌ 无法分峰：请先执行 2. Run Global Inversion 获取 DRT 曲线。")
             return
-            
+        if not self._begin_task():
+            return
+
         num_peaks = self.ctrl_panel.spin_peaks.value()
         mode = self.ctrl_panel.dd_peak_mode.currentText()
         manual_str = self.ctrl_panel.edit_manual_tau.text().strip() if hasattr(self.ctrl_panel, 'edit_manual_tau') else ""
         
-        self.ctrl_panel.enable_post_processing(False)
         self.peak_worker = PeakDeconvWorker(self.data_state, num_peaks, mode, manual_str,
                                             config=self.ctrl_panel.get_config())
         self.peak_worker.log_msg.connect(self.log_ready.emit)
         self.peak_worker.error.connect(self.log_ready.emit)
         self.peak_worker.result_ready.connect(self._handle_peak_result)
-        self.peak_worker.work_done.connect(lambda: self.ctrl_panel.enable_post_processing(True))
+        self.peak_worker.work_done.connect(self._finish_task)
         self.peak_worker.start()
 
     def _handle_peak_result(self, res):
@@ -328,13 +379,13 @@ class ModDrtSingle(QWidget):
         if self.data_state.Z_exp is None:
             self.log_ready.emit("❌ 无法检验：请先加载 EIS 数据。")
             return
-            
-        self.ctrl_panel.enable_post_processing(False)
+        if not self._begin_task():
+            return
         self.kk_worker = KKWorker(self.data_state, config=self.ctrl_panel.get_config())
         self.kk_worker.log_msg.connect(self.log_ready.emit)
         self.kk_worker.error.connect(self.log_ready.emit)
         self.kk_worker.result_ready.connect(self._handle_kk_result)
-        self.kk_worker.work_done.connect(lambda: self.ctrl_panel.enable_post_processing(True))
+        self.kk_worker.work_done.connect(self._finish_task)
         self.kk_worker.start()
 
     def _handle_kk_result(self, payload):
@@ -400,14 +451,13 @@ class ModDrtSingle(QWidget):
         if self.data_state.freq is None or self.data_state.Z_exp is None:
             QMessageBox.warning(self, "Warning", "请先加载实测谱数据！")
             return
-        self.ctrl_panel.btn_assess_robustness.setEnabled(False)
+        if not self._begin_task():
+            return
         self.robustness_worker = RobustnessWorker(self.data_state, self.ctrl_panel.get_config())
         self.robustness_worker.log_msg.connect(self.log_ready.emit)
         self.robustness_worker.error.connect(self.log_ready.emit)
         self.robustness_worker.result_ready.connect(self._handle_robustness_result)
-        self.robustness_worker.work_done.connect(
-            lambda: self.ctrl_panel.btn_assess_robustness.setEnabled(True)
-        )
+        self.robustness_worker.work_done.connect(self._finish_task)
         self.robustness_worker.start()
 
     def _handle_robustness_result(self, report):

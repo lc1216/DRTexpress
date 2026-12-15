@@ -9,6 +9,7 @@
   GUI 的批量模块与 `drtcli` 都用它，因此两边的汇总表逐列一致。
 * `write_summary_workbook(rows, skipped, path)` 写 `DRT_Summary`（首页）+ 可选 `Skipped` 页；
   **`DRT_Summary` 必须始终是第一页**，原位模块按首页读取。
+* `write_curve_csv(result, path, area_cm2)` 是曲线 CSV 的唯一写出入口（GUI/CLI 共用）。
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import os
 import pathlib
 import re
 
+import numpy as np
 import pandas as pd
 
 from core.capacitance import capacitance_summary
@@ -120,6 +122,25 @@ def summary_row(result, filename, sequence: int, area_cm2: float = 0.0, stabilit
         )
     row["Quality_Flags"] = "; ".join(quality_flags(row))
     return row
+
+
+def curve_frame(result, area_cm2: float = 0.0) -> pd.DataFrame:
+    """DRT 曲线 CSV 的统一列定义（GUI 批量与 drtcli 共用，避免两边列不一致）。"""
+    frame = {
+        "Freq_Hz": 1.0 / (2.0 * np.pi * result.tau),
+        "Tau_s": result.tau,
+        "Log_Tau": np.log10(result.tau),
+        "Gamma_Ohm": result.gamma,
+    }
+    if area_cm2 and area_cm2 > 0:
+        frame["Gamma_Ohm_cm2"] = result.gamma * area_cm2
+    return pd.DataFrame(frame)
+
+
+def write_curve_csv(result, path, area_cm2: float = 0.0) -> str:
+    """写出单条谱的 DRT 曲线 CSV；返回路径。"""
+    curve_frame(result, area_cm2).to_csv(path, index=False, float_format="%.8e")
+    return str(path)
 
 
 def quality_flags(row: dict, r2_warn: float = 0.99, rms_fraction_warn: float = 0.05) -> list:

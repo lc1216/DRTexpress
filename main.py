@@ -1,17 +1,20 @@
 # main.py
+import logging
 import sys
 import traceback
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
                              QVBoxLayout, QStackedWidget, QTextEdit, QSplitter, 
                              QLabel, QComboBox, QScrollArea, QFrame)
-from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtCore import QSettings, QTimer, Qt
 from PyQt6.QtGui import QFont
 
 from modules.drt_single import ModDrtSingle
 from modules.drt_batch import ModDrtBatch
 from modules.chi_macro import ModChiMacro
 from modules.insitu_gcd import ModInSituGcd  # 导入原位 GCD 重构新模块
-from modules.settings import ModSettings
+from modules.settings import ModSettings, load_ui_preferences
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class SafeApplication(QApplication):
@@ -99,11 +102,13 @@ class WorkstationPlatform(QMainWindow):
         self.resize(1350, 880)
         self.module_cache = {}
         
-        # 默认加载 Nordic Frost (北欧极简冷白) 主题
-        initial_qss = ModSettings.get_theme_qss("nordic", "Arial", 11)
-        self._apply_global_theme(initial_qss, "Arial", 11)
+        # 读取上次保存的主题/字体/字号（没有记录时回退 Nordic / Arial / 11）
+        prefs = load_ui_preferences()
+        initial_qss = ModSettings.get_theme_qss(prefs["theme"], prefs["font"], prefs["size"])
+        self._apply_global_theme(initial_qss, prefs["font"], prefs["size"])
         
         self._init_ui()
+        self._restore_window_state()
         self.nav_combo.setCurrentIndex(0)
         self._handle_navigation(0)
 
@@ -180,8 +185,34 @@ class WorkstationPlatform(QMainWindow):
         # 初始就把侧栏给足：构造期窗口还是默认尺寸，setSizes 会被等比压缩，
         # 因此等显示之后再设一次（否则用户一进来看到的就是被裁掉一半的控件区）。
         splitter.setSizes([560, 1100])
-        QTimer.singleShot(0, lambda: splitter.setSizes([560, 1100]))
+        self._splitter = splitter
+        saved_splitter = QSettings("DRTexpress", "DRTexpress").value("window/splitter")
+        if saved_splitter is not None:
+            QTimer.singleShot(0, lambda: splitter.restoreState(saved_splitter))
+        else:
+            QTimer.singleShot(0, lambda: splitter.setSizes([560, 1100]))
         main_layout.addWidget(splitter)
+
+    def _restore_window_state(self):
+        store = QSettings("DRTexpress", "DRTexpress")
+        geometry = store.value("window/geometry")
+        if geometry is not None:
+            try:
+                self.restoreGeometry(geometry)
+            except Exception as exc:        # noqa: BLE001 - 旧版 Qt 保存的几何数据可能不可用
+                _LOGGER.debug("恢复窗口几何失败（忽略）：%s", exc)
+
+    def closeEvent(self, event):
+        """保存窗口几何与左右分隔条位置（下次启动恢复）。"""
+        store = QSettings("DRTexpress", "DRTexpress")
+        try:
+            store.setValue("window/geometry", self.saveGeometry())
+            if hasattr(self, "_splitter"):
+                store.setValue("window/splitter", self._splitter.saveState())
+            store.sync()
+        except Exception as exc:            # noqa: BLE001 - 关闭阶段写设置失败不应阻止退出
+            _LOGGER.debug("保存窗口状态失败（忽略）：%s", exc)
+        super().closeEvent(event)
 
     def _handle_navigation(self, index: int):
         if index < 0 or index >= len(self.routes): return

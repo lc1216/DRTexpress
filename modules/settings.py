@@ -1,7 +1,45 @@
 # modules/settings.py
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QPushButton, 
                              QLabel, QComboBox, QGroupBox, QGridLayout, QSpinBox, QTextEdit)
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import QSettings, pyqtSignal
+
+ORGANIZATION = "DRTexpress"
+APPLICATION = "DRTexpress"
+DEFAULT_THEME = "nordic"
+DEFAULT_FONT = "Arial"
+DEFAULT_FONT_SIZE = 11
+
+
+def _settings(settings=None):
+    return settings if settings is not None else QSettings(ORGANIZATION, APPLICATION)
+
+
+def load_ui_preferences(settings=None) -> dict:
+    """读取保存的全局外观设置（主题 / 字体 / 字号）；缺失或非法时回退默认值。
+
+    早先这三项只存在内存里：关掉程序再打开就回到硬编码的 Nordic/Arial/11。
+    """
+    store = _settings(settings)
+    try:
+        size = int(store.value("appearance/size", DEFAULT_FONT_SIZE))
+    except (TypeError, ValueError):
+        size = DEFAULT_FONT_SIZE
+    if not (9 <= size <= 22):
+        size = DEFAULT_FONT_SIZE
+    return {
+        "theme": str(store.value("appearance/theme", DEFAULT_THEME) or DEFAULT_THEME),
+        "font": str(store.value("appearance/font", DEFAULT_FONT) or DEFAULT_FONT),
+        "size": size,
+    }
+
+
+def save_ui_preferences(theme: str, font_family: str, font_size: int, settings=None) -> None:
+    """保存全局外观设置（QSettings：Windows 注册表 / 其它平台 ini）。"""
+    store = _settings(settings)
+    store.setValue("appearance/theme", str(theme))
+    store.setValue("appearance/font", str(font_family))
+    store.setValue("appearance/size", int(font_size))
+    store.sync()
 
 
 class ModSettings(QWidget):
@@ -13,6 +51,20 @@ class ModSettings(QWidget):
         super().__init__()
         self.plot_panel = QWidget()  # 映射给右侧解耦视窗的空白占位容器
         self._init_ui()
+        self._restore_preferences()
+
+    def _restore_preferences(self):
+        """把上次保存的主题/字体/字号回填到控件（让面板与启动外观一致）。"""
+        prefs = load_ui_preferences()
+        theme_index = self.dd_theme.findData(prefs["theme"])
+        if theme_index != -1:
+            self.dd_theme.setCurrentIndex(theme_index)
+        family = prefs["font"]
+        for index in range(self.dd_font.count()):
+            if self.dd_font.itemText(index).split("(")[0].strip() == family:
+                self.dd_font.setCurrentIndex(index)
+                break
+        self.spin_size.setValue(int(prefs["size"]))
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
@@ -223,5 +275,6 @@ class ModSettings(QWidget):
 
         compiled_qss = ModSettings.get_theme_qss(theme_key, font_family, font_size)
 
+        save_ui_preferences(theme_key, font_family, font_size)
         self.theme_changed.emit(compiled_qss, font_family, font_size)
         self.log_ready.emit(f"✅ 全局视觉引擎完成动态重构。色带: {theme_key} | 科学字库: {font_family} | 基础字号: {font_size}pt")

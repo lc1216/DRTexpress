@@ -4835,3 +4835,73 @@ labels = 1.5 / 4.3 / 1.5
 * **其他**：`cli/GUI` 的曲线 CSV 列仍有细微差异（GUI 不写 `Gamma_Ohm_cm2`）；resume 仍以 basename 为键；
   3D Waterfall 的曲线样式仍绕过 `draw_curve_with_style`；部分测试仍只断言属性而非行为；
   OSQP 降级时日志仍只有 qpsolvers 的 warning。
+
+
+---
+
+# 74. 后续项：拆分 drt_batch、单谱任务状态、持久化、防抖与输出一致
+
+对应 §73.3 的"未修 / 后续"清单，本轮逐项处理。
+
+## 74.1 架构拆分（`modules/drt_batch.py` 2412 → 1114 行）
+
+拆成三层，调用路径保持不变（`drt_batch` 对旧名字做了 re-export，测试与旧调用方无需改动）：
+
+| 新模块 | 内容 | 行数 |
+|---|---|---|
+| `modules/batch_worker.py` | `BatchDRTWorker`（QThread）、`parse_sort_key`、`get_valid_input_eis_files`、`get_valid_output_drt_files`、`build_common_grid` | ~255 |
+| `modules/batch_view.py` | `BatchViewMixin`：渲染分支、样式适配（`_text_style`/`_colorbar_style`/`_curve_style`/`_axis_limits`…）、`_apply_scientific_grid`、`_create_colorbar`、`_center_plot_group`、双击命中判定 | ~859 |
+| `modules/drt_batch.py` | 薄 UI 壳：控件构建、弹窗、批处理按钮/配置同步 | ~1114 |
+
+另外把 `_render_current_view_impl`（397 行、两个巨型分支）拆成：
+`_render_current_view_impl`（分发）→ `_render_eis_overlay`（124 行）/ `_render_drt_overlay`（262 行）。
+
+## 74.2 单谱模块任务状态（`modules/drt_single.py`）
+
+* 新增 `_is_busy / _begin_task / _finish_task`：任意一个 worker（反演/分峰/KK/稳健性）在跑时，
+  拒绝再启动另一个，也拒绝加载数据与频段裁剪 —— 避免多个 QThread 共用 `data_state` 互相覆盖；
+* 新反演结果到达时 `_invalidate_derived()`：清掉按旧 γ 算的 `gamma_peaks/gamma_peak_sum/peak_params/robustness/kk_fit_residual`
+  以及 `PlotPanel.interactive_peaks`（旧峰不再"复活"）；
+* 加载/裁剪时也清 `interactive_peaks`；删除全部峰时同时清 `peak_params`；
+* `PlotPanel.update_plot` 在 `peak_params is None` 时清空 `interactive_peaks`（换数据集不沿用旧峰）。
+
+## 74.3 外观与窗口持久化（`modules/settings.py`、`main.py`）
+
+* 主题 / 全局字体 / 字号写入 `QSettings`（`appearance/theme|font|size`），启动时读回；
+  设置面板打开时回填上次保存的选择；
+* 窗口几何与左右分隔条状态在 `closeEvent` 保存、`__init__` 恢复。
+
+## 74.4 渲染防抖（`modules/batch_view.py`）
+
+* 45 处控件信号从 `connect(self._render_current_view)` 改为 `connect(self._schedule_render)`：
+  60 ms 单次定时器合并同一轮操作里的多次变化（例如套用曲线预设一次改 4 个 spinbox）；
+* **直接调用 `_render_current_view()` 仍保持同步**（测试与内部逻辑依赖），并会取消排队中的定时器；
+* 两个依赖"信号立即渲染"的旧测试改为显式渲染，另加"多次改动合并为一次渲染"的新测试。
+
+## 74.5 输出一致性
+
+* `core.reporting.curve_frame / write_curve_csv` 成为曲线 CSV 的唯一写出入口：
+  GUI 批量与 `drtcli` 列完全一致（`area_cm2 > 0` 时都追加 `Gamma_Ohm_cm2`）；
+* GUI 清单的 `curve_paths` 只记录真正写出的文件（原先会把目录里所有 CSV 都塞进去），
+  续跑时按汇总表把上次已写出的曲线补回清单。
+
+## 74.6 其他
+
+* 3D Waterfall 改用 `CurveStyle.as_plot_kwargs()`：线宽/线型/透明度/标记/标记边宽与其它样式一致；
+* `core.math_engine`：OSQP 不可用或 KKT 未过时**每个进程只警告一次**（原先只有 qpsolvers 的 warning，
+  用户不知道已经回退到慢路径）。
+
+## 74.7 验证
+
+* 新增回归测试（`tests/test_review_fixes.py` 37 项，其中本轮加 11 项）：
+  防抖合并、单谱忙时拒绝二次任务/拒绝裁剪、新反演清派生结果、换数据集清交互峰、
+  删除全部峰清 peak_params、CSV 列共享、3D 瀑布遵循曲线样式、OSQP 降级警告一次、
+  QSettings 往返/面板回填/保存调用；
+* 全量回归 `pytest -m "slow or not slow"` 通过；`lint_probe` 0/0/0（exit 0）。
+
+## 74.8 仍未做（后续）
+
+* `_init_ui` 仍有 ~667 行（UI 布局与弹窗构建交织），可再拆一个 dialogs mixin；
+* 续跑仍以文件名 basename 为键（同名不同目录会冲突）；
+* 绘图/视图设置（色标范围、轴范围、标签、曲线样式）未进项目清单/设置；
+* 部分测试仍只断言属性而非最终画面（已把颜色条颜色改为像素断言，其余逐步补）。

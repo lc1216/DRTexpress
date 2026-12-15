@@ -128,21 +128,21 @@ def test_batch_worker_cancel_writes_a_partial_summary(qapp, tmp_workdir):
     payloads = []
     worker.work_done.connect(lambda count, path, skipped: payloads.append((count, path, skipped)))
 
-    # 注意补丁目标：drt_batch 里是 `from core.parallel import invert_file`（本地名字绑定），
-    # 改 core.parallel.invert_file 影响不到它 —— 必须打 modules.drt_batch.invert_file。
-    import modules.drt_batch as batch_module
+    # 注意补丁目标：批处理线程已拆到 modules.batch_worker，它在模块顶部绑定了 invert_file，
+    # 改 core.parallel.invert_file 影响不到它 —— 必须打 modules.batch_worker.invert_file。
+    import modules.batch_worker as batch_worker_module
 
-    original_invert = batch_module.invert_file
+    original_invert = batch_worker_module.invert_file
 
     def cancel_after_first(job):
         worker.cancel()                     # 第一个作业结束后立刻请求取消
         return original_invert(job)
 
-    batch_module.invert_file = cancel_after_first
+    batch_worker_module.invert_file = cancel_after_first
     try:
         worker.run()
     finally:
-        batch_module.invert_file = original_invert
+        batch_worker_module.invert_file = original_invert
 
     assert payloads, "取消后仍必须发出完成信号"
     count, summary_path, skipped = payloads[0]

@@ -940,6 +940,7 @@ class PlotPanel(QWidget):
             else:
                 self.current_data_state.gamma_peaks = None
                 self.current_data_state.gamma_peak_sum = None
+                self.current_data_state.peak_params = None
 
         self._render_peak_deconv_view()
         self.canvas.draw()
@@ -1026,6 +1027,9 @@ class PlotPanel(QWidget):
         elif view_mode == 'Peak Deconvolution':
             if data_state.peak_params is not None and len(data_state.peak_params) > 0:
                 self.interactive_peaks = [list(p) for p in data_state.peak_params]
+            elif data_state.peak_params is None:
+                # 换数据/重反演后旧的交互峰不能复活（之前会沿用上一个数据集的峰）
+                self.interactive_peaks = []
             self._render_peak_deconv_view()
 
         elif view_mode == 'Bode Plot (Mag)':

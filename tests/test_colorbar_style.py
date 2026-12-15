@@ -196,6 +196,7 @@ def _render_map(tmp_workdir):
     module.dd_render_style.setCurrentIndex(
         next(i for i, text in enumerate(styles) if "2D Map" in text))
     module.dd_drt_y.setCurrentText("Gamma_Ohm")
+    module._render_current_view()          # 控件信号现在是防抖的，显式渲染一次
     return module
 
 

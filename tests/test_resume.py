@@ -159,6 +159,7 @@ def test_resume_with_a_changed_config_refuses_and_reruns_everything(tmp_workdir)
 def test_resume_after_a_cancelled_run_finishes_the_batch(tmp_workdir):
     """与取消配套：取消后留下的部分汇总表就是续跑的输入。"""
     import modules.drt_batch as batch_module
+    import modules.batch_worker as batch_worker_module
 
     files = [_write_spectrum(tmp_workdir / f"EIS-p-{i}.csv", r_ct=100.0 + 30 * i) for i in (1, 2, 3)]
     out_dir = tmp_workdir / "out"
@@ -166,17 +167,17 @@ def test_resume_after_a_cancelled_run_finishes_the_batch(tmp_workdir):
     full = _run_batch(files, full_dir, DRTConfig())[0]
 
     worker = batch_module.BatchDRTWorker(files, str(out_dir), "", DRTConfig(), workers=1)
-    original = batch_module.invert_file
+    original = batch_worker_module.invert_file
 
     def cancel_after_first(job):
         worker.cancel()
         return original(job)
 
-    batch_module.invert_file = cancel_after_first
+    batch_worker_module.invert_file = cancel_after_first
     try:
         worker.run()
     finally:
-        batch_module.invert_file = original
+        batch_worker_module.invert_file = original
     assert pd.read_excel(out_dir / "Batch_DRT_Summary_Report.xlsx").shape[0] == 1
 
     resumed, (count, _, _) = _run_batch(files, out_dir, DRTConfig(), resume=True)

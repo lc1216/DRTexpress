@@ -19,8 +19,6 @@ import os
 import sys
 import threading
 
-import numpy as np
-
 from core.config import ConfigError, DRTConfig
 from core.inversion import invert
 from core.io import read_eis
@@ -30,7 +28,8 @@ from core.presets import PresetStore
 from core.project import compare_projects, plan_rerun, verify_project, write_manifest
 from core.resume import load_progress, merge_rows, merge_skipped
 from core.robustness import assess_peak_stability
-from core.reporting import summary_row, write_session_files, write_summary_workbook
+from core.reporting import (summary_row, write_curve_csv, write_session_files,
+                            write_summary_workbook)
 
 EXIT_OK = 0
 EXIT_PARTIAL = 1
@@ -127,22 +126,11 @@ def _cmd_inspect(args) -> int:
     return EXIT_PARTIAL if failed else EXIT_OK
 
 
-def _write_drt_csv(result, filename, out_dir, prefix) -> str:
-    import pandas as pd
-
+def _write_drt_csv(result, filename, out_dir, prefix, area_cm2=0.0) -> str:
     stem = os.path.splitext(os.path.basename(filename))[0]
     out_name = f"{prefix}-{stem}.csv" if prefix else f"{stem}_DRT.csv"
     path = os.path.join(out_dir, out_name)
-    frame = {
-        "Freq_Hz": 1.0 / (2.0 * np.pi * result.tau),
-        "Tau_s": result.tau,
-        "Log_Tau": np.log10(result.tau),
-        "Gamma_Ohm": result.gamma,
-    }
-    if result.diagnostics.get("area_cm2"):
-        frame["Gamma_Ohm_cm2"] = result.gamma * result.diagnostics["area_cm2"]
-    pd.DataFrame(frame).to_csv(path, index=False, float_format="%.8e")
-    return path
+    return write_curve_csv(result, path, area_cm2)
 
 
 def _process_one(job):
@@ -157,7 +145,7 @@ def _process_one(job):
         return index, name, None, outcome.reason, []
     result = outcome.result
     try:
-        _write_drt_csv(result, name, out_dir, prefix)
+        _write_drt_csv(result, name, out_dir, prefix, config.area_cm2)
     except Exception as exc:
         return index, name, None, f"写出 CSV 失败: {exc}", []
     eis = read_eis(path)

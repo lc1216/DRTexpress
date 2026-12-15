@@ -105,6 +105,7 @@ def test_2d_map_with_single_spectrum_shows_hint_instead_of_raising(qapp, tmp_wor
     mod.edit_drt_dir.setText(str(tmp_workdir))
     _select(mod.dd_panel_view, "DRT Results Overlay")
     _select(mod.dd_render_style, "2D Map")  # 修复前：TypeError
+    mod._render_current_view()               # 控件信号防抖，显式渲染一次
 
     texts = [t.get_text() for t in mod.ax.texts]
     assert any("at least 2 spectra" in text for text in texts), f"未给出『至少需要 2 个谱』的提示: {texts}"
@@ -125,7 +126,10 @@ def test_render_failure_is_caught_and_shown_instead_of_crashing(qapp, tmp_workdi
     def explode(*args, **kwargs):
         raise RuntimeError("grid boom")
 
-    monkeypatch.setattr(drt_batch, "build_common_grid", explode)
+    # 渲染逻辑已拆到 modules/batch_view.py，补丁要打在它实际使用的那份引用上
+    import modules.batch_view as batch_view
+
+    monkeypatch.setattr(batch_view, "build_common_grid", explode)
 
     mod._render_current_view()  # 修复前：RuntimeError 逃出槽函数（在 GUI 里会 abort 进程）
 

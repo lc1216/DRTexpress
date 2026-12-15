@@ -486,3 +486,262 @@ def test_eis_3d_waterfall_renders_with_custom_colormap(qapp, tmp_workdir):
 
     assert not any("绘图失败" in line for line in logs), logs[:2]
     assert module.ax.name == "3d"
+
+
+def test_3d_waterfall_honours_the_curve_style(qapp, tmp_workdir):
+    """回归：3D 瀑布曾硬编码 marker/linewidth/alpha，曲线样式不生效。"""
+    from modules.drt_batch import ModDrtBatch
+
+    f = np.logspace(4, -2, 20)
+    w = 2.0 * np.pi * f
+    z = 10.0 + 50.0 / (1.0 + 1j * w * 1e-3)
+    rows = ["Freq,Zre,Zim"] + [f"{a:.6g},{b.real:.6g},{b.imag:.6g}" for a, b in zip(f, z)]
+    for index in range(3):
+        (tmp_workdir / f"EIS-p-{index + 1}.csv").write_text(
+            "\n".join(rows) + "\n", encoding="utf-8")
+
+    module = ModDrtBatch()
+    module.edit_pre_dir.setText(str(tmp_workdir))
+    module.dd_panel_view.setCurrentText("EIS Data Overlay")
+    labels = [module.dd_render_style.itemText(i)
+              for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(labels) if "Waterfall" in text))
+    module.spin_line_width.setValue(3.0)
+    module.spin_alpha.setValue(0.4)
+
+    module._render_current_view()
+
+    lines = module.ax.get_lines()
+    assert lines
+    assert all(line.get_linewidth() == pytest.approx(3.0) for line in lines)
+    assert all(line.get_alpha() == pytest.approx(0.4) for line in lines)
+
+
+# ------------------------------------------------------------- OSQP 降级
+def test_osqp_fallback_warns_once_and_returns_the_same_solution(monkeypatch, caplog):
+    import core.math_engine as eng
+
+    monkeypatch.setattr(eng, "_WARNED_OSQP_FALLBACK", False)
+
+    def broken_solver(*args, **kwargs):
+        raise RuntimeError("osqp is not installed")
+
+    monkeypatch.setattr(eng, "solve_qp", broken_solver)
+    a = np.array([[1.0, 2.0], [3.0, 4.0], [0.5, -1.0]])
+    b = np.array([1.0, 2.0, 0.3])
+    penalty = np.eye(2)
+
+    with caplog.at_level("WARNING"):
+        first = eng.solve_nonneg_qp(a, b, penalty, 1e-3, 0)
+        second = eng.solve_nonneg_qp(a, b, penalty, 1e-3, 0)
+
+    warnings = [record.message for record in caplog.records if "OSQP" in record.message]
+    assert len(warnings) == 1, warnings
+    assert np.allclose(first, second)
+
+
+# --------------------------------------------------- 曲线 CSV 统一写出
+def test_curve_csv_columns_are_shared_by_gui_and_cli(tmp_workdir):
+    import pandas as pd
+
+    from core.reporting import write_curve_csv
+
+    f, z = _spectrum(n=30)
+    result = invert(f, z, _fast_config())
+    path = write_curve_csv(result, str(tmp_workdir / "curve.csv"), area_cm2=2.0)
+
+    columns = list(pd.read_csv(path).columns)
+    assert columns == ["Freq_Hz", "Tau_s", "Log_Tau", "Gamma_Ohm", "Gamma_Ohm_cm2"]
+
+
+# -------------------------------------------- 单谱模块任务状态与派生结果
+def test_single_module_rejects_a_second_task_while_busy(qapp):
+    from modules.drt_single import ModDrtSingle
+
+    class RunningWorker:
+        def isRunning(self):
+            return True
+
+    module = ModDrtSingle()
+    module.data_state.Z_exp = np.array([1.0 + 0j])
+    module.worker = RunningWorker()
+
+    module._start_kk_check()
+
+    assert module.kk_worker is None, "有任务在跑时不应再启动第二个 worker"
+
+
+def test_single_module_blocks_data_load_and_trim_while_busy(qapp, tmp_workdir):
+    from modules.drt_single import ModDrtSingle
+
+    class RunningWorker:
+        def isRunning(self):
+            return True
+
+    module = ModDrtSingle()
+    module.data_state.freq = np.logspace(3, 0, 10)
+    module.data_state.Z_exp = np.ones(10, dtype=complex)
+    module.worker = RunningWorker()
+    logs = []
+    module.log_ready.connect(logs.append)
+
+    module._handle_freq_trim(1.0, 1000.0)
+
+    assert any("暂不能裁剪" in line for line in logs), logs
+    assert module.data_state.freq.size == 10, "忙碌时不应改动数据"
+
+
+def test_new_inversion_clears_stale_derived_results(qapp):
+    from types import SimpleNamespace
+
+    from modules.drt_single import ModDrtSingle
+
+    module = ModDrtSingle()
+    f, z = _spectrum(n=20)
+    module.data_state.freq = f
+    module.data_state.Z_exp = z
+    module.data_state.gamma_peaks = np.zeros((20, 1))
+    module.data_state.gamma_peak_sum = np.zeros(20)
+    module.data_state.peak_params = np.ones((1, 4))
+    module.data_state.robustness = object()
+    module.plot_panel.interactive_peaks = [[1.0, 0.0, 0.5, 0.25]]
+
+    tau = np.logspace(-4, 2, 30)
+    result = SimpleNamespace(
+        tau=tau, gamma=np.zeros(30), gamma_lower=None, gamma_upper=None,
+        z_fit=z, R_inf=10.0, L_0=0.0, C_0=0.0,
+        diagnostics={"r2": 1.0, "residual_rms": 0.0}, peaks={}
+    )
+
+    module._handle_inversion_result(result)
+
+    assert module.data_state.gamma_peaks is None
+    assert module.data_state.gamma_peak_sum is None
+    assert module.data_state.peak_params is None
+    assert module.data_state.robustness is None
+    assert module.plot_panel.interactive_peaks == []
+
+
+def test_plot_panel_drops_old_peaks_for_a_new_dataset(qapp):
+    from core.models import DRTDataState
+    from modules.components import PlotPanel
+
+    panel = PlotPanel()
+    state = DRTDataState()
+    state.freq = np.logspace(4, -2, 12)
+    state.Z_exp = np.ones(12, dtype=complex)
+    state.tau_vec = np.logspace(-3, 1, 12)
+    state.gamma = np.ones(12)
+    state.peak_params = None
+    panel.interactive_peaks = [[1.0, 0.0, 0.5, 0.25]]
+
+    panel.update_plot(state, "Peak Deconvolution")
+
+    assert panel.interactive_peaks == [], "换数据集后不应沿用上一份的交互峰"
+
+
+def test_deleting_all_peaks_clears_peak_params(qapp):
+    from core.models import DRTDataState
+    from modules.components import PlotPanel
+
+    panel = PlotPanel()
+    state = DRTDataState()
+    state.tau_vec = np.logspace(-3, 1, 12)
+    state.gamma = np.ones(12)
+    state.peak_params = np.ones((1, 4))
+    state.gamma_peaks = np.ones((12, 1))
+    panel.current_data_state = state
+    panel.interactive_peaks = []
+
+    panel._update_interactive_deconv()
+
+    assert state.peak_params is None
+
+
+# ------------------------------------------------------- 外观设置持久化
+def test_appearance_preferences_roundtrip_through_qsettings(tmp_workdir):
+    from PyQt6.QtCore import QSettings
+
+    from modules.settings import load_ui_preferences, save_ui_preferences
+
+    path = str(tmp_workdir / "prefs.ini")
+    store = QSettings(path, QSettings.Format.IniFormat)
+    save_ui_preferences("dark", "Consolas", 14, settings=store)
+
+    reloaded = load_ui_preferences(QSettings(path, QSettings.Format.IniFormat))
+
+    assert reloaded == {"theme": "dark", "font": "Consolas", "size": 14}
+
+
+def test_settings_panel_restores_saved_preferences(qapp, monkeypatch):
+    import modules.settings as settings_mod
+
+    monkeypatch.setattr(settings_mod, "load_ui_preferences",
+                        lambda *args, **kwargs: {"theme": "dark", "font": "Consolas",
+                                                 "size": 14})
+
+    panel = settings_mod.ModSettings()
+
+    assert panel.dd_theme.currentData() == "dark"
+    assert panel.dd_font.currentText().startswith("Consolas")
+    assert panel.spin_size.value() == 14
+
+
+def test_apply_styling_persists_the_chosen_appearance(qapp, monkeypatch):
+    import modules.settings as settings_mod
+
+    captured = {}
+    monkeypatch.setattr(
+        settings_mod, "save_ui_preferences",
+        lambda theme, font, size, settings=None: captured.update(
+            theme=theme, font=font, size=size))
+
+    panel = settings_mod.ModSettings()
+    panel.dd_theme.setCurrentIndex(panel.dd_theme.findData("emerald"))
+    panel.spin_size.setValue(15)
+    emitted = []
+    panel.theme_changed.connect(lambda *args: emitted.append(args))
+
+    panel._handle_styling_application()
+
+    assert captured == {"theme": "emerald", "font": captured["font"], "size": 15}
+    assert emitted and emitted[0][2] == 15
+
+
+# ------------------------------------------------------------- 渲染防抖
+def test_control_signals_are_debounced_and_coalesced(qapp, tmp_workdir):
+    from PyQt6.QtTest import QTest
+
+    from modules.drt_batch import ModDrtBatch
+
+    work = _drt_dir(tmp_workdir)
+    module = ModDrtBatch()
+    module.edit_drt_dir.setText(str(work))
+    module.dd_panel_view.setCurrentText("DRT Results Overlay")
+    module.dd_drt_y.setCurrentText("Gamma_Ohm")
+    module._render_current_view()                 # 清掉启动时排队的渲染
+
+    calls = []
+    real_impl = module._render_current_view_impl
+
+    def counting_impl():
+        calls.append(1)
+        return real_impl()
+
+    module._render_current_view_impl = counting_impl
+
+    # 同一轮事件循环里连改多个控件：不应立刻渲染，而应合并成一次
+    module.cb_equal_aspect.setChecked(False)
+    module.spin_aspect_h.setValue(4.0)
+    module.spin_aspect_w.setValue(5.0)
+    module.dd_cmap.setCurrentIndex(1)
+    assert calls == [], "控件信号应经过防抖，不应同步渲染"
+
+    QTest.qWait(200)
+
+    assert calls == [1], f"多次改动应合并为一次渲染，实际 {len(calls)} 次"
+
+    # 直接调用 `_render_current_view()` 仍然是同步的（测试与内部调用依赖这一点）
+    module._render_current_view()
+    assert len(calls) == 2
