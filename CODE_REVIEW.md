@@ -4899,9 +4899,25 @@ labels = 1.5 / 4.3 / 1.5
   QSettings 往返/面板回填/保存调用；
 * 全量回归 `pytest -m "slow or not slow"` 通过；`lint_probe` 0/0/0（exit 0）。
 
+## 74.9 `_init_ui` 的弹窗部分拆成独立方法
+
+`_init_ui` 原本 668 行：左侧栏/右侧栏布局、四个弹窗（Plot Settings / Curve / Export /
+X-Y-Frame+标签）全部挤在一个方法里。现在拆为：
+
+| 方法 | 行数 | 职责 |
+|---|---|---|
+| `_init_ui` | 228 | 只做页面主布局（数据输入、预处理、批处理面板、显示视图控件、画布） |
+| `_build_plot_settings_dialog` | 122 | 色阶/反转/自定义渐变入口/色标范围/越界颜色/等比例/网格/Close |
+| `_build_curve_dialog` | 78 | Render Style / 纵向偏移 / 线宽线型透明度 / 标记形状（含球体）/ Curve Style |
+| `_build_export_dialog` | 42 | 导出格式 / DPI / 透明背景 / 导出按钮 |
+| `_build_axis_dialogs` | 209 | X 轴、Y 轴、Frame & Ratio 三个轴窗 + 三个标签窗（含 `_make_dialog` 局部工厂） |
+
+调用顺序保持不变（`_build_plot_settings_dialog` 先建 `dd_curve_style` 等控件，
+`_build_curve_dialog` 再引用它们），因此控件名字、默认值与信号连接完全不变。
+弹窗构建与主布局分离后，后续单独改某个弹窗不再触碰 `_init_ui`。
+
 ## 74.8 仍未做（后续）
 
-* `_init_ui` 仍有 ~667 行（UI 布局与弹窗构建交织），可再拆一个 dialogs mixin；
 * 续跑仍以文件名 basename 为键（同名不同目录会冲突）；
 * 绘图/视图设置（色标范围、轴范围、标签、曲线样式）未进项目清单/设置；
 * 部分测试仍只断言属性而非最终画面（已把颜色条颜色改为像素断言，其余逐步补）。

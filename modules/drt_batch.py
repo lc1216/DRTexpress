@@ -223,204 +223,10 @@ class ModDrtBatch(BatchViewMixin, QWidget):
             self.dd_cmap.addItem(label, key)
         self.dd_cmap.currentIndexChanged.connect(self._schedule_render)
         
-        # 绘图相关的所有设置收进一个弹窗；第一行只留一个按钮（用户要求）
-        self._plot_settings_dialog = QDialog(self)
-        self._plot_settings_dialog.setWindowTitle("Plot Settings")
-        plot_grid = QGridLayout(self._plot_settings_dialog)
-        plot_grid.setContentsMargins(10, 10, 10, 10)
-        plot_grid.setSpacing(8)
-
-        plot_grid.addWidget(QLabel("<b>Colormap:</b>"), 0, 0)
-        plot_grid.addWidget(self.dd_cmap, 0, 1)
-
-        # 反转配色：只对内置色阶有意义（自定义渐变的颜色顺序是用户指定的）
-        self.cb_reverse_cmap = QCheckBox("反转配色（冷 ↔ 暖）")
-        self.cb_reverse_cmap.setToolTip(
-            "把有色阶的着色顺序倒过来；自定义双色/三色渐变不受影响（那时会禁用）")
-        self.cb_reverse_cmap.stateChanged.connect(self._schedule_render)
-        plot_grid.addWidget(self.cb_reverse_cmap, 1, 0, 1, 2)
-
-        # 自定义渐变：双色 / 三色合并成一个控件，点它弹出设置窗
-        self._custom_colors = list(DEFAULT_CUSTOM_COLORS)
-        self._custom_mode = "two"        # "two" 或 "three"
-        self.btn_custom_cmap = QPushButton("🎨 自定义渐变…")
-        self.btn_custom_cmap.setToolTip("设置双色或三色渐变（起点/中间/终点颜色）")
-        self.btn_custom_cmap.clicked.connect(self._open_custom_cmap_dialog)
-        plot_grid.addWidget(self.btn_custom_cmap, 1, 2)
-        self.label_custom_hint = QLabel("（选“自定义渐变”后可用）")
-        plot_grid.addWidget(self.label_custom_hint, 1, 3)
-
-        self._build_custom_cmap_dialog()
-        self.dd_cmap.currentIndexChanged.connect(self._refresh_custom_color_buttons)
-        self._refresh_custom_color_buttons()
-
-        self.cb_y_offset = QCheckBox("纵向等间隔偏移 (Vertical offset)")
-        self.cb_y_offset.setToolTip(
-            "每条谱在纵轴上上移 i×Δ（2D 瀑布/堆叠式），谱多时比全叠在一起好读；"
-            "开启后自动退出等比例坐标（纵轴不再是纯 -Z''）。"
-        )
-        self.cb_y_offset.stateChanged.connect(self._schedule_render)
-
-        self.spin_y_offset = QDoubleSpinBox()
-        self.spin_y_offset.setRange(0.0, 1e6); self.spin_y_offset.setDecimals(1)
-        self.spin_y_offset.setValue(200.0); self.spin_y_offset.setSingleStep(25.0)
-        self.spin_y_offset.setMaximumWidth(90)
-        self.spin_y_offset.setToolTip("相邻谱的纵向间隔 Δ（Ω）")
-        self.spin_y_offset.valueChanged.connect(self._schedule_render)
-
-        self.cb_equal_aspect = QCheckBox("等比例坐标 (Equal aspect)")
-        self.cb_equal_aspect.setChecked(True)
-        self.cb_equal_aspect.setToolTip(
-            "勾选后横纵轴按同一物理比例绘制（Nyquist 弧不会被竖向拉长）；"
-            "取消勾选则用下面的 Ratio (H:W) 决定画框形状。"
-        )
-        self.cb_equal_aspect.stateChanged.connect(self._schedule_render)
-        plot_grid.addWidget(self.cb_equal_aspect, 2, 0, 1, 2)
-
-        # ---- 色标范围与"超出范围的颜色"（逻辑在 style/colors.py） ----
-        self.cb_cbar_manual = QCheckBox("手动色标范围")
-        self.cb_cbar_manual.setToolTip(
-            "勾选后按下面的最小/最大值定色标；超出范围的值用边界颜色渲染"
-            "（高于最大值 = 最大值颜色，低于最小值 = 最小值颜色），这是默认行为。")
-        self.cb_cbar_manual.stateChanged.connect(self._schedule_render)
-        plot_grid.addWidget(self.cb_cbar_manual, 3, 0)
-
-        hb_cbar = QHBoxLayout()
-        self.spin_cbar_min = QDoubleSpinBox(); self.spin_cbar_min.setRange(-1e9, 1e9)
-        self.spin_cbar_min.setDecimals(2); self.spin_cbar_min.setValue(0.0)
-        self.spin_cbar_min.setMaximumWidth(90)
-        self.spin_cbar_max = QDoubleSpinBox(); self.spin_cbar_max.setRange(-1e9, 1e9)
-        self.spin_cbar_max.setDecimals(2); self.spin_cbar_max.setValue(20.0)
-        self.spin_cbar_max.setMaximumWidth(90)
-        self.spin_cbar_min.valueChanged.connect(self._schedule_render)
-        self.spin_cbar_max.valueChanged.connect(self._schedule_render)
-        hb_cbar.addWidget(QLabel("min"))
-        hb_cbar.addWidget(self.spin_cbar_min)
-        hb_cbar.addWidget(QLabel("max"))
-        hb_cbar.addWidget(self.spin_cbar_max)
-        plot_grid.addLayout(hb_cbar, 3, 1, 1, 3)
-
-        self.edit_under = QLineEdit()
-        self.edit_under.setPlaceholderText("低于下限的颜色（HEX / R,G,B，空=色阶首色）")
-        self.edit_under.editingFinished.connect(self._schedule_render)
-        btn_pick_under = QPushButton("🎨"); btn_pick_under.setMaximumWidth(34)
-        btn_pick_under.setToolTip("用取色器选择低于范围的颜色")
-        btn_pick_under.clicked.connect(lambda: self._pick_color(self.edit_under))
-
-        self.edit_over = QLineEdit()
-        self.edit_over.setPlaceholderText("高于上限的颜色（HEX / R,G,B，空=色阶末色）")
-        self.edit_over.editingFinished.connect(self._schedule_render)
-        btn_pick_over = QPushButton("🎨"); btn_pick_over.setMaximumWidth(34)
-        btn_pick_over.setToolTip("用取色器选择高于范围的颜色")
-        btn_pick_over.clicked.connect(lambda: self._pick_color(self.edit_over))
-
-        hb_under = QHBoxLayout()
-        hb_under.addWidget(QLabel("under")); hb_under.addWidget(self.edit_under)
-        hb_under.addWidget(btn_pick_under)
-        plot_grid.addLayout(hb_under, 4, 0, 1, 3)
-
-        hb_over = QHBoxLayout()
-        hb_over.addWidget(QLabel("over")); hb_over.addWidget(self.edit_over)
-        hb_over.addWidget(btn_pick_over)
-        plot_grid.addLayout(hb_over, 4, 3, 1, 3)
-
-        self.dd_curve_style = QComboBox()
-        for style_name in CURVE_STYLES:
-            self.dd_curve_style.addItem(style_name)
-        self.dd_curve_style.currentIndexChanged.connect(self._schedule_render)
-
-        # 网格：热图默认不画虚线网格（用户要求），需要时可在这里打开
-        self.cb_show_grid = QCheckBox("显示虚线网格 (Grid)")
-        self.cb_show_grid.setChecked(False)
-        self.cb_show_grid.setToolTip(
-            "默认关闭：2D 热图上的虚线网格会盖住色块。需要时可勾选。")
-        self.cb_show_grid.stateChanged.connect(self._schedule_render)
-        plot_grid.addWidget(self.cb_show_grid, 6, 0, 1, 4)
-
-        plot_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        plot_buttons.rejected.connect(self._plot_settings_dialog.reject)
-        plot_buttons.clicked.connect(lambda _: self._plot_settings_dialog.accept())
-        # 注意：Close 必须在**另一行**（第 7 行）。之前它和网格开关同在 (6,0,1,4)，
-        # 按钮叠在勾选框上，导致"显示虚线网格"根本点不到。
-        plot_grid.addWidget(plot_buttons, 7, 0, 1, 4)
+        self._build_plot_settings_dialog()
 
         # 第一行的按钮：点开就是刚才那些设置
-        # ---- 曲线控制弹窗（Render Style / 纵向偏移 / Curve Style 都搬进来了）----
-        self._curve_dialog = QDialog(self)
-        self._curve_dialog.setWindowTitle("Curve Settings")
-        curve_grid = QGridLayout(self._curve_dialog)
-        curve_grid.setContentsMargins(10, 10, 10, 10)
-        curve_grid.setSpacing(8)
-
-        curve_grid.addWidget(QLabel("<b>Render Style</b>"), 0, 0)
-        curve_grid.addWidget(self.dd_render_style, 0, 1, 1, 3)
-
-        curve_grid.addWidget(self.cb_y_offset, 1, 0)
-        curve_grid.addWidget(self.spin_y_offset, 1, 1)
-
-        # 线：粗细 / 线型 / 透明度
-        curve_grid.addWidget(QLabel("线宽"), 2, 0)
-        self.spin_line_width = QDoubleSpinBox()
-        self.spin_line_width.setRange(0.0, 20.0); self.spin_line_width.setDecimals(2)
-        self.spin_line_width.setSingleStep(0.2); self.spin_line_width.setValue(1.2)
-        self.spin_line_width.setMaximumWidth(90)
-        self.spin_line_width.valueChanged.connect(self._schedule_render)
-        curve_grid.addWidget(self.spin_line_width, 2, 1)
-
-        curve_grid.addWidget(QLabel("线型"), 2, 2)
-        self.dd_line_style = QComboBox()
-        for label, value in (("实线", "-"), ("虚线", "--"), ("点线", ":"), ("点划线", "-.")):
-            self.dd_line_style.addItem(label, value)
-        self.dd_line_style.currentIndexChanged.connect(self._schedule_render)
-        curve_grid.addWidget(self.dd_line_style, 2, 3)
-
-        curve_grid.addWidget(QLabel("透明度"), 3, 0)
-        self.spin_alpha = QDoubleSpinBox()
-        self.spin_alpha.setRange(0.05, 1.0); self.spin_alpha.setDecimals(2)
-        self.spin_alpha.setSingleStep(0.05); self.spin_alpha.setValue(0.85)
-        self.spin_alpha.setMaximumWidth(90)
-        self.spin_alpha.valueChanged.connect(self._schedule_render)
-        curve_grid.addWidget(self.spin_alpha, 3, 1)
-
-        # 点：形状（含"球体（近似）"）/ 大小 / 边宽 —— 与线分开控制
-        curve_grid.addWidget(QLabel("标记形状"), 3, 2)
-        self.dd_marker_shape = QComboBox()
-        for label, _ in MARKER_CHOICES:
-            self.dd_marker_shape.addItem(label)
-        self.dd_marker_shape.currentIndexChanged.connect(self._schedule_render)
-        curve_grid.addWidget(self.dd_marker_shape, 3, 3)
-
-        curve_grid.addWidget(QLabel("标记大小"), 4, 0)
-        self.spin_marker_size = QDoubleSpinBox()
-        self.spin_marker_size.setRange(0.0, 40.0); self.spin_marker_size.setDecimals(1)
-        self.spin_marker_size.setSingleStep(0.5); self.spin_marker_size.setValue(2.4)
-        self.spin_marker_size.setMaximumWidth(90)
-        self.spin_marker_size.valueChanged.connect(self._schedule_render)
-        curve_grid.addWidget(self.spin_marker_size, 4, 1)
-
-        curve_grid.addWidget(QLabel("标记边宽"), 4, 2)
-        self.spin_marker_edge = QDoubleSpinBox()
-        self.spin_marker_edge.setRange(0.0, 10.0); self.spin_marker_edge.setDecimals(2)
-        self.spin_marker_edge.setSingleStep(0.1); self.spin_marker_edge.setValue(0.0)
-        self.spin_marker_edge.setMaximumWidth(90)
-        self.spin_marker_edge.valueChanged.connect(self._schedule_render)
-        curve_grid.addWidget(self.spin_marker_edge, 4, 3)
-
-        curve_grid.addWidget(QLabel("<b>Curve Style</b>"), 5, 0)
-        curve_grid.addWidget(self.dd_curve_style, 5, 1, 1, 3)
-        self.dd_curve_style.currentIndexChanged.connect(self._apply_curve_preset)
-
-        self.cb_marker_edge = QCheckBox("标记有边")
-        self.cb_marker_edge.setChecked(True)
-        self.cb_marker_edge.setToolTip("取消勾选后标记不描边（球体近似也会去掉暗边）")
-        self.cb_marker_edge.stateChanged.connect(self._schedule_render)
-        curve_grid.addWidget(self.cb_marker_edge, 6, 0, 1, 2)
-
-        curve_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        curve_buttons.rejected.connect(self._curve_dialog.reject)
-        curve_buttons.clicked.connect(lambda _: self._curve_dialog.accept())
-        # 行号不重叠（Close 从第 6 行下移到第 7 行）
-        curve_grid.addWidget(curve_buttons, 7, 0, 1, 4)
+        self._build_curve_dialog()
 
         self.btn_curve_settings = QPushButton("📈 Curve")
         self.btn_curve_settings.setToolTip(
@@ -434,46 +240,7 @@ class ModDrtBatch(BatchViewMixin, QWidget):
         self.btn_export.clicked.connect(self._open_export_dialog)
         grid_ctrl.addWidget(self.btn_export, 0, 6)
 
-        # 导出设置弹窗
-        self._export_dialog = QDialog(self)
-        self._export_dialog.setWindowTitle("Export Preview")
-        export_grid = QGridLayout(self._export_dialog)
-        export_grid.setContentsMargins(10, 10, 10, 10)
-        export_grid.setSpacing(8)
-
-        export_grid.addWidget(QLabel("<b>格式</b>"), 0, 0)
-        self.dd_export_format = QComboBox()
-        for label, _suffix, _fmt, _bitmap in EXPORT_FORMATS:
-            self.dd_export_format.addItem(label)
-        export_grid.addWidget(self.dd_export_format, 0, 1, 1, 3)
-
-        export_grid.addWidget(QLabel("<b>分辨率 (DPI)</b>"), 1, 0)
-        self.spin_export_dpi = QSpinBox()
-        self.spin_export_dpi.setRange(MIN_DPI, MAX_DPI)
-        self.spin_export_dpi.setSingleStep(50)
-        self.spin_export_dpi.setValue(DEFAULT_DPI)
-        self.spin_export_dpi.setMaximumWidth(110)
-        export_grid.addWidget(self.spin_export_dpi, 1, 1)
-
-        self.cb_export_transparent = QCheckBox("透明背景（JPEG 不支持）")
-        export_grid.addWidget(self.cb_export_transparent, 1, 2, 1, 2)
-
-        self.label_export_hint = QLabel("")
-        self.label_export_hint.setStyleSheet("color: #666;")
-        export_grid.addWidget(self.label_export_hint, 2, 0, 1, 4)
-
-        export_buttons = QDialogButtonBox()
-        self.btn_export_save = export_buttons.addButton("选择位置并导出…",
-                                                        QDialogButtonBox.ButtonRole.AcceptRole)
-        self.btn_export_save.clicked.connect(self._export_preview)
-        export_buttons.addButton(QDialogButtonBox.StandardButton.Close)
-        export_buttons.rejected.connect(self._export_dialog.reject)
-        export_buttons.clicked.connect(lambda _: self._export_dialog.accept())
-        export_grid.addWidget(export_buttons, 3, 0, 1, 4)
-
-        self.dd_export_format.currentIndexChanged.connect(self._refresh_export_hint)
-        self.cb_export_transparent.stateChanged.connect(self._refresh_export_hint)
-        self._refresh_export_hint()
+        self._build_export_dialog()
 
         self.btn_plot_settings = QPushButton("⚙️ Plot Settings")
         self.btn_plot_settings.setToolTip(
@@ -489,6 +256,25 @@ class ModDrtBatch(BatchViewMixin, QWidget):
         # Axes 控件已按用户要求取消：双击横轴/纵轴/图面空白即可打开对应窗口
         self.btn_axis_range.setVisible(False)
 
+        self._build_axis_dialogs()
+
+        right_layout.addLayout(grid_ctrl)
+        
+        self.fig = Figure()
+        self.canvas = FigureCanvas(self.fig)
+        right_layout.addWidget(self.canvas)
+
+        # 双击颜色条 -> 打开颜色条设置窗（颜色条在渲染时记录到 self._colorbar）
+        self._colorbar = None
+        self.canvas.mpl_connect("button_press_event", self._on_figure_double_click)
+
+        self._build_colorbar_dialog()
+
+        self.ax = self.fig.add_subplot(111)
+        self._update_render_style_options("EIS Data Overlay")
+
+    def _build_axis_dialogs(self):
+        """构建 X/Y/Frame 三个轴弹窗与三个标签弹窗（含 _make_dialog 等局部工厂）。"""
         # ---------------- 三个独立窗口：X 轴 / Y 轴 / 画框与比例 ----------------
         # 用户要求：双击横轴弹横轴控制、双击纵轴弹纵轴控制、双击空白处弹 Ratio。
         def _make_dialog(title):
@@ -697,20 +483,250 @@ class ModDrtBatch(BatchViewMixin, QWidget):
         self._axis_dialog = self._x_axis_dialog
         self.cb_axis_manual = self.cb_axis_x_manual
 
-        right_layout.addLayout(grid_ctrl)
-        
-        self.fig = Figure()
-        self.canvas = FigureCanvas(self.fig)
-        right_layout.addWidget(self.canvas)
+    def _build_curve_dialog(self):
+        """构建 Curve Settings 弹窗（Render Style / 纵向偏移 / 线型与标记）。"""
+        # ---- 曲线控制弹窗（Render Style / 纵向偏移 / Curve Style 都搬进来了）----
+        self._curve_dialog = QDialog(self)
+        self._curve_dialog.setWindowTitle("Curve Settings")
+        curve_grid = QGridLayout(self._curve_dialog)
+        curve_grid.setContentsMargins(10, 10, 10, 10)
+        curve_grid.setSpacing(8)
 
-        # 双击颜色条 -> 打开颜色条设置窗（颜色条在渲染时记录到 self._colorbar）
-        self._colorbar = None
-        self.canvas.mpl_connect("button_press_event", self._on_figure_double_click)
+        curve_grid.addWidget(QLabel("<b>Render Style</b>"), 0, 0)
+        curve_grid.addWidget(self.dd_render_style, 0, 1, 1, 3)
 
-        self._build_colorbar_dialog()
+        curve_grid.addWidget(self.cb_y_offset, 1, 0)
+        curve_grid.addWidget(self.spin_y_offset, 1, 1)
 
-        self.ax = self.fig.add_subplot(111)
-        self._update_render_style_options("EIS Data Overlay")
+        # 线：粗细 / 线型 / 透明度
+        curve_grid.addWidget(QLabel("线宽"), 2, 0)
+        self.spin_line_width = QDoubleSpinBox()
+        self.spin_line_width.setRange(0.0, 20.0); self.spin_line_width.setDecimals(2)
+        self.spin_line_width.setSingleStep(0.2); self.spin_line_width.setValue(1.2)
+        self.spin_line_width.setMaximumWidth(90)
+        self.spin_line_width.valueChanged.connect(self._schedule_render)
+        curve_grid.addWidget(self.spin_line_width, 2, 1)
+
+        curve_grid.addWidget(QLabel("线型"), 2, 2)
+        self.dd_line_style = QComboBox()
+        for label, value in (("实线", "-"), ("虚线", "--"), ("点线", ":"), ("点划线", "-.")):
+            self.dd_line_style.addItem(label, value)
+        self.dd_line_style.currentIndexChanged.connect(self._schedule_render)
+        curve_grid.addWidget(self.dd_line_style, 2, 3)
+
+        curve_grid.addWidget(QLabel("透明度"), 3, 0)
+        self.spin_alpha = QDoubleSpinBox()
+        self.spin_alpha.setRange(0.05, 1.0); self.spin_alpha.setDecimals(2)
+        self.spin_alpha.setSingleStep(0.05); self.spin_alpha.setValue(0.85)
+        self.spin_alpha.setMaximumWidth(90)
+        self.spin_alpha.valueChanged.connect(self._schedule_render)
+        curve_grid.addWidget(self.spin_alpha, 3, 1)
+
+        # 点：形状（含"球体（近似）"）/ 大小 / 边宽 —— 与线分开控制
+        curve_grid.addWidget(QLabel("标记形状"), 3, 2)
+        self.dd_marker_shape = QComboBox()
+        for label, _ in MARKER_CHOICES:
+            self.dd_marker_shape.addItem(label)
+        self.dd_marker_shape.currentIndexChanged.connect(self._schedule_render)
+        curve_grid.addWidget(self.dd_marker_shape, 3, 3)
+
+        curve_grid.addWidget(QLabel("标记大小"), 4, 0)
+        self.spin_marker_size = QDoubleSpinBox()
+        self.spin_marker_size.setRange(0.0, 40.0); self.spin_marker_size.setDecimals(1)
+        self.spin_marker_size.setSingleStep(0.5); self.spin_marker_size.setValue(2.4)
+        self.spin_marker_size.setMaximumWidth(90)
+        self.spin_marker_size.valueChanged.connect(self._schedule_render)
+        curve_grid.addWidget(self.spin_marker_size, 4, 1)
+
+        curve_grid.addWidget(QLabel("标记边宽"), 4, 2)
+        self.spin_marker_edge = QDoubleSpinBox()
+        self.spin_marker_edge.setRange(0.0, 10.0); self.spin_marker_edge.setDecimals(2)
+        self.spin_marker_edge.setSingleStep(0.1); self.spin_marker_edge.setValue(0.0)
+        self.spin_marker_edge.setMaximumWidth(90)
+        self.spin_marker_edge.valueChanged.connect(self._schedule_render)
+        curve_grid.addWidget(self.spin_marker_edge, 4, 3)
+
+        curve_grid.addWidget(QLabel("<b>Curve Style</b>"), 5, 0)
+        curve_grid.addWidget(self.dd_curve_style, 5, 1, 1, 3)
+        self.dd_curve_style.currentIndexChanged.connect(self._apply_curve_preset)
+
+        self.cb_marker_edge = QCheckBox("标记有边")
+        self.cb_marker_edge.setChecked(True)
+        self.cb_marker_edge.setToolTip("取消勾选后标记不描边（球体近似也会去掉暗边）")
+        self.cb_marker_edge.stateChanged.connect(self._schedule_render)
+        curve_grid.addWidget(self.cb_marker_edge, 6, 0, 1, 2)
+
+        curve_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        curve_buttons.rejected.connect(self._curve_dialog.reject)
+        curve_buttons.clicked.connect(lambda _: self._curve_dialog.accept())
+        # 行号不重叠（Close 从第 6 行下移到第 7 行）
+        curve_grid.addWidget(curve_buttons, 7, 0, 1, 4)
+
+    def _build_export_dialog(self):
+        """构建 Export Preview 弹窗（格式 / DPI / 透明背景）。"""
+        # 导出设置弹窗
+        self._export_dialog = QDialog(self)
+        self._export_dialog.setWindowTitle("Export Preview")
+        export_grid = QGridLayout(self._export_dialog)
+        export_grid.setContentsMargins(10, 10, 10, 10)
+        export_grid.setSpacing(8)
+
+        export_grid.addWidget(QLabel("<b>格式</b>"), 0, 0)
+        self.dd_export_format = QComboBox()
+        for label, _suffix, _fmt, _bitmap in EXPORT_FORMATS:
+            self.dd_export_format.addItem(label)
+        export_grid.addWidget(self.dd_export_format, 0, 1, 1, 3)
+
+        export_grid.addWidget(QLabel("<b>分辨率 (DPI)</b>"), 1, 0)
+        self.spin_export_dpi = QSpinBox()
+        self.spin_export_dpi.setRange(MIN_DPI, MAX_DPI)
+        self.spin_export_dpi.setSingleStep(50)
+        self.spin_export_dpi.setValue(DEFAULT_DPI)
+        self.spin_export_dpi.setMaximumWidth(110)
+        export_grid.addWidget(self.spin_export_dpi, 1, 1)
+
+        self.cb_export_transparent = QCheckBox("透明背景（JPEG 不支持）")
+        export_grid.addWidget(self.cb_export_transparent, 1, 2, 1, 2)
+
+        self.label_export_hint = QLabel("")
+        self.label_export_hint.setStyleSheet("color: #666;")
+        export_grid.addWidget(self.label_export_hint, 2, 0, 1, 4)
+
+        export_buttons = QDialogButtonBox()
+        self.btn_export_save = export_buttons.addButton("选择位置并导出…",
+                                                        QDialogButtonBox.ButtonRole.AcceptRole)
+        self.btn_export_save.clicked.connect(self._export_preview)
+        export_buttons.addButton(QDialogButtonBox.StandardButton.Close)
+        export_buttons.rejected.connect(self._export_dialog.reject)
+        export_buttons.clicked.connect(lambda _: self._export_dialog.accept())
+        export_grid.addWidget(export_buttons, 3, 0, 1, 4)
+
+        self.dd_export_format.currentIndexChanged.connect(self._refresh_export_hint)
+        self.cb_export_transparent.stateChanged.connect(self._refresh_export_hint)
+        self._refresh_export_hint()
+
+    def _build_plot_settings_dialog(self):
+        """构建 Plot Settings 弹窗（色阶/反转/色标范围/越界颜色/等比例/网格）。"""
+        # 绘图相关的所有设置收进一个弹窗；第一行只留一个按钮（用户要求）
+        self._plot_settings_dialog = QDialog(self)
+        self._plot_settings_dialog.setWindowTitle("Plot Settings")
+        plot_grid = QGridLayout(self._plot_settings_dialog)
+        plot_grid.setContentsMargins(10, 10, 10, 10)
+        plot_grid.setSpacing(8)
+
+        plot_grid.addWidget(QLabel("<b>Colormap:</b>"), 0, 0)
+        plot_grid.addWidget(self.dd_cmap, 0, 1)
+
+        # 反转配色：只对内置色阶有意义（自定义渐变的颜色顺序是用户指定的）
+        self.cb_reverse_cmap = QCheckBox("反转配色（冷 ↔ 暖）")
+        self.cb_reverse_cmap.setToolTip(
+            "把有色阶的着色顺序倒过来；自定义双色/三色渐变不受影响（那时会禁用）")
+        self.cb_reverse_cmap.stateChanged.connect(self._schedule_render)
+        plot_grid.addWidget(self.cb_reverse_cmap, 1, 0, 1, 2)
+
+        # 自定义渐变：双色 / 三色合并成一个控件，点它弹出设置窗
+        self._custom_colors = list(DEFAULT_CUSTOM_COLORS)
+        self._custom_mode = "two"        # "two" 或 "three"
+        self.btn_custom_cmap = QPushButton("🎨 自定义渐变…")
+        self.btn_custom_cmap.setToolTip("设置双色或三色渐变（起点/中间/终点颜色）")
+        self.btn_custom_cmap.clicked.connect(self._open_custom_cmap_dialog)
+        plot_grid.addWidget(self.btn_custom_cmap, 1, 2)
+        self.label_custom_hint = QLabel("（选“自定义渐变”后可用）")
+        plot_grid.addWidget(self.label_custom_hint, 1, 3)
+
+        self._build_custom_cmap_dialog()
+        self.dd_cmap.currentIndexChanged.connect(self._refresh_custom_color_buttons)
+        self._refresh_custom_color_buttons()
+
+        self.cb_y_offset = QCheckBox("纵向等间隔偏移 (Vertical offset)")
+        self.cb_y_offset.setToolTip(
+            "每条谱在纵轴上上移 i×Δ（2D 瀑布/堆叠式），谱多时比全叠在一起好读；"
+            "开启后自动退出等比例坐标（纵轴不再是纯 -Z''）。"
+        )
+        self.cb_y_offset.stateChanged.connect(self._schedule_render)
+
+        self.spin_y_offset = QDoubleSpinBox()
+        self.spin_y_offset.setRange(0.0, 1e6); self.spin_y_offset.setDecimals(1)
+        self.spin_y_offset.setValue(200.0); self.spin_y_offset.setSingleStep(25.0)
+        self.spin_y_offset.setMaximumWidth(90)
+        self.spin_y_offset.setToolTip("相邻谱的纵向间隔 Δ（Ω）")
+        self.spin_y_offset.valueChanged.connect(self._schedule_render)
+
+        self.cb_equal_aspect = QCheckBox("等比例坐标 (Equal aspect)")
+        self.cb_equal_aspect.setChecked(True)
+        self.cb_equal_aspect.setToolTip(
+            "勾选后横纵轴按同一物理比例绘制（Nyquist 弧不会被竖向拉长）；"
+            "取消勾选则用下面的 Ratio (H:W) 决定画框形状。"
+        )
+        self.cb_equal_aspect.stateChanged.connect(self._schedule_render)
+        plot_grid.addWidget(self.cb_equal_aspect, 2, 0, 1, 2)
+
+        # ---- 色标范围与"超出范围的颜色"（逻辑在 style/colors.py） ----
+        self.cb_cbar_manual = QCheckBox("手动色标范围")
+        self.cb_cbar_manual.setToolTip(
+            "勾选后按下面的最小/最大值定色标；超出范围的值用边界颜色渲染"
+            "（高于最大值 = 最大值颜色，低于最小值 = 最小值颜色），这是默认行为。")
+        self.cb_cbar_manual.stateChanged.connect(self._schedule_render)
+        plot_grid.addWidget(self.cb_cbar_manual, 3, 0)
+
+        hb_cbar = QHBoxLayout()
+        self.spin_cbar_min = QDoubleSpinBox(); self.spin_cbar_min.setRange(-1e9, 1e9)
+        self.spin_cbar_min.setDecimals(2); self.spin_cbar_min.setValue(0.0)
+        self.spin_cbar_min.setMaximumWidth(90)
+        self.spin_cbar_max = QDoubleSpinBox(); self.spin_cbar_max.setRange(-1e9, 1e9)
+        self.spin_cbar_max.setDecimals(2); self.spin_cbar_max.setValue(20.0)
+        self.spin_cbar_max.setMaximumWidth(90)
+        self.spin_cbar_min.valueChanged.connect(self._schedule_render)
+        self.spin_cbar_max.valueChanged.connect(self._schedule_render)
+        hb_cbar.addWidget(QLabel("min"))
+        hb_cbar.addWidget(self.spin_cbar_min)
+        hb_cbar.addWidget(QLabel("max"))
+        hb_cbar.addWidget(self.spin_cbar_max)
+        plot_grid.addLayout(hb_cbar, 3, 1, 1, 3)
+
+        self.edit_under = QLineEdit()
+        self.edit_under.setPlaceholderText("低于下限的颜色（HEX / R,G,B，空=色阶首色）")
+        self.edit_under.editingFinished.connect(self._schedule_render)
+        btn_pick_under = QPushButton("🎨"); btn_pick_under.setMaximumWidth(34)
+        btn_pick_under.setToolTip("用取色器选择低于范围的颜色")
+        btn_pick_under.clicked.connect(lambda: self._pick_color(self.edit_under))
+
+        self.edit_over = QLineEdit()
+        self.edit_over.setPlaceholderText("高于上限的颜色（HEX / R,G,B，空=色阶末色）")
+        self.edit_over.editingFinished.connect(self._schedule_render)
+        btn_pick_over = QPushButton("🎨"); btn_pick_over.setMaximumWidth(34)
+        btn_pick_over.setToolTip("用取色器选择高于范围的颜色")
+        btn_pick_over.clicked.connect(lambda: self._pick_color(self.edit_over))
+
+        hb_under = QHBoxLayout()
+        hb_under.addWidget(QLabel("under")); hb_under.addWidget(self.edit_under)
+        hb_under.addWidget(btn_pick_under)
+        plot_grid.addLayout(hb_under, 4, 0, 1, 3)
+
+        hb_over = QHBoxLayout()
+        hb_over.addWidget(QLabel("over")); hb_over.addWidget(self.edit_over)
+        hb_over.addWidget(btn_pick_over)
+        plot_grid.addLayout(hb_over, 4, 3, 1, 3)
+
+        self.dd_curve_style = QComboBox()
+        for style_name in CURVE_STYLES:
+            self.dd_curve_style.addItem(style_name)
+        self.dd_curve_style.currentIndexChanged.connect(self._schedule_render)
+
+        # 网格：热图默认不画虚线网格（用户要求），需要时可在这里打开
+        self.cb_show_grid = QCheckBox("显示虚线网格 (Grid)")
+        self.cb_show_grid.setChecked(False)
+        self.cb_show_grid.setToolTip(
+            "默认关闭：2D 热图上的虚线网格会盖住色块。需要时可勾选。")
+        self.cb_show_grid.stateChanged.connect(self._schedule_render)
+        plot_grid.addWidget(self.cb_show_grid, 6, 0, 1, 4)
+
+        plot_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        plot_buttons.rejected.connect(self._plot_settings_dialog.reject)
+        plot_buttons.clicked.connect(lambda _: self._plot_settings_dialog.accept())
+        # 注意：Close 必须在**另一行**（第 7 行）。之前它和网格开关同在 (6,0,1,4)，
+        # 按钮叠在勾选框上，导致"显示虚线网格"根本点不到。
+        plot_grid.addWidget(plot_buttons, 7, 0, 1, 4)
 
     def _update_render_style_options(self, view_text):
         self.dd_render_style.blockSignals(True)
