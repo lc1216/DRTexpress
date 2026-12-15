@@ -198,6 +198,8 @@ def test_rendering_applies_custom_labels(qapp, tmp_workdir):
     module.spin_xlabel_size.setValue(16.0)
     module.edit_ylabel.setText("Potential (V vs. Na)")
     module.spin_ylabel_size.setValue(9.0)
+    family = module.dd_xlabel_font.itemText(0)
+    module.dd_xlabel_font.setCurrentText(family)
 
     module._render_current_view()
 
@@ -205,3 +207,9 @@ def test_rendering_applies_custom_labels(qapp, tmp_workdir):
     assert module.ax.get_ylabel() == "Potential (V vs. Na)"
     assert module.ax.xaxis.label.get_fontsize() == pytest.approx(16.0)
     assert module.ax.yaxis.label.get_fontsize() == pytest.approx(9.0)
+    # 不止控件/配置对象生效：画面上的标签字体确实换成所选字体
+    assert module.ax.xaxis.label.get_fontfamily() == [family]
+
+    module.cb_show_ylabel.setChecked(False)
+    module._render_current_view()
+    assert module.ax.yaxis.label.get_visible() is False

@@ -752,9 +752,11 @@ class BatchViewMixin:
             plane_palette = sequence_colors(max(1, valid_files_count), cmap_key,
                                             colors=self._custom_colors_arg(),
                                             reverse=self._cmap_reverse())
+            # 曲线样式（线宽/线型/透明度/标记）在 DRT 平面曲线分支也必须生效
+            plane_style = self._curve_style()
             for idx, (xv, yv) in enumerate(all_data):
                 line_color = plane_palette[min(idx, len(plane_palette) - 1)]
-                self.ax.plot(xv, yv, '-', color=line_color, linewidth=1.5, alpha=0.8)
+                draw_curve_with_style(self.ax, xv, yv, line_color, plane_style)
             
             if x_col in ["Tau_s", "Freq_Hz"]:
                 self.ax.set_xscale('log')
@@ -956,4 +958,3 @@ class BatchViewMixin:
                 if abs(self._colorbar.ax.get_position().height
                        - self.ax.get_position().height) < 1e-3:
                     break
-

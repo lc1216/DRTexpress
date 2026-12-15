@@ -42,6 +42,44 @@ def save_ui_preferences(theme: str, font_family: str, font_size: int, settings=N
     store.sync()
 
 
+def load_view_preferences(settings=None) -> dict:
+    """读取保存的绘图/视图设置（色标范围、轴范围、标签、曲线样式…）。
+
+    值保持 QSettings 的原始类型（bool / float / str / 字符串列表）；缺失时返回空 dict，
+    调用方按"缺键保持默认"处理，因此旧版本/从未保存过设置时行为不变。
+    """
+    store = _settings(settings)
+    store.beginGroup("view")
+    try:
+        values = {}
+        for key in store.childKeys():
+            value = store.value(key)
+            if isinstance(value, (list, tuple)):
+                values[key] = [str(item) for item in value]
+            else:
+                values[key] = value
+    finally:
+        store.endGroup()
+    return values
+
+
+def save_view_preferences(values, settings=None) -> None:
+    """保存绘图/视图设置（只写传入的键；值为 None 时删除该键）。"""
+    store = _settings(settings)
+    store.beginGroup("view")
+    try:
+        for key, value in dict(values or {}).items():
+            if value is None:
+                store.remove(key)
+            elif isinstance(value, (list, tuple)):
+                store.setValue(key, [str(item) for item in value])
+            else:
+                store.setValue(key, value)
+    finally:
+        store.endGroup()
+    store.sync()
+
+
 class ModSettings(QWidget):
     """全局视觉样式、高端学术主题色调与跨平台科学字体动态渲染管理中心"""
     theme_changed = pyqtSignal(str, str, int)  # 向上层框架路由样式变更信号: (qss_style, font_family, font_size)

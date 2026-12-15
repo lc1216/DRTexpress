@@ -37,10 +37,10 @@ def test_skipped_files_are_reported_with_reasons(qapp, tmp_workdir):
     assert completions, "未发出完成信号"
     success_count, summary_path, skipped = completions[0]
     assert success_count == 1, f"成功数应为 1，实际 {success_count}"
-    assert {name for name, _ in skipped} == {"EIS-p-2.csv", "EIS-p-3.csv"}, (
+    assert {name for name, _, *_ in skipped} == {"EIS-p-2.csv", "EIS-p-3.csv"}, (
         f"跳过清单不完整: {skipped}"
     )
-    assert all(reason for _, reason in skipped), "每个跳过项都必须带原因"
+    assert all(reason for _, reason, *_ in skipped), "每个跳过项都必须带原因"
 
     sheets = pd.read_excel(summary_path, sheet_name=None)
     assert "Skipped" in sheets, f"汇总大表缺少 Skipped 记录页: {list(sheets)}"

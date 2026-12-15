@@ -4918,9 +4918,9 @@ X-Y-Frame+标签）全部挤在一个方法里。现在拆为：
 
 ## 74.8 仍未做（后续）
 
-* 绘图/视图设置（色标范围、轴范围、标签、曲线样式）未进项目清单/设置；
-* 部分测试仍只断言属性而非最终画面（已把颜色条颜色改为像素断言，其余逐步补）。
-* `Skipped` 页仍只记 `Filename`（跳过记录的去重没有路径键），同名输入的跳过原因可能合并。
+§74.8 原列的后续项已在 §75（续跑路径键）与 §76（Skipped 路径键、视图设置持久化/清单、
+渲染级测试补强）全部处理。目前没有已确认但未修的缺陷；剩余可做的是更大范围的界面
+自动化测试（例如真实鼠标拖拽、批量弹窗流程的端到端用例）。
 
 
 ---
@@ -4969,3 +4969,61 @@ X-Y-Frame+标签）全部挤在一个方法里。现在拆为：
     都算出、写出两个不同曲线、`load_progress` 读出 2 个完成文件；
   - `test_cli_keeps_same_basenames_from_different_folders_apart`：CLI 同样行为。
 * 全量回归 `pytest -m "slow or not slow"` 通过；`lint_probe` 0/0/0。
+
+
+---
+
+# 76. 收尾：Skipped 路径键、视图设置持久化/项目清单、渲染级测试
+
+## 76.1 Skipped 页也记录输入路径（`core/resume.py`、`core/reporting.py`）
+
+* 跳过记录内部统一为 3 元组 `(Filename, Reason, Source_Path)`（`skipped_record()` 兼容旧 2 元组）；
+* `write_summary_workbook` 的 `Skipped` 页新增 `Source_Path` 列（旧两列 `Filename`、`Reason`
+  保持原序，旧读取方不受影响）；
+* `merge_skipped`：
+  - 去重键优先 `Source_Path`，同名不同目录的两条跳过记录**不会**被合并；
+  - `completed` 按全路径匹配（同名另一个目录成功不会误删本目录的跳过记录），
+    对旧表只有 basename 的记录仍做兼容匹配；
+  - 返回统一为 3 元组；
+* `load_progress` 读 `Skipped` 页时带回 `Source_Path`；旧表没有该列时第三项为空串；
+* GUI 批处理 worker 与 CLI 的跳过项都带上输入全路径；CLI 对被取消作业返回的 `JobOutcome`
+  做了形状归一化（原先混入 `JobOutcome` 会导致解包失败）；
+* `Filename` 列仍是 basename（显示与既有测试/下游列名不变）。
+
+## 76.2 绘图/视图设置：QSettings 持久化 + 项目清单
+
+* `modules/settings.py` 新增 `load_view_preferences()/save_view_preferences()`：读写
+  `QSettings` 的 `view/` 分组（bool / float / str / 字符串列表原样保存）；
+* `ModDrtBatch` 新增：
+  - `collect_view_settings()`：收集显示视图、Render Style、色阶与反转、自定义渐变
+    （模式与三个颜色）、色标范围/越界颜色、等比例、Ratio、字体与字号、刻度粗细/长度/
+    显隐/方向、轴范围、电压轴参数、X/Y/颜色条标签（内容/字号/字体/显隐）、颜色条刻度
+    设置与刻度颜色、曲线样式（线/点分开）等共 ~60 项；
+  - `apply_view_settings(values)`：屏蔽控件信号后回填，最后统一渲染一次；未知/非法值忽略，
+    视图不匹配的 Render Style 不会误设；
+  - `restore_view_settings()/save_view_settings()`；
+* `main.py`：模块首次实例化后调用 `restore_view_settings()`，窗口关闭时对所有缓存模块调用
+  `save_view_settings()` —— QSettings 不参与单测里的模块实例化，因此测试默认行为不受用户
+  本机设置影响；
+* 项目清单：`write_manifest(..., view_settings=...)` 写入 `view_settings` 字段，
+  `ProjectManifest`/`load_manifest` 读回；GUI 批处理启动时把当前视图设置传给
+  `BatchDRTWorker` 并写入 `Project_Manifest.json`（只作复现记录，不参与验证）；
+* CLI 没有界面，`view_settings` 为空对象。
+
+## 76.3 渲染级测试补强（并顺带修掉一个真实渲染缺陷）
+
+* `tests/test_labels.py`：自定义标签测试追加"隐藏 Y 标签后画面上确实不可见"与
+  "所选字体的 X 标签确实落到 `ax.xaxis.label.get_fontfamily()`"；
+* 新增 `test_applied_view_settings_reach_the_rendered_figure`：把收集的视图设置回填到新模块后，
+  断言**画面结果**而不是控件值 —— 2D 热图 contour levels 落在手动色标范围（12~60）、
+  自定义 X 标签、隐藏的 Y 标签、色条平头（`extend == "neither"`）、刻度线颜色为所选红色、
+  曲线线宽/虚线/无标记落到 `Line2D` 上；
+* 该测试暴露出 **DRT 平面曲线分支仍硬编码 `linewidth=1.5, alpha=0.8, '-'`**，
+  已改为 `draw_curve_with_style(..., self._curve_style())`（与其它样式一致）；
+* 新增设置相关用例：QSettings 存取往返、`collect/apply` 往返（含视图切换与非法样式忽略）、
+  `restore_view_settings` 读取、清单记录 `view_settings`、GUI 批处理把视图设置传给 worker。
+
+## 76.4 验证
+
+* 全量回归 `pytest -m "slow or not slow"` 通过；`lint_probe` 0/0/0；
+* 文档：本节与 CHANGELOG。

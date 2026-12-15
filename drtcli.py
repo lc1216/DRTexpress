@@ -23,7 +23,7 @@ from core.config import ConfigError, DRTConfig
 from core.inversion import invert
 from core.io import read_eis
 from core.kk import lin_kk, suggest_point_drops
-from core.parallel import InversionJob, invert_file, run_jobs
+from core.parallel import InversionJob, JobOutcome, invert_file, run_jobs
 from core.presets import PresetStore
 from core.project import compare_projects, plan_rerun, verify_project, write_manifest
 from core.resume import is_done, load_progress, merge_rows, merge_skipped
@@ -140,18 +140,18 @@ def _write_drt_csv(result, filename, out_dir, prefix, area_cm2=0.0, stem=None) -
 def _process_one(job):
     """单个文件的完整处理（顶层函数，便于进程池 pickle）。
 
-    返回 `(序号, 文件名, 汇总行或 None, 跳过原因或 None, 备注列表)`。
+    返回 `(序号, 文件名, 汇总行或 None, 跳过原因或 None, 备注列表, 输入全路径)`。
     """
     index, path, out_dir, prefix, config, with_robustness, stem = job
     name = os.path.basename(path)
     outcome = invert_file(InversionJob(index=index, path=path, config=config))
     if not outcome.ok:
-        return index, name, None, outcome.reason, []
+        return index, name, None, outcome.reason, [], path
     result = outcome.result
     try:
         _write_drt_csv(result, name, out_dir, prefix, config.area_cm2, stem=stem)
     except Exception as exc:
-        return index, name, None, f"写出 CSV 失败: {exc}", []
+        return index, name, None, f"写出 CSV 失败: {exc}", [], path
     eis = read_eis(path)
     stability, stability_note = None, []
     if with_robustness:
@@ -165,7 +165,7 @@ def _process_one(job):
     row = summary_row(result, name, index, area_cm2=config.area_cm2, stability=stability,
                       source_path=os.path.abspath(path),
                       curve_file=_curve_name(name, prefix, stem=stem))
-    return index, name, row, None, list(eis.notes) + stability_note
+    return index, name, row, None, list(eis.notes) + stability_note, path
 
 
 def _cmd_presets(args) -> int:
@@ -315,9 +315,18 @@ def _invert_files(config, files, output, prefix="", jobs=1, quiet=False,
         should_stop=stop_flag,
     )
 
-    for index, name, row, reason, notes in sorted(results, key=lambda item: item[0]):
+    # 被取消的作业可能以 JobOutcome 形式返回（run_jobs 的取消语义），统一成同一形状
+    normalized = []
+    for item in results:
+        if isinstance(item, JobOutcome):
+            normalized.append((item.index, item.filename, item.result,
+                               item.reason or "已取消（未处理）", list(item.notes), item.path))
+        else:
+            normalized.append(tuple(item))
+
+    for index, name, row, reason, notes, path in sorted(normalized, key=lambda item: item[0]):
         if reason is not None:
-            skipped.append((name, reason))
+            skipped.append((name, reason, path))
             print(f"[SKIP] {name}: {reason}", file=sys.stderr)
             continue
         rows.append(row)
@@ -331,7 +340,7 @@ def _invert_files(config, files, output, prefix="", jobs=1, quiet=False,
                 print(f"       · {note}")
 
     summary_path = os.path.join(args.output, "Batch_DRT_Summary_Report.xlsx")
-    completed_names = [row.get("Filename", "") for row in rows]
+    completed_names = [row.get("Source_Path") or row.get("Filename", "") for row in rows]
     rows = merge_rows(resumed_rows, rows)
     skipped = merge_skipped(resumed_skipped, skipped, completed=completed_names)
     written = write_summary_workbook(rows, skipped, summary_path)

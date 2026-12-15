@@ -187,7 +187,7 @@ def test_gui_worker_reports_skipped_files_with_reasons(qapp, tmp_workdir):
     assert outcomes, "完成信号未发出"
     count, skipped = outcomes[0]
     assert count == 1
-    assert [name for name, _ in skipped] == ["EIS-p-2.csv"]
+    assert [name for name, _, *_ in skipped] == ["EIS-p-2.csv"]
     assert skipped[0][1], "跳过原因不能为空"
 
 

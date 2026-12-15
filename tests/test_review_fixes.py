@@ -163,7 +163,7 @@ def test_merge_skipped_drops_files_that_succeeded_this_run():
     merged = merge_skipped([("a.csv", "old fail"), ("b.csv", "old fail")],
                            [("c.csv", "new fail")], completed=["a.csv"])
 
-    names = [name for name, _ in merged]
+    names = [name for name, *_ in merged]
     assert "a.csv" not in names, "本次成功的文件不能同时留在 Skipped 里"
     assert set(names) == {"b.csv", "c.csv"}
 
@@ -827,3 +827,286 @@ def test_batch_handles_identical_basenames_from_different_folders(tmp_workdir):
     assert state.usable is True, state.reason
     assert len(state.done_files) == 2
     assert sorted(state.done_files) == sorted(os.path.abspath(path) for path in paths)
+
+
+# ------------------------------------ Skipped 页也按输入路径区分/去重
+def test_merge_skipped_is_path_keyed_and_accepts_old_two_tuples(tmp_workdir):
+    import os
+
+    from core.resume import merge_skipped
+
+    first = str(tmp_workdir / "A" / "EIS-p-1.csv")
+    second = str(tmp_workdir / "B" / "EIS-p-1.csv")
+    skip_first = ("EIS-p-1.csv", "bad", first)
+    skip_second = ("EIS-p-1.csv", "bad", second)
+
+    merged = merge_skipped([skip_first, skip_second], [])
+    assert len(merged) == 2, "同名不同目录的跳过记录不能合并"
+    assert sorted(os.path.abspath(entry[2]) for entry in merged) == sorted(
+        [os.path.abspath(first), os.path.abspath(second)])
+
+    # 同名另一个目录成功，不能消掉本目录的跳过记录；本目录成功才消掉
+    assert len(merge_skipped([skip_second], [], completed=[first])) == 1
+    assert merge_skipped([skip_second], [], completed=[second]) == []
+
+    # 旧格式 2 元组仍被接受，返回统一为 3 元组
+    legacy = merge_skipped([("a.csv", "old")], [])
+    assert legacy == [("a.csv", "old", "")]
+
+
+def test_batch_writes_source_path_into_skipped_sheet_and_resume_reads_it(tmp_workdir):
+    import os
+
+    import pandas as pd
+
+    from core.resume import load_progress
+    from modules.batch_worker import BatchDRTWorker
+
+    f, z = _spectrum(n=28)
+    good_dir = tmp_workdir / "A"
+    bad_dir = tmp_workdir / "B"
+    good_dir.mkdir()
+    bad_dir.mkdir()
+    good = good_dir / "EIS-p-1.csv"
+    rows = ["Freq,Zre,Zim"] + [f"{a:.6g},{b.real:.6g},{b.imag:.6g}" for a, b in zip(f, z)]
+    good.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    bad = bad_dir / "EIS-p-1.csv"
+    bad.write_text("this is not an EIS spectrum\n", encoding="utf-8")
+
+    config = DRTConfig(use_gcv=False, lam_manual=1e-3)
+    out_dir = tmp_workdir / "out"
+    worker = BatchDRTWorker([str(good), str(bad)], str(out_dir), "", config)
+    payloads = []
+    worker.work_done.connect(
+        lambda count, summary, skipped: payloads.append((count, summary, skipped)))
+    worker.run()
+
+    count, summary, skipped = payloads[0]
+    assert count == 1 and len(skipped) == 1, (count, skipped)
+    name, reason, source = skipped[0]
+    assert name == "EIS-p-1.csv" and reason
+    assert os.path.abspath(source) == os.path.abspath(str(bad))
+
+    skipped_sheet = pd.read_excel(summary, sheet_name="Skipped")
+    assert list(skipped_sheet.columns) == ["Filename", "Reason", "Source_Path"]
+    assert skipped_sheet["Source_Path"].iloc[0] == os.path.abspath(str(bad))
+
+    state = load_progress(out_dir, config)
+    assert state.usable
+    assert len(state.skipped) == 1
+    assert os.path.abspath(state.skipped[0][2]) == os.path.abspath(str(bad))
+
+
+# --------------------------------------------- 绘图/视图设置持久化与清单
+def test_view_preferences_roundtrip_through_qsettings(tmp_workdir):
+    from PyQt6.QtCore import QSettings
+
+    from modules.settings import load_view_preferences, save_view_preferences
+
+    path = str(tmp_workdir / "view.ini")
+    store = QSettings(path, QSettings.Format.IniFormat)
+    save_view_preferences({
+        "cb_show_grid": True,
+        "spin_alpha": 0.55,
+        "dd_cmap": "viridis",
+        "edit_xlabel": "$Z'$",
+        "custom_colors": ["#112233", "#445566"],
+        "dd_panel_view": "DRT Results Overlay",
+    }, settings=store)
+
+    loaded = load_view_preferences(QSettings(path, QSettings.Format.IniFormat))
+
+    assert str(loaded["cb_show_grid"]).lower() in ("true", "1")
+    assert str(loaded["spin_alpha"]) == "0.55"
+    assert loaded["dd_cmap"] == "viridis"
+    assert loaded["edit_xlabel"] == "$Z'$"
+    assert list(loaded["custom_colors"]) == ["#112233", "#445566"]
+    assert loaded["dd_panel_view"] == "DRT Results Overlay"
+
+
+def test_batch_view_settings_collect_and_apply_roundtrip(qapp):
+    from modules.drt_batch import ModDrtBatch
+
+    source = ModDrtBatch()
+    source.dd_panel_view.setCurrentText("DRT Results Overlay")
+    source.dd_cmap.setCurrentIndex(source.dd_cmap.findData("viridis"))
+    source.cb_reverse_cmap.setChecked(True)
+    source.cb_cbar_manual.setChecked(True)
+    source.spin_cbar_min.setValue(3.0)
+    source.spin_cbar_max.setValue(9.0)
+    source.edit_under.setText("#123456")
+    source.cb_axis_x_manual.setChecked(True)
+    source.spin_axis_x_min.setValue(-4.0)
+    source.spin_axis_x_max.setValue(1.0)
+    source.edit_xlabel.setText("$Z'$")
+    source.spin_xlabel_size.setValue(14.0)
+    source.dd_curve_style.setCurrentText("粗线 + 每点标记")
+    source.spin_line_width.setValue(2.5)
+    source.dd_marker_shape.setCurrentText("无标记")
+    source.cb_show_grid.setChecked(True)
+    source._custom_mode = "three"
+    source._custom_colors = ["#112233", "#445566", "#778899"]
+    source._cbar_tick_color = "#FF0000"
+    saved = source.collect_view_settings()
+
+    target = ModDrtBatch()
+    applied = target.apply_view_settings(saved)
+    restored = target.collect_view_settings()
+
+    assert applied > 20
+    assert target.dd_panel_view.currentText() == "DRT Results Overlay"
+    assert restored["dd_render_style"] == saved["dd_render_style"]
+    assert restored["dd_cmap"] == "viridis"
+    assert restored["cb_reverse_cmap"] is True
+    assert restored["cb_cbar_manual"] is True
+    assert restored["spin_cbar_min"] == pytest.approx(3.0)
+    assert restored["spin_cbar_max"] == pytest.approx(9.0)
+    assert restored["edit_under"] == "#123456"
+    assert restored["cb_axis_x_manual"] is True
+    assert restored["spin_axis_x_min"] == pytest.approx(-4.0)
+    assert restored["dd_marker_shape"] == "无标记"
+    assert restored["spin_line_width"] == pytest.approx(2.5)
+    assert restored["custom_mode"] == "three"
+    assert restored["custom_colors"] == ["#112233", "#445566", "#778899"]
+    assert restored["cbar_tick_color"] == "#FF0000"
+    assert target.cb_show_grid.isChecked() is True
+    assert target._cbar_tick_color == "#FF0000"
+    # 自定义渐变色按钮/单选状态已与内部状态同步
+    assert target.rb_custom_three.isChecked() is True
+
+    # 显示视图不同，Render Style 的可选项不同：不匹配的值应被忽略而不是误设
+    other = ModDrtBatch()
+    other.dd_panel_view.setCurrentText("DRT Results Overlay")
+    other.dd_render_style.setCurrentText("2D Map")
+    mixed = other.collect_view_settings()
+    mixed["dd_panel_view"] = "EIS Data Overlay"
+    mixed["dd_render_style"] = "2D Map"          # EIS 视图下没有这个样式
+    target2 = ModDrtBatch()
+    target2.apply_view_settings(mixed)
+    assert target2.dd_panel_view.currentText() == "EIS Data Overlay"
+    assert target2.dd_render_style.currentText() != "2D Map"
+
+
+def test_restore_view_settings_reads_saved_preferences(qapp, monkeypatch):
+    import modules.drt_batch as batch
+
+    source = batch.ModDrtBatch()
+    source.dd_panel_view.setCurrentText("DRT Results Overlay")
+    source.cb_show_grid.setChecked(True)
+    source.spin_cbar_min.setValue(7.0)
+    saved = source.collect_view_settings()
+    monkeypatch.setattr(batch, "load_view_preferences", lambda *args, **kwargs: saved)
+
+    target = batch.ModDrtBatch()
+    applied = target.restore_view_settings()
+
+    assert applied > 0
+    assert target.dd_panel_view.currentText() == "DRT Results Overlay"
+    assert target.cb_show_grid.isChecked() is True
+    assert target.spin_cbar_min.value() == pytest.approx(7.0)
+
+
+def test_manifest_records_view_settings(tmp_workdir):
+    from core.project import load_manifest, write_manifest
+
+    out_dir = tmp_workdir / "project"
+    out_dir.mkdir()
+    write_manifest(str(out_dir), DRTConfig(), [], view_settings={
+        "dd_panel_view": "EIS Data Overlay", "spin_alpha": 0.5, "cb_show_grid": True})
+
+    manifest = load_manifest(str(out_dir))
+
+    assert manifest.view_settings == {
+        "dd_panel_view": "EIS Data Overlay", "spin_alpha": 0.5, "cb_show_grid": True}
+
+
+def test_gui_batch_passes_view_settings_to_worker(qapp, tmp_workdir, monkeypatch):
+    import modules.drt_batch as batch
+
+    (tmp_workdir / "EIS-p-1.csv").write_text(
+        "Freq,Zre,Zim\n1,2,3\n", encoding="utf-8")
+    captured = {}
+
+    class RecordingWorker(batch.BatchDRTWorker):
+        def run(self):                     # 不真算，只记录构造参数
+            captured.update(self.view_settings)
+
+    monkeypatch.setattr(batch, "BatchDRTWorker", RecordingWorker)
+    module = batch.ModDrtBatch()
+    module.edit_pre_dir.setText(str(tmp_workdir))
+    module.edit_drt_dir.setText(str(tmp_workdir / "out"))
+    module.cb_show_grid.setChecked(True)
+    module.spin_cbar_min.setValue(4.0)
+
+    module._handle_batch_drt()
+    assert module.worker.wait(10000)
+    qapp.processEvents()
+
+    assert captured.get("cb_show_grid") is True
+    assert captured.get("spin_cbar_min") == pytest.approx(4.0)
+
+
+def test_applied_view_settings_reach_the_rendered_figure(qapp, tmp_workdir):
+    """视图设置回填后必须体现在画面上（热图范围/标签/色条），而不只是控件值。"""
+    from modules.drt_batch import ModDrtBatch
+
+    work = _drt_dir(tmp_workdir)
+
+    source = ModDrtBatch()
+    source.edit_drt_dir.setText(str(work))
+    source.dd_panel_view.setCurrentText("DRT Results Overlay")
+    labels = [source.dd_render_style.itemText(i)
+              for i in range(source.dd_render_style.count())]
+    source.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(labels) if "2D Map" in text))
+    source.dd_drt_y.setCurrentText("Gamma_Ohm")
+    source.cb_cbar_manual.setChecked(True)
+    source.spin_cbar_min.setValue(12.0)
+    source.spin_cbar_max.setValue(60.0)
+    source.cb_cbar_flat.setChecked(True)
+    source.edit_xlabel.setText("custom X")
+    source.cb_show_ylabel.setChecked(False)
+    source._cbar_tick_color = "#ff0000"
+    source.btn_cbar_tick_color.setText("#ff0000")
+    saved = source.collect_view_settings()
+
+    target = ModDrtBatch()
+    target.edit_drt_dir.setText(str(work))
+    target.apply_view_settings(saved)
+
+    contours = [collection for collection in target.ax.collections
+                if hasattr(collection, "levels")]
+    assert contours, "应当画出 2D 热图"
+    contour = contours[-1]
+    assert float(contour.levels[0]) == pytest.approx(12.0)
+    assert float(contour.levels[-1]) == pytest.approx(60.0)
+    assert target.ax.get_xlabel() == "custom X"
+    assert target.ax.yaxis.label.get_visible() is False
+    assert target._colorbar is not None
+    assert target._colorbar.extend == "neither"
+    tick = target._colorbar.ax.yaxis.get_major_ticks()[0]
+    assert tick.tick1line.get_color() == "#ff0000"
+
+    # 曲线样式（线宽/线型/标记）也要真正落到画出来的 Line2D 上
+    style_source = ModDrtBatch()
+    style_source.edit_drt_dir.setText(str(work))
+    style_source.dd_panel_view.setCurrentText("DRT Results Overlay")
+    labels = [style_source.dd_render_style.itemText(i)
+              for i in range(style_source.dd_render_style.count())]
+    style_source.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(labels) if "Plane Curve" in text))
+    style_source.dd_drt_y.setCurrentText("Gamma_Ohm")
+    style_source.spin_line_width.setValue(3.25)
+    style_source.dd_line_style.setCurrentIndex(1)          # 虚线
+    style_source.dd_marker_shape.setCurrentText("无标记")
+    style_saved = style_source.collect_view_settings()
+
+    style_target = ModDrtBatch()
+    style_target.edit_drt_dir.setText(str(work))
+    style_target.apply_view_settings(style_saved)
+
+    lines = style_target.ax.get_lines()
+    assert lines
+    assert lines[0].get_linewidth() == pytest.approx(3.25)
+    assert lines[0].get_linestyle() == "--"
+    assert lines[0].get_marker() in ("None", "", None)

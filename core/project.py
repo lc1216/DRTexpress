@@ -48,6 +48,8 @@ class ProjectManifest:
     git_revision: str = ""
     environment: list = field(default_factory=list)
     config_digest: str = ""
+    # 绘图/视图设置快照（色标范围、轴范围、标签、曲线样式…）——仅作复现记录，不参与验证
+    view_settings: dict = field(default_factory=dict)
 
     @property
     def input_basename(self) -> list:
@@ -105,7 +107,8 @@ class ComparisonReport:
 
 # --------------------------------------------------------------------- 写
 def write_manifest(out_dir, config: DRTConfig, inputs, summary_path=None,
-                   ok_count: int = 0, skipped=None, curve_paths=None) -> str:
+                   ok_count: int = 0, skipped=None, curve_paths=None,
+                   view_settings=None) -> str:
     """写项目清单（GUI 批量与 CLI 都调用它）。返回清单路径。"""
     out_dir = str(out_dir)
     os.makedirs(out_dir, exist_ok=True)
@@ -127,6 +130,7 @@ def write_manifest(out_dir, config: DRTConfig, inputs, summary_path=None,
         "input_paths": [str(path) for path in list(inputs or [])],
         "counts": {"ok": int(ok_count), "skipped": len(list(skipped or []))},
         "outputs": outputs,
+        "view_settings": dict(view_settings or {}),
     }
     path = os.path.join(out_dir, MANIFEST_FILENAME)
     with open(path, "w", encoding="utf-8") as handle:
@@ -151,6 +155,9 @@ def load_manifest(out_dir) -> ProjectManifest:
     except Exception as exc:
         raise ValueError(f"项目清单里的配置无法读回：{exc}") from exc
 
+    view_settings = raw.get("view_settings", {}) or {}
+    if not isinstance(view_settings, dict):
+        view_settings = {}
     return ProjectManifest(
         schema_version=int(raw.get("schema_version", 0)),
         config=config,
@@ -161,6 +168,7 @@ def load_manifest(out_dir) -> ProjectManifest:
         git_revision=str(raw.get("git_revision", "")),
         environment=list(raw.get("environment", []) or []),
         config_digest=str(raw.get("config_digest", "")),
+        view_settings=dict(view_settings),
     )
 
 

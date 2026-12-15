@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 from core.config import DRTConfig
+from core.reporting import skipped_record
 
 SUMMARY_FILENAME = "Batch_DRT_Summary_Report.xlsx"
 PARAMS_FILENAME = "Session_Parameters.txt"
@@ -34,7 +35,8 @@ class ResumeState:
     usable: bool
     # 完成键（新表为 Source_Path 全路径；旧表为 Filename）-> 汇总行
     done_files: dict = field(default_factory=dict)
-    skipped: list = field(default_factory=list)        # [(filename, reason), ...]
+    # [(Filename, Reason, Source_Path), ...]；旧表没有 Source_Path 时第三项为空串
+    skipped: list = field(default_factory=list)
     reason: str = ""
     summary_path: str = ""
     config_matches: bool = True
@@ -153,8 +155,9 @@ def load_progress(out_dir, config: DRTConfig, csv_resolver=None) -> ResumeState:
         for record in skipped_frame.to_dict(orient="records"):
             name = _text(record.get("Filename", ""))
             reason = _text(record.get("Reason", ""))
-            if name:
-                skipped.append((name, reason))
+            source = _text(record.get("Source_Path", ""))
+            if name or source:
+                skipped.append((name or os.path.basename(source), reason, source))
 
     if not done_files:
         return ResumeState(usable=False, reason="上次没有成功完成的谱，按整批处理",
@@ -167,25 +170,65 @@ def load_progress(out_dir, config: DRTConfig, csv_resolver=None) -> ResumeState:
                        reason=note, summary_path=summary_path)
 
 
+def _is_path(text: str) -> bool:
+    return bool(text) and (os.path.isabs(text)
+                           or os.sep in text
+                           or (os.altsep is not None and os.altsep in text)
+                           or "/" in text)
+
+
+def skipped_key(entry) -> str:
+    """跳过记录的去重键：有 Source_Path 用全路径，否则退回 Filename（旧表）。"""
+    name, _reason, source = skipped_record(entry)
+    source = source.strip()
+    if source:
+        return os.path.abspath(source)
+    return name.strip()
+
+
 def merge_skipped(resumed_skipped, fresh_skipped, completed=None) -> list:
-    """合并跳过清单：同一文件名只保留一条（以**最新**的原因为准）。
+    """合并跳过清单：同一输入（Source_Path；旧表为 Filename）只保留一条（以**最新**为准）。
 
     为什么不是简单叠加：续跑会**重试**上次跳过的文件（用户可能已经把它修好了），
-    如果它这次又失败，简单叠加就会在同一张 Skipped 页里出现两行同名记录。
+    如果它这次又失败，简单叠加就会在同一张 Skipped 页里出现两行同输入记录。
+    同名但不同目录的输入（各有 Source_Path）是两条不同记录，不会被合并。
 
-    `completed`：本次**成功**的文件名集合。上次失败、本次成功的文件必须从 Skipped 里
-    消失 —— 否则同一个文件会同时出现在 DRT_Summary 与 Skipped 两张表里。
+    `completed`：本次**成功**的文件集合（可给 Source_Path 或 Filename）。上次失败、本次
+    成功的文件必须从 Skipped 里消失 —— 否则同一个文件会同时出现在 DRT_Summary 与
+    Skipped 两张表里。返回的记录统一为 `(Filename, Reason, Source_Path)` 3 元组。
     """
-    done = {str(name).strip() for name in (completed or []) if str(name).strip()}
+    entries = [str(name).strip() for name in (completed or []) if str(name).strip()]
+    done_paths = {os.path.abspath(name) for name in entries if _is_path(name)}
+    done_bare = {name for name in entries if not _is_path(name)}
+
+    def succeeded(name: str, source: str) -> bool:
+        key = skipped_key((name, "", source))
+        if not key:
+            return False
+        if _is_path(key):
+            if os.path.abspath(key) in done_paths:
+                return True
+            # 旧调用方/旧表只给 basename 的情况（兼容）
+            return os.path.basename(key) in done_bare
+        # 旧表里只有 basename 的跳过项：任何同名的成功输入都算（无法再区分目录）
+        return key in done_bare or any(os.path.basename(path) == key for path in done_paths)
+
     merged = {}
-    for name, reason in list(resumed_skipped or []):
-        key = str(name).strip()
-        if key and key not in done:
-            merged[key] = (key, reason)
-    for name, reason in list(fresh_skipped or []):
-        key = str(name).strip()
+    for entry in list(resumed_skipped or []):
+        name, reason, source = skipped_record(entry)
+        key = skipped_key((name, reason, source))
+        if key and not succeeded(name, source):
+            merged[key] = (name, reason, source)
+    for entry in list(fresh_skipped or []):
+        name, reason, source = skipped_record(entry)
+        key = skipped_key((name, reason, source))
         if key:
-            merged[key] = (key, reason)
+            merged[key] = (name, reason, source)
+    # 旧表只有 basename 的记录，与本次带路径的同名记录不重复保留（保留带路径的那条）
+    for key in [k for k in merged if _is_path(k)]:
+        plain = os.path.basename(key)
+        if plain in merged and not _is_path(plain):
+            merged.pop(plain)
     return list(merged.values())
 
 

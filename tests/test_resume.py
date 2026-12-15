@@ -242,8 +242,10 @@ def test_panel_passes_resume_and_jobs_to_the_worker(qapp, tmp_workdir, monkeypat
             return None
 
     class FakeWorker:
-        def __init__(self, files, out_dir, prefix, config, workers=1, resume=False):
-            captured.update(files=files, out_dir=out_dir, workers=workers, resume=resume)
+        def __init__(self, files, out_dir, prefix, config, workers=1, resume=False,
+                     view_settings=None):
+            captured.update(files=files, out_dir=out_dir, workers=workers, resume=resume,
+                            view_settings=view_settings)
 
         def __getattr__(self, name):        # 信号对象：只需要有 connect()
             return FakeSignal()
@@ -263,3 +265,4 @@ def test_panel_passes_resume_and_jobs_to_the_worker(qapp, tmp_workdir, monkeypat
     assert captured.get("started") is True, "未启动 worker"
     assert captured["resume"] is True, "Resume 勾选框未传到 worker"
     assert captured["workers"] == 2, captured["workers"]
+    assert isinstance(captured["view_settings"], dict), "视图设置应随 worker 写入项目清单"

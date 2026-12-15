@@ -209,6 +209,10 @@ class WorkstationPlatform(QMainWindow):
             store.setValue("window/geometry", self.saveGeometry())
             if hasattr(self, "_splitter"):
                 store.setValue("window/splitter", self._splitter.saveState())
+            for instance in getattr(self, "module_cache", {}).values():
+                save_view = getattr(instance, "save_view_settings", None)
+                if callable(save_view):
+                    save_view()
             store.sync()
         except Exception as exc:            # noqa: BLE001 - 关闭阶段写设置失败不应阻止退出
             _LOGGER.debug("保存窗口状态失败（忽略）：%s", exc)
@@ -225,6 +229,10 @@ class WorkstationPlatform(QMainWindow):
         if index not in self.module_cache:
             self.log_msg(f"正在按需解包并实例化业务模块: {route_name}...")
             instance = module_class()
+            # 恢复上次保存的绘图/视图设置（目前只有批量模块实现了该方法）
+            restore = getattr(instance, "restore_view_settings", None)
+            if callable(restore):
+                restore()
             
             if hasattr(instance, 'log_ready'):
                 instance.log_ready.connect(self.log_msg)

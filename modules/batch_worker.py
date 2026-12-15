@@ -140,7 +140,8 @@ class BatchDRTWorker(QThread):
     work_done = pyqtSignal(int, str, list)
     error = pyqtSignal(str)
 
-    def __init__(self, files, out_dir, prefix, config, workers: int = 1, resume: bool = False):
+    def __init__(self, files, out_dir, prefix, config, workers: int = 1, resume: bool = False,
+                 view_settings=None):
         super().__init__()
         self.files = files
         self.out_dir = out_dir
@@ -149,6 +150,8 @@ class BatchDRTWorker(QThread):
         self.workers = int(workers)   # 1 = 串行（保持既有行为）；>1 = 并发（见 core.parallel）
         self.results = []   # 每条谱的 DRTResult（内存态，供校验与下游复用）
         self.resume = bool(resume)    # True = 跳过已有汇总表里已完成的谱，只补做剩下的
+        # 绘图/视图设置快照：写进项目清单方便复现（不影响反演数值）
+        self.view_settings = dict(view_settings or {})
         self._cancel_event = threading.Event()
 
     def cancel(self):
@@ -222,17 +225,17 @@ class BatchDRTWorker(QThread):
 
             for outcome in outcomes:
                 filename = outcome.filename
+                source_path = str(getattr(outcome, "path", "") or filename)
                 for note in outcome.notes:
                     self.error.emit(f"ℹ️ {filename}: {note}")
                 if not outcome.ok:
-                    skipped.append((filename, outcome.reason))
+                    skipped.append((filename, outcome.reason, source_path))
                     self.error.emit(f"文件 {filename} 跳过: {outcome.reason}")
                     continue
 
                 try:
                     # 与单谱模块完全相同的唯一引擎（此处只做落盘与汇总）
                     result = outcome.result
-                    source_path = str(getattr(outcome, "path", "") or filename)
 
                     name_no_ext = os.path.splitext(filename)[0]
                     stem = stems.get(os.path.abspath(source_path), name_no_ext)
@@ -255,12 +258,13 @@ class BatchDRTWorker(QThread):
                     success_count += 1
 
                 except Exception as file_error:
-                    skipped.append((filename, f"处理失败: {file_error}"))
+                    skipped.append((filename, f"处理失败: {file_error}", source_path))
                     self.error.emit(f"文件 {filename} 处理失败: {str(file_error)}")
                     continue
 
             summary_path = os.path.join(self.out_dir, "Batch_DRT_Summary_Report.xlsx")
-            completed_names = [row.get("Filename", "") for row in summary_records]
+            completed_names = [row.get("Source_Path") or row.get("Filename", "")
+                               for row in summary_records]
             summary_records = merge_rows(resumed_rows, summary_records)
             skipped = merge_skipped(resumed_skipped, skipped, completed=completed_names)
             # 续跑时把上次已写出的曲线也纳入清单（按汇总表的 Filename 反推文件名）
@@ -291,7 +295,7 @@ class BatchDRTWorker(QThread):
             write_manifest(
                 self.out_dir, self.config, self.files, summary_path=summary_path,
                 ok_count=len(summary_records), skipped=skipped,
-                curve_paths=written_curves,
+                curve_paths=written_curves, view_settings=self.view_settings,
             )
 
         except Exception as e:

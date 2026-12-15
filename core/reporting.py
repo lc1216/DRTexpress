@@ -201,6 +201,19 @@ def quality_flags(row: dict, r2_warn: float = 0.99, rms_fraction_warn: float = 0
     return flags
 
 
+def skipped_record(entry) -> tuple:
+    """把一条跳过记录统一成 `(Filename, Reason, Source_Path)`。
+
+    内部新格式是 3 元组（带输入全路径）；旧的 2 元组 `(Filename, Reason)` 仍被接受，
+    此时 `Source_Path` 为空串（写出的表与以前一致，可继续兼容读取）。
+    """
+    if len(entry) >= 3:
+        name, reason, source = entry[0], entry[1], entry[2]
+    else:
+        name, reason, source = entry[0], entry[1], ""
+    return str(name), str(reason), str(source or "")
+
+
 def write_summary_workbook(rows, skipped, path) -> str:
     """写汇总表；`DRT_Summary` 永远是第一页（原位模块按首页读取）。"""
     rows = list(rows or [])
@@ -210,9 +223,13 @@ def write_summary_workbook(rows, skipped, path) -> str:
     with pd.ExcelWriter(str(path)) as writer:
         pd.DataFrame(rows).to_excel(writer, sheet_name="DRT_Summary", index=False)
         if skipped:
-            pd.DataFrame(skipped, columns=["Filename", "Reason"]).to_excel(
-                writer, sheet_name="Skipped", index=False
-            )
+            records = []
+            for entry in skipped:
+                name, reason, source = skipped_record(entry)
+                records.append({"Filename": name, "Reason": reason,
+                                "Source_Path": source})
+            pd.DataFrame(records, columns=["Filename", "Reason", "Source_Path"]).to_excel(
+                writer, sheet_name="Skipped", index=False)
     return str(path)
 
 

@@ -26,6 +26,7 @@ from modules.batch_view import BatchViewMixin, DEFAULT_LABEL_FONT
 from modules.batch_worker import (BatchDRTWorker, build_common_grid,
                                   get_valid_input_eis_files,
                                   get_valid_output_drt_files, parse_sort_key)
+from modules.settings import load_view_preferences, save_view_preferences
 
 # 兼容旧导入路径：历史上测试与调用方直接从 modules.drt_batch 取这些名字
 __all__ = ["ModDrtBatch", "BatchDRTWorker", "build_common_grid",
@@ -784,6 +785,201 @@ class ModDrtBatch(BatchViewMixin, QWidget):
         self._refresh_plot_settings_button()
         self._plot_settings_dialog.exec()
 
+    # ------------------------------------------------ 绘图/视图设置持久化
+    _VIEW_CHECKBOXES = (
+        "cb_reverse_cmap", "cb_y_offset", "cb_equal_aspect", "cb_cbar_manual",
+        "cb_show_grid", "cb_marker_edge",
+        "cb_axis_x_manual", "cb_axis_x_log10", "cb_show_xtick_labels", "cb_x_label_bold",
+        "cb_axis_y_manual", "cb_axis_voltage", "cb_show_ytick_labels", "cb_y_label_bold",
+        "cb_show_title", "cb_show_xlabel", "cb_show_ylabel", "cb_show_cbar_label",
+        "cb_cbar_flat",
+    )
+    _VIEW_SPINBOXES = (
+        "spin_y_offset", "spin_cbar_min", "spin_cbar_max", "spin_line_width",
+        "spin_alpha", "spin_marker_size", "spin_marker_edge",
+        "spin_axis_x_min", "spin_axis_x_max", "spin_tick_width_x", "spin_tick_len_x",
+        "spin_axis_y_min", "spin_axis_y_max", "spin_v_start", "spin_v_end", "spin_v_back",
+        "spin_top_label_shift", "spin_bottom_label_shift",
+        "spin_tick_width_y", "spin_tick_len_y",
+        "spin_aspect_h", "spin_aspect_w", "spin_spine_width", "spin_font_size",
+        "spin_xlabel_size", "spin_ylabel_size", "spin_cbar_label_size",
+        "spin_cbar_tick_step", "spin_cbar_tick_len", "spin_cbar_tick_width",
+        "spin_cbar_tick_font_size", "spin_cbar_pad", "spin_cbar_shrink",
+    )
+    _VIEW_LINEEDITS = ("edit_under", "edit_over", "edit_xlabel", "edit_ylabel",
+                       "edit_cbar_label")
+    _VIEW_COMBOS_DATA = ("dd_cmap", "dd_line_style", "dd_y_tick_dir", "dd_cbar_tick_dir")
+    _VIEW_COMBOS_TEXT = (
+        "dd_render_style", "dd_marker_shape", "dd_curve_style", "dd_font_family",
+        "dd_xlabel_font", "dd_ylabel_font", "dd_cbar_label_font", "dd_cbar_font",
+        "dd_eis_x", "dd_eis_y", "dd_drt_x", "dd_drt_y",
+    )
+
+    @staticmethod
+    def _truthy(value) -> bool:
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+
+    def collect_view_settings(self) -> dict:
+        """当前预览的绘图/视图设置（色标范围、轴范围、标签、曲线样式…）。
+
+        用于存 QSettings 与写入项目清单（不影响反演数值）。
+        """
+        values = {"dd_panel_view": str(self.dd_panel_view.currentText())}
+        for name in self._VIEW_CHECKBOXES:
+            widget = getattr(self, name, None)
+            if widget is not None:
+                values[name] = bool(widget.isChecked())
+        for name in self._VIEW_SPINBOXES:
+            widget = getattr(self, name, None)
+            if widget is not None:
+                values[name] = float(widget.value())
+        for name in self._VIEW_LINEEDITS:
+            widget = getattr(self, name, None)
+            if widget is not None:
+                values[name] = str(widget.text())
+        for name in self._VIEW_COMBOS_DATA:
+            widget = getattr(self, name, None)
+            if widget is not None:
+                values[name] = widget.currentData()
+        for name in self._VIEW_COMBOS_TEXT:
+            widget = getattr(self, name, None)
+            if widget is not None:
+                values[name] = str(widget.currentText())
+        values["custom_mode"] = str(getattr(self, "_custom_mode", "two"))
+        values["custom_colors"] = [str(color) for color in
+                                   getattr(self, "_custom_colors", [])]
+        values["cbar_tick_color"] = str(getattr(self, "_cbar_tick_color", ""))
+        return values
+
+    def apply_view_settings(self, values) -> int:
+        """把保存的视图设置回填到控件；未知/非法值忽略，返回应用项数。
+
+        回填期间屏蔽控件信号（避免一次恢复触发几十次重绘），最后统一渲染一次。
+        """
+        values = dict(values or {})
+        if not values:
+            return 0
+        applied = 0
+
+        # 先切 Display View：它决定 Render Style 的可选项（会重建下拉项并渲染一次）
+        view_text = values.get("dd_panel_view")
+        if view_text is not None:
+            index = self.dd_panel_view.findText(str(view_text))
+            if index >= 0:
+                if index != self.dd_panel_view.currentIndex():
+                    self.dd_panel_view.setCurrentIndex(index)
+                applied += 1
+
+        targets, setters = [], []
+        for name in self._VIEW_CHECKBOXES:
+            widget = getattr(self, name, None)
+            if widget is not None and name in values:
+                targets.append(widget)
+                setters.append(lambda w=widget, v=values[name]:
+                               w.setChecked(self._truthy(v)))
+        for name in self._VIEW_SPINBOXES:
+            widget = getattr(self, name, None)
+            if widget is None or name not in values:
+                continue
+            try:
+                number = float(values[name])
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(number):
+                continue
+            targets.append(widget)
+            setters.append(lambda w=widget, v=number: w.setValue(v))
+        for name in self._VIEW_LINEEDITS:
+            widget = getattr(self, name, None)
+            if widget is not None and name in values:
+                targets.append(widget)
+                setters.append(lambda w=widget, v=str(values[name]): w.setText(v))
+        for name in self._VIEW_COMBOS_DATA:
+            widget = getattr(self, name, None)
+            if widget is None or name not in values:
+                continue
+            index = widget.findData(values[name])
+            if index < 0:
+                index = widget.findData(str(values[name]))
+            if index >= 0:
+                targets.append(widget)
+                setters.append(lambda w=widget, i=index: w.setCurrentIndex(i))
+        for name in self._VIEW_COMBOS_TEXT:
+            widget = getattr(self, name, None)
+            if widget is None or name not in values:
+                continue
+            index = widget.findText(str(values[name]))
+            if index >= 0:
+                targets.append(widget)
+                setters.append(lambda w=widget, i=index: w.setCurrentIndex(i))
+
+        for widget in targets:
+            widget.blockSignals(True)
+        try:
+            for setter in setters:
+                try:
+                    setter()
+                    applied += 1
+                except Exception as exc:       # noqa: BLE001 - 单个控件失败不中断其余
+                    _LOGGER.debug("恢复视图控件失败（忽略）：%s", exc)
+        finally:
+            for widget in targets:
+                widget.blockSignals(False)
+
+        mode = str(values.get("custom_mode", "") or "")
+        if mode in ("two", "three"):
+            self._custom_mode = mode
+            for radio, flag in ((getattr(self, "rb_custom_two", None), mode == "two"),
+                                (getattr(self, "rb_custom_three", None), mode == "three")):
+                if radio is not None:
+                    radio.blockSignals(True)
+                    radio.setChecked(flag)
+                    radio.blockSignals(False)
+            applied += 1
+
+        colors = values.get("custom_colors")
+        if isinstance(colors, (list, tuple)) and 2 <= len(colors) <= 3:
+            current = list(getattr(self, "_custom_colors", DEFAULT_CUSTOM_COLORS))
+            for index, color in enumerate(colors):
+                if parse_color(str(color)) is not None:
+                    current[index] = str(color)
+            self._custom_colors = current[:3]
+            applied += 1
+
+        if "cbar_tick_color" in values:
+            self._cbar_tick_color = str(values.get("cbar_tick_color") or "")
+            if hasattr(self, "btn_cbar_tick_color"):
+                self.btn_cbar_tick_color.setText(self._cbar_tick_color or "默认黑")
+            applied += 1
+
+        self._refresh_custom_color_buttons()
+        self._render_current_view()
+        return applied
+
+    def restore_view_settings(self) -> int:
+        """从 QSettings 恢复上次的视图设置（主窗口在模块实例化后调用）。"""
+        try:
+            values = load_view_preferences()
+        except Exception as exc:               # noqa: BLE001 - 读设置失败不应阻止程序打开
+            _LOGGER.debug("读取视图设置失败（忽略）：%s", exc)
+            return 0
+        if not values:
+            return 0
+        try:
+            return self.apply_view_settings(values)
+        except Exception as exc:               # noqa: BLE001 - 视图恢复失败只记日志
+            _LOGGER.debug("恢复视图设置失败（忽略）：%s", exc)
+            return 0
+
+    def save_view_settings(self) -> None:
+        """把当前视图设置写入 QSettings（主窗口关闭时调用）。"""
+        try:
+            save_view_preferences(self.collect_view_settings())
+        except Exception as exc:               # noqa: BLE001 - 写设置失败不应阻止退出
+            _LOGGER.debug("保存视图设置失败（忽略）：%s", exc)
+
 
     def _pick_cbar_tick_color(self):
         """给颜色条刻度线选颜色。
@@ -1244,7 +1440,8 @@ class ModDrtBatch(BatchViewMixin, QWidget):
         try:
             worker = BatchDRTWorker(target_files, out_dir, prefix, active_config,
                                     workers=self.spin_jobs.value(),
-                                    resume=self.cb_resume.isChecked())
+                                    resume=self.cb_resume.isChecked(),
+                                    view_settings=self.collect_view_settings())
             # 取消按钮读的是 batch_worker；两处引用指向同一个对象，避免再出现"属性名对不上"
             self.worker = self.batch_worker = worker
             worker.progress.connect(lambda c, t, f: self.log_ready.emit(f"[{c}/{t}] 求解并评估置信区间: {f}"))
@@ -1270,7 +1467,7 @@ class ModDrtBatch(BatchViewMixin, QWidget):
 
         skipped = skipped or []
         if skipped:
-            shown = "; ".join(f"{name}（{reason}）" for name, reason in skipped[:5])
+            shown = "; ".join(f"{name}（{reason}）" for name, reason, *_ in skipped[:5])
             more = f" ... 另有 {len(skipped) - 5} 个" if len(skipped) > 5 else ""
             self.log_ready.emit(f"⚠️ 跳过 {len(skipped)} 个文件: {shown}{more}")
 
