@@ -52,6 +52,8 @@ class JobOutcome:
     reason: str = ""
     notes: list = field(default_factory=list)
     cancelled: bool = False
+    # 输入文件的全路径（供续跑/汇总表按路径去重；同名不同目录的谱不能互相覆盖）
+    path: str = ""
 
     @property
     def ok(self) -> bool:
@@ -69,20 +71,22 @@ def effective_workers(requested, cpu_count: int = None) -> int:
 def invert_file(job: InversionJob) -> JobOutcome:
     """读取 + 校验 + 反演一个文件（顶层函数，进程池需要可 pickle）。"""
     filename = job.display_name
+    source_path = str(getattr(job, "path", "") or "")
     try:
         eis = read_eis(job.path)
     except Exception as exc:
-        return JobOutcome(job.index, filename, None, f"解析失败: {exc}")
+        return JobOutcome(job.index, filename, None, f"解析失败: {exc}", path=source_path)
     if len(eis) < MIN_FREQ_POINTS:
         return JobOutcome(
             job.index, filename, None,
             f"有效数据行不足 {MIN_FREQ_POINTS} 行（仅 {len(eis)} 行）",
+            path=source_path,
         )
     try:
         result = invert(eis.freq, eis.z_exp, job.config)
     except Exception as exc:
-        return JobOutcome(job.index, filename, None, f"反演失败: {exc}")
-    return JobOutcome(job.index, filename, result, "", list(eis.notes))
+        return JobOutcome(job.index, filename, None, f"反演失败: {exc}", path=source_path)
+    return JobOutcome(job.index, filename, result, "", list(eis.notes), path=source_path)
 
 
 def cancelled_outcome(item, position) -> JobOutcome:
@@ -91,6 +95,7 @@ def cancelled_outcome(item, position) -> JobOutcome:
         index=int(getattr(item, "index", position)),
         filename=getattr(item, "display_name", None) or str(item),
         result=None, reason="已取消（未处理）", cancelled=True,
+        path=str(getattr(item, "path", "") or ""),
     )
 
 
@@ -156,6 +161,7 @@ def run_jobs(items, worker, workers=1, progress=None, warn=None, should_stop=Non
                 outcomes[position] = JobOutcome(
                     getattr(item, "index", position), name, None,
                     f"并发执行失败: {type(exc).__name__}: {exc}",
+                    path=str(getattr(item, "path", "") or ""),
                 )
             done += 1
             if progress:

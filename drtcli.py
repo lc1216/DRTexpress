@@ -26,10 +26,10 @@ from core.kk import lin_kk, suggest_point_drops
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.presets import PresetStore
 from core.project import compare_projects, plan_rerun, verify_project, write_manifest
-from core.resume import load_progress, merge_rows, merge_skipped
+from core.resume import is_done, load_progress, merge_rows, merge_skipped
 from core.robustness import assess_peak_stability
-from core.reporting import (summary_row, write_curve_csv, write_session_files,
-                            write_summary_workbook)
+from core.reporting import (output_stems, summary_row, write_curve_csv,
+                            write_session_files, write_summary_workbook)
 
 EXIT_OK = 0
 EXIT_PARTIAL = 1
@@ -126,10 +126,14 @@ def _cmd_inspect(args) -> int:
     return EXIT_PARTIAL if failed else EXIT_OK
 
 
-def _write_drt_csv(result, filename, out_dir, prefix, area_cm2=0.0) -> str:
-    stem = os.path.splitext(os.path.basename(filename))[0]
-    out_name = f"{prefix}-{stem}.csv" if prefix else f"{stem}_DRT.csv"
-    path = os.path.join(out_dir, out_name)
+def _curve_name(filename, prefix, stem=None) -> str:
+    """输出曲线文件名：同名不同目录的输入在 output_stems 里已被加上序号。"""
+    base = stem if stem else os.path.splitext(os.path.basename(filename))[0]
+    return f"{prefix}-{base}.csv" if prefix else f"{base}_DRT.csv"
+
+
+def _write_drt_csv(result, filename, out_dir, prefix, area_cm2=0.0, stem=None) -> str:
+    path = os.path.join(out_dir, _curve_name(filename, prefix, stem=stem))
     return write_curve_csv(result, path, area_cm2)
 
 
@@ -138,14 +142,14 @@ def _process_one(job):
 
     返回 `(序号, 文件名, 汇总行或 None, 跳过原因或 None, 备注列表)`。
     """
-    index, path, out_dir, prefix, config, with_robustness = job
+    index, path, out_dir, prefix, config, with_robustness, stem = job
     name = os.path.basename(path)
     outcome = invert_file(InversionJob(index=index, path=path, config=config))
     if not outcome.ok:
         return index, name, None, outcome.reason, []
     result = outcome.result
     try:
-        _write_drt_csv(result, name, out_dir, prefix, config.area_cm2)
+        _write_drt_csv(result, name, out_dir, prefix, config.area_cm2, stem=stem)
     except Exception as exc:
         return index, name, None, f"写出 CSV 失败: {exc}", []
     eis = read_eis(path)
@@ -158,7 +162,9 @@ def _process_one(job):
         except Exception as exc:
             stability_note = [f"峰稳健性评估失败（已跳过）: {exc}"]
 
-    row = summary_row(result, name, index, area_cm2=config.area_cm2, stability=stability)
+    row = summary_row(result, name, index, area_cm2=config.area_cm2, stability=stability,
+                      source_path=os.path.abspath(path),
+                      curve_file=_curve_name(name, prefix, stem=stem))
     return index, name, row, None, list(eis.notes) + stability_note
 
 
@@ -277,6 +283,7 @@ def _invert_files(config, files, output, prefix="", jobs=1, quiet=False,
     os.makedirs(output, exist_ok=True)
     rows, skipped = [], []
     all_inputs = list(files)          # 清单必须记录**完整**输入（含续跑跳过的），否则 rerun 失效
+    stems = output_stems(all_inputs)
 
     resumed_rows, resumed_skipped = [], []
     if args.resume:
@@ -290,13 +297,14 @@ def _invert_files(config, files, output, prefix="", jobs=1, quiet=False,
             resumed_rows = list(state.done_files.values())
             resumed_skipped = list(state.skipped)
             done = set(state.done_files)
-            files = [path for path in files if os.path.basename(path) not in done]
+            files = [path for path in files if not is_done(done, path)]
             print(f"[RESUME] {state.reason}；本次处理 {len(files)} 个")
         else:
             print(f"[RESUME] 无法续跑（{state.reason}），按整批处理", file=sys.stderr)
     skipped.extend(resumed_skipped)
 
-    jobs = [(index, path, args.output, args.prefix, config, bool(args.robustness))
+    jobs = [(index, path, args.output, args.prefix, config, bool(args.robustness),
+             stems.get(os.path.abspath(path)))
             for index, path in enumerate(files, start=1)]
     stop_flag = threading.Event()
     _install_stop_handler(stop_flag)

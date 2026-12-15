@@ -9,6 +9,8 @@
 * 被取消的批次留下的部分汇总表，正好是续跑的输入（两片功能配套）。
 """
 
+import os
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -52,8 +54,12 @@ def test_progress_is_read_back_from_the_summary(tmp_workdir):
     state = load_progress(out_dir, DRTConfig())
 
     assert state.usable is True, state.reason
-    assert sorted(state.done_files) == ["EIS-p-1.csv", "EIS-p-2.csv"]
-    assert state.done_files["EIS-p-1.csv"]["R_inf_Ohm"] > 0
+    # 完成键是输入文件的全路径（同名不同目录不能互相冒充已完成）
+    assert sorted(os.path.basename(key) for key in state.done_files) == [
+        "EIS-p-1.csv", "EIS-p-2.csv"]
+    row = next(value for key, value in state.done_files.items()
+               if os.path.basename(key) == "EIS-p-1.csv")
+    assert row["R_inf_Ohm"] > 0
 
 
 def test_progress_is_refused_when_the_config_changed(tmp_workdir):
@@ -79,7 +85,7 @@ def test_progress_drops_rows_whose_spectrum_file_is_missing(tmp_workdir):
                           csv_resolver=lambda name: out_dir / f"{name.rsplit('.', 1)[0]}_DRT.csv")
 
     assert state.usable is True
-    assert sorted(state.done_files) == ["EIS-p-1.csv"]
+    assert sorted(os.path.basename(key) for key in state.done_files) == ["EIS-p-1.csv"]
 
 
 def test_merge_rows_keeps_the_union_sorted_by_sequence():

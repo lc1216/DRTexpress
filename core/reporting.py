@@ -5,8 +5,9 @@
 
 * `parse_stage_key(filename)` 把文件名解析成 `(阶段, 序号)`：
   阶段 0=充电(p) / 1=放电(n) / 2=其他；无法解析时序号为 `None`。
-* `summary_row(result, filename, sequence)` 产出一行汇总数据，列名固定；
+* `summary_row(result, filename, sequence, ..., source_path, curve_file)` 产出一行汇总数据，列名固定；
   GUI 的批量模块与 `drtcli` 都用它，因此两边的汇总表逐列一致。
+  `Source_Path`（输入全路径）是续跑/去重的唯一键，`Curve_File` 记录实际写出的曲线文件名。
 * `write_summary_workbook(rows, skipped, path)` 写 `DRT_Summary`（首页）+ 可选 `Skipped` 页；
   **`DRT_Summary` 必须始终是第一页**，原位模块按首页读取。
 * `write_curve_csv(result, path, area_cm2)` 是曲线 CSV 的唯一写出入口（GUI/CLI 共用）。
@@ -46,7 +47,8 @@ def parse_stage_key(filename) -> tuple:
     return 2, None
 
 
-def summary_row(result, filename, sequence: int, area_cm2: float = 0.0, stability=None) -> dict:
+def summary_row(result, filename, sequence: int, area_cm2: float = 0.0, stability=None,
+                source_path=None, curve_file=None) -> dict:
     """把一次反演结果整理成汇总表的一行（列名与顺序即契约）。
 
     `area_cm2 > 0` 时额外给出按面积归一化的列（`*_Ohm_cm2`）：**拟合本身始终在实测单位下进行**，
@@ -58,6 +60,9 @@ def summary_row(result, filename, sequence: int, area_cm2: float = 0.0, stabilit
         "Stage": STAGE_LABELS.get(stage, "Unknown"),
         "Stage_Index": stage_index,
         "Filename": os.path.basename(str(filename)),
+        # 续跑/去重的唯一键：同名不同目录的输入必须靠全路径区分；Curve_File 记录实际写出的曲线名
+        "Source_Path": str(source_path) if source_path else "",
+        "Curve_File": str(curve_file) if curve_file else "",
         "R_inf_Ohm": result.R_inf,
         "L0_uH": result.L_0 * 1e6,
         "C0_F": result.C_0,
@@ -122,6 +127,27 @@ def summary_row(result, filename, sequence: int, area_cm2: float = 0.0, stabilit
         )
     row["Quality_Flags"] = "; ".join(quality_flags(row))
     return row
+
+
+def output_stems(paths) -> dict:
+    """每个输入路径对应的输出文件名主干。
+
+    同名不同目录的输入（例如 A/EIS-p-1.csv 与 B/EIS-p-1.csv）若不加区分，
+    会写到同一个输出 CSV 里互相覆盖。这里在检测到重复 basename 时给主干加输入序号
+    （1-based，按传入顺序），输入列表不变则名字稳定，便于续跑。
+    """
+    paths = [str(path) for path in (paths or [])]
+    counts = {}
+    for path in paths:
+        base = os.path.splitext(os.path.basename(path))[0]
+        counts[base.lower()] = counts.get(base.lower(), 0) + 1
+    stems = {}
+    for position, path in enumerate(paths, start=1):
+        base = os.path.splitext(os.path.basename(path))[0]
+        if counts[base.lower()] > 1:
+            base = f"{base}_{position}"
+        stems[os.path.abspath(path)] = base
+    return stems
 
 
 def curve_frame(result, area_cm2: float = 0.0) -> pd.DataFrame:

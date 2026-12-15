@@ -4,13 +4,16 @@
 设计取舍：
 
 * **进度记录就是已有的汇总表**，不引入额外的状态文件 ——
-  `DRT_Summary` 页里的文件名 = 已完成，`Skipped` 页 = 已跳过（连同原因一起继承）。
+  `DRT_Summary` 页里的已完成记录、`Skipped` 页的跳过记录（连同原因一起继承）。
   这样"取消后留下的部分汇总表"天然就是续跑的输入。
+* **完成键优先用 `Source_Path`（输入文件全路径）**：同名但位于不同目录的谱不能互相
+  冒充"已完成"。旧版本汇总表没有 `Source_Path` 列时退回 `Filename`（basename）兼容。
 * **配置变了就拒绝续跑**：与 `Session_Parameters.txt` 快照比对，不一致时返回
   `usable=False`，由调用方整批重跑并提示。否则会把不同参数的结果混进同一张汇总表 ——
   这比慢一点危险得多。
 * 汇总表里有行、但对应的曲线文件不存在 → 该文件视为**未完成**（可能上次写到一半），重新计算。
-* `merge_rows` 给出**并集**并按 `Sequence` 排序（同一文件名以本次结果为准）。
+* `merge_rows` 给出**并集**并按 `Sequence` 排序（同一输入以本次结果为准；
+  "同一输入"按 `Source_Path` 判断，旧表退回 `Filename`）。
 """
 
 from __future__ import annotations
@@ -29,7 +32,8 @@ PARAMS_FILENAME = "Session_Parameters.txt"
 @dataclass
 class ResumeState:
     usable: bool
-    done_files: dict = field(default_factory=dict)     # filename -> 汇总行
+    # 完成键（新表为 Source_Path 全路径；旧表为 Filename）-> 汇总行
+    done_files: dict = field(default_factory=dict)
     skipped: list = field(default_factory=list)        # [(filename, reason), ...]
     reason: str = ""
     summary_path: str = ""
@@ -42,6 +46,39 @@ def _read_sheet(path, sheet):
     except Exception:
         return None
     return frame if isinstance(frame, pd.DataFrame) else None
+
+
+def _text(value) -> str:
+    """把表格单元格转成去空白的字符串；缺失值（None / NaN）视为空串。"""
+    if value is None:
+        return ""
+    if isinstance(value, float) and value != value:
+        return ""
+    return str(value).strip()
+
+
+def row_key(row) -> str:
+    """续跑/合并的唯一键：优先 Source_Path（全路径），旧表没有该列时退回 Filename。"""
+    if not isinstance(row, dict):
+        return ""
+    source = _text(row.get("Source_Path", ""))
+    if source:
+        return os.path.abspath(source)
+    return _text(row.get("Filename", ""))
+
+
+def is_done(done_keys, path) -> bool:
+    """输入文件是否已完成。
+
+    `done_keys` 来自 `ResumeState.done_files`：新表是全路径键；旧表只有 basename。
+    对旧表按 basename 兼容匹配（此时同名不同目录仍可能误判，见模块说明）。
+    """
+    if not done_keys:
+        return False
+    path = str(path)
+    return (os.path.abspath(path) in done_keys
+            or path in done_keys
+            or os.path.basename(path) in done_keys)
 
 
 def load_progress(out_dir, config: DRTConfig, csv_resolver=None) -> ResumeState:
@@ -90,10 +127,17 @@ def load_progress(out_dir, config: DRTConfig, csv_resolver=None) -> ResumeState:
 
     done_files, dropped = {}, 0
     for record in summary.to_dict(orient="records"):
-        filename = str(record.get("Filename", "")).strip()
-        if not filename:
+        filename = _text(record.get("Filename", ""))
+        key = row_key(record)
+        if not key:
             continue
-        if csv_resolver is not None:
+        curve_file = _text(record.get("Curve_File", ""))
+        if curve_file:
+            # 新表：实际写出的曲线文件名就在记录里（同名输入被加序号时也能找对文件）
+            if not os.path.isfile(os.path.join(out_dir, curve_file)):
+                dropped += 1
+                continue
+        elif csv_resolver is not None:
             try:
                 if not os.path.isfile(str(csv_resolver(filename))):
                     dropped += 1
@@ -101,14 +145,14 @@ def load_progress(out_dir, config: DRTConfig, csv_resolver=None) -> ResumeState:
             except Exception:
                 dropped += 1
                 continue
-        done_files[filename] = record
+        done_files[key] = record
 
     skipped_frame = _read_sheet(summary_path, "Skipped")
     skipped = []
     if skipped_frame is not None and not skipped_frame.empty:
         for record in skipped_frame.to_dict(orient="records"):
-            name = str(record.get("Filename", "")).strip()
-            reason = str(record.get("Reason", "")).strip()
+            name = _text(record.get("Filename", ""))
+            reason = _text(record.get("Reason", ""))
             if name:
                 skipped.append((name, reason))
 
@@ -146,16 +190,16 @@ def merge_skipped(resumed_skipped, fresh_skipped, completed=None) -> list:
 
 
 def merge_rows(resumed_rows, fresh_rows) -> list:
-    """合并续跑记录与本次记录：同一文件名以**本次**为准，按 Sequence 排序。"""
+    """合并续跑记录与本次记录：同一**输入**（Source_Path；旧表为 Filename）以本次为准，按 Sequence 排序。"""
     merged = {}
     for row in list(resumed_rows or []):
-        name = str(row.get("Filename", "")).strip()
-        if name:
-            merged[name] = dict(row)
+        key = row_key(row)
+        if key:
+            merged[key] = dict(row)
     for row in list(fresh_rows or []):
-        name = str(row.get("Filename", "")).strip()
-        if name:
-            merged[name] = dict(row)
+        key = row_key(row)
+        if key:
+            merged[key] = dict(row)
 
     def sort_key(row):
         try:

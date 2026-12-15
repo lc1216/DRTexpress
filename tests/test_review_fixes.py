@@ -745,3 +745,85 @@ def test_control_signals_are_debounced_and_coalesced(qapp, tmp_workdir):
     # 直接调用 `_render_current_view()` 仍然是同步的（测试与内部调用依赖这一点）
     module._render_current_view()
     assert len(calls) == 2
+
+
+# ------------------------------------------------ 续跑按全路径作为完成键
+def test_resume_keys_use_full_path_and_keep_same_names_apart(tmp_workdir):
+    import os
+
+    from core.resume import is_done, merge_rows, row_key
+
+    first = str(tmp_workdir / "A" / "EIS-p-1.csv")
+    second = str(tmp_workdir / "B" / "EIS-p-1.csv")
+    rows_a = [{"Filename": "EIS-p-1.csv", "Source_Path": first, "Sequence": 1}]
+    rows_b = [{"Filename": "EIS-p-1.csv", "Source_Path": second, "Sequence": 2}]
+
+    merged = merge_rows(rows_a, rows_b)
+
+    assert len(merged) == 2, "同名不同目录的输入不能被合并成一行"
+    assert [row_key(row) for row in merged] == [os.path.abspath(first),
+                                                os.path.abspath(second)]
+    done = set(row_key(row) for row in merged)
+    assert is_done(done, first) and is_done(done, second)
+    assert not is_done(done, str(tmp_workdir / "C" / "EIS-p-1.csv"))
+    # 旧表只有 Filename：仍按 basename 兼容匹配
+    assert is_done({"EIS-p-1.csv"}, first)
+
+
+def test_output_stems_disambiguate_duplicate_basenames(tmp_workdir):
+    from core.reporting import output_stems
+
+    first = str(tmp_workdir / "A" / "EIS-p-1.csv")
+    second = str(tmp_workdir / "B" / "EIS-p-1.csv")
+    unique = str(tmp_workdir / "C" / "EIS-p-2.csv")
+
+    stems = output_stems([first, second, unique])
+
+    import os
+
+    assert stems[os.path.abspath(first)] != stems[os.path.abspath(second)]
+    assert stems[os.path.abspath(first)] == "EIS-p-1_1"
+    assert stems[os.path.abspath(second)] == "EIS-p-1_2"
+    assert stems[os.path.abspath(unique)] == "EIS-p-2"
+
+
+def test_batch_handles_identical_basenames_from_different_folders(tmp_workdir):
+    import os
+
+    import pandas as pd
+
+    from core.resume import load_progress
+    from modules.batch_worker import BatchDRTWorker
+
+    f, z = _spectrum(n=28)
+    paths = []
+    for folder in ("A", "B"):
+        directory = tmp_workdir / folder
+        directory.mkdir()
+        target = directory / "EIS-p-1.csv"
+        rows = ["Freq,Zre,Zim"] + [f"{a:.6g},{b.real:.6g},{b.imag:.6g}" for a, b in zip(f, z)]
+        target.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        paths.append(str(target))
+
+    config = DRTConfig(use_gcv=False, lam_manual=1e-3)
+    out_dir = tmp_workdir / "out"
+    worker = BatchDRTWorker(paths, str(out_dir), "", config)
+    payloads = []
+    worker.work_done.connect(
+        lambda count, summary, skipped: payloads.append((count, summary, skipped)))
+
+    worker.run()
+
+    count, summary, skipped = payloads[0]
+    assert count == 2, (count, skipped)
+    frame = pd.read_excel(summary)
+    assert len(frame) == 2
+    assert frame["Source_Path"].nunique() == 2
+    assert set(frame["Curve_File"]) == {"EIS-p-1_1_DRT.csv", "EIS-p-1_2_DRT.csv"}
+    for name in frame["Curve_File"]:
+        assert (out_dir / name).exists(), name
+
+    state = load_progress(out_dir, config)
+    assert state.usable is True, state.reason
+    assert len(state.done_files) == 2
+    assert sorted(state.done_files) == sorted(os.path.abspath(path) for path in paths)

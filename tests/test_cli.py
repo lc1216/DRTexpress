@@ -14,6 +14,7 @@ import pytest
 import drtcli
 from core.config import DRTConfig
 from core.reporting import parse_stage_key, quality_flags, summary_row
+from core.resume import load_progress
 from modules.drt_batch import BatchDRTWorker
 
 
@@ -192,3 +193,30 @@ def test_cli_survives_a_console_that_cannot_encode_the_messages(tmp_workdir, mon
     assert code == drtcli.EXIT_OK, "GBK 控制台下应当正常跑完（不可编码字符降级为 ?）"
     assert (out_dir / "EIS-p-1_DRT.csv").exists()
     assert (out_dir / "Batch_DRT_Summary_Report.xlsx").exists(), "汇总表必须写出来"
+
+
+@pytest.mark.slow
+def test_cli_keeps_same_basenames_from_different_folders_apart(tmp_workdir):
+    """A/EIS-p-1.csv 与 B/EIS-p-1.csv 是两个谱：不能互相跳过，也不能写同一个输出 CSV。"""
+    template, _ = _template(tmp_workdir)
+    (tmp_workdir / "A").mkdir()
+    (tmp_workdir / "B").mkdir()
+    first = _write_spectrum(tmp_workdir / "A" / "EIS-p-1.csv", r_ct=120.0)
+    second = _write_spectrum(tmp_workdir / "B" / "EIS-p-1.csv", r_ct=300.0)
+    out_dir = tmp_workdir / "out"
+
+    code = drtcli.main(["invert", "--config", str(template),
+                        "--input", str(first), str(second),
+                        "--output", str(out_dir), "--quiet"])
+
+    assert code == drtcli.EXIT_OK
+    summary = pd.read_excel(out_dir / "Batch_DRT_Summary_Report.xlsx")
+    assert len(summary) == 2
+    assert summary["Source_Path"].nunique() == 2
+    assert set(summary["Curve_File"]) == {"EIS-p-1_1_DRT.csv", "EIS-p-1_2_DRT.csv"}
+    for name in summary["Curve_File"]:
+        assert (out_dir / name).exists(), name
+
+    resumed = load_progress(out_dir, DRTConfig.from_file(template))
+    assert resumed.usable is True, resumed.reason
+    assert len(resumed.done_files) == 2

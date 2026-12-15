@@ -4918,6 +4918,54 @@ X-Y-Frame+标签）全部挤在一个方法里。现在拆为：
 
 ## 74.8 仍未做（后续）
 
-* 续跑仍以文件名 basename 为键（同名不同目录会冲突）；
 * 绘图/视图设置（色标范围、轴范围、标签、曲线样式）未进项目清单/设置；
 * 部分测试仍只断言属性而非最终画面（已把颜色条颜色改为像素断言，其余逐步补）。
+* `Skipped` 页仍只记 `Filename`（跳过记录的去重没有路径键），同名输入的跳过原因可能合并。
+
+
+---
+
+# 75. 续跑以输入文件全路径为键（同名不同目录不再互相覆盖）
+
+## 75.1 问题
+
+续跑按汇总表的 `Filename`（basename）判断"已完成"，合并结果也按它去重；
+输出曲线名同样只取 basename。于是 `A/EIS-p-1.csv` 与 `B/EIS-p-1.csv`：
+
+* 续跑时第二个会被当成"已完成的第一个"直接跳过；
+* 即使都跑了，也会写到同一个 `EIS-p-1_DRT.csv` 互相覆盖；
+* `merge_rows` 会把两条记录合成一条。
+
+## 75.2 改法
+
+* `core.reporting.summary_row` 新增两列（可选参数 `source_path` / `curve_file`）：
+  - `Source_Path`：输入文件全路径（写入时 `abspath`），作为续跑/去重的唯一键；
+  - `Curve_File`：本次实际写出的曲线文件名（续跑检查文件存在性用它，不再靠名字猜）。
+* `core.reporting.output_stems(paths)`：输出文件名主干；输入列表里出现重复 basename 时
+  按输入顺序加序号（`EIS-p-1_1`、`EIS-p-1_2`），列表不变则名字稳定。
+  CLI 的 `_curve_name` 与批量 worker 按同一规则拼出输出名：`{prefix}-{stem}.csv` 或 `{stem}_DRT.csv`。
+* `core.resume`：
+  - `row_key(row)`：优先 `Source_Path`（abspath），旧表无该列时退回 `Filename`；
+  - `is_done(done_keys, path)`：新表按全路径匹配，旧表按 basename 兼容匹配；
+  - `load_progress` 的 `done_files` 用 `row_key` 作键；曲线存在性优先查 `Curve_File`，
+    旧表（无 `Curve_File`）仍走 `csv_resolver(filename)`；
+  - `merge_rows` 按 `row_key` 去重并按 `Sequence` 排序；
+  - 缺失单元格（NaN）统一视为空串（避免把 NaN 当成字符串 `"nan"`）。
+* `core.parallel.JobOutcome` 新增 `path` 字段（输入全路径），`invert_file` 与取消/并发失败
+  分支都带上；GUI 批处理 worker 与 CLI 据此把 `Source_Path` / `Curve_File` 写进汇总行。
+* 批量 worker 与 CLI 的待办过滤改用 `is_done(state.done_files, path)`；
+  同名输入的输出文件名由 `output_stems` 统一分配。
+* **兼容旧输出**：以前生成的汇总表没有 `Source_Path` / `Curve_File`，续跑仍按
+  basename 匹配、按 `csv_resolver` 找曲线，不会因为升级而拒绝续跑。
+
+## 75.3 验证
+
+* 更新 `tests/test_resume.py` 两处键断言（完成键现在是全路径）；
+* 新增：
+  - `test_resume_keys_use_full_path_and_keep_same_names_apart`：合并保留同名两条、
+    `is_done` 区分目录、旧表 basename 兼容；
+  - `test_output_stems_disambiguate_duplicate_basenames`：重复 basename 加 `_1`/`_2`；
+  - `test_batch_handles_identical_basenames_from_different_folders`：GUI 批处理把两个同名谱
+    都算出、写出两个不同曲线、`load_progress` 读出 2 个完成文件；
+  - `test_cli_keeps_same_basenames_from_different_folders_apart`：CLI 同样行为。
+* 全量回归 `pytest -m "slow or not slow"` 通过；`lint_probe` 0/0/0。

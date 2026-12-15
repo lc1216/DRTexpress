@@ -15,9 +15,9 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from core.parallel import InversionJob, invert_file, run_jobs
 from core.project import write_manifest
-from core.reporting import (summary_row, write_curve_csv, write_session_files,
-                            write_summary_workbook)
-from core.resume import load_progress, merge_rows, merge_skipped
+from core.reporting import (output_stems, summary_row, write_curve_csv,
+                            write_session_files, write_summary_workbook)
+from core.resume import is_done, load_progress, merge_rows, merge_skipped
 
 
 def parse_sort_key(filename: str):
@@ -171,6 +171,7 @@ class BatchDRTWorker(QThread):
             summary_records = []
             written_curves = []
             resumed_rows, resumed_skipped = [], []
+            stems = output_stems(self.files)
 
             if self.resume:
                 def _csv_path(filename):
@@ -184,7 +185,7 @@ class BatchDRTWorker(QThread):
                     resumed_skipped = list(state.skipped)
                     done_names = set(state.done_files)
                     pending = [(position, path) for position, path in enumerate(self.files, start=1)
-                               if os.path.basename(path) not in done_names]
+                               if not is_done(done_names, path)]
                     skipped.extend(resumed_skipped)
                     self.error.emit(
                         f"⏩ 断点续跑：{state.reason}；本次处理 {len(pending)} 个"
@@ -231,9 +232,11 @@ class BatchDRTWorker(QThread):
                 try:
                     # 与单谱模块完全相同的唯一引擎（此处只做落盘与汇总）
                     result = outcome.result
+                    source_path = str(getattr(outcome, "path", "") or filename)
 
                     name_no_ext = os.path.splitext(filename)[0]
-                    save_name = f"{self.prefix}-{name_no_ext}.csv" if self.prefix else f"{name_no_ext}_DRT.csv"
+                    stem = stems.get(os.path.abspath(source_path), name_no_ext)
+                    save_name = f"{self.prefix}-{stem}.csv" if self.prefix else f"{stem}_DRT.csv"
                     save_path = os.path.join(self.out_dir, save_name)
 
                     write_curve_csv(result, save_path, self.config.area_cm2)
@@ -241,7 +244,9 @@ class BatchDRTWorker(QThread):
 
                     # 汇总行由 core.reporting 统一构造：GUI 与命令行输出逐列一致
                     summary_records.append(summary_row(result, filename, outcome.index,
-                                               area_cm2=self.config.area_cm2))
+                                               area_cm2=self.config.area_cm2,
+                                               source_path=os.path.abspath(source_path),
+                                               curve_file=save_name))
                     if summary_records[-1].get("Quality_Flags"):
                         self.error.emit(
                             f"⚠️ {filename} 质量提示: {summary_records[-1]['Quality_Flags']}"
@@ -260,6 +265,11 @@ class BatchDRTWorker(QThread):
             skipped = merge_skipped(resumed_skipped, skipped, completed=completed_names)
             # 续跑时把上次已写出的曲线也纳入清单（按汇总表的 Filename 反推文件名）
             for row in resumed_rows:
+                curve_raw = row.get("Curve_File", "")
+                curve_file = curve_raw.strip() if isinstance(curve_raw, str) else ""
+                if curve_file and os.path.isfile(os.path.join(self.out_dir, curve_file)):
+                    written_curves.append(os.path.join(self.out_dir, curve_file))
+                    continue
                 stem = os.path.splitext(str(row.get("Filename", "")))[0]
                 if not stem:
                     continue
@@ -290,5 +300,3 @@ class BatchDRTWorker(QThread):
             # 唯一完成出口：无论成功、失败还是中途 return，都必须发一次。
             # 否则调用方永远收不到通知，批处理按钮就再也回不来了。
             self.work_done.emit(success_count, summary_path, skipped)
-
-
