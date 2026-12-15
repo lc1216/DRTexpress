@@ -23,6 +23,32 @@ def _write_spectrum(path, r_ct=150.0, n=45):
     return path
 
 
+# 进程池要求 worker 可 pickle：必须定义在模块顶层（早先写成测试内局部函数，
+# 在进程池可用的机器上这两个用例直接以 "Can't pickle local object" 失败）
+def _slow_double(value):
+    if value % 2:
+        time.sleep(0.01)          # 人为让完成顺序与输入顺序不同
+    return value * 2
+
+
+def _identity(value):
+    return value
+
+
+def _times10(value):
+    return value * 10
+
+
+class _Boom(Exception):
+    pass
+
+
+def _boom_worker(value):
+    if value == 3:
+        raise _Boom("bad file")
+    return JobOutcome(index=value, filename=f"f{value}.csv", result=value)
+
+
 # ------------------------------------------------------------ 并发数解析
 def test_effective_workers_clamps_to_available_cpus():
     assert effective_workers(1, cpu_count=8) == 1
@@ -36,37 +62,21 @@ def test_effective_workers_clamps_to_available_cpus():
 # ------------------------------------------------------------ run_jobs 契约
 def test_run_jobs_keeps_input_order_when_concurrent():
     items = list(range(8))
-
-    def worker(value):
-        if value % 2:
-            time.sleep(0.01)          # 人为让完成顺序与输入顺序不同
-        return value * 2
-
-    results = run_jobs(items, worker, workers=4)
+    results = run_jobs(items, _slow_double, workers=4)
     assert results == [value * 2 for value in items]
 
 
 def test_run_jobs_reports_progress_in_the_calling_thread():
     seen = []
-
-    def worker(value):
-        return value
-
-    run_jobs([1, 2, 3], worker, workers=2, progress=lambda done, total: seen.append((done, total)))
+    results = run_jobs([1, 2, 3], _identity, workers=2,
+                       progress=lambda done, total: seen.append((done, total)))
+    assert results == [1, 2, 3], "进度回调不能掩盖全部作业失败"
     assert sorted(done for done, _ in seen) == [1, 2, 3]
     assert {total for _, total in seen} == {3}
 
 
 def test_one_failing_item_does_not_kill_the_batch():
-    class Boom(Exception):
-        pass
-
-    def worker(value):
-        if value == 3:
-            raise Boom("bad file")
-        return JobOutcome(index=value, filename=f"f{value}.csv", result=value)
-
-    results = run_jobs([1, 2, 3, 4], worker, workers=2)
+    results = run_jobs([1, 2, 3, 4], _boom_worker, workers=2)
     assert [outcome.ok for outcome in results] == [True, True, False, True]
     assert "bad file" in results[2].reason or "Boom" in results[2].reason
 
@@ -82,7 +92,8 @@ def test_process_pool_failure_falls_back_to_threads(monkeypatch):
     monkeypatch.setattr(parallel, "ProcessPoolExecutor", RefusingPool)
     warnings = []
 
-    results = run_jobs([1, 2, 3], lambda value: value * 10, workers=3,
+    # worker 必须是可 pickle 的顶层函数，否则会先命中"不可 pickle -> 线程池"分支
+    results = run_jobs([1, 2, 3], _times10, workers=3,
                        warn=warnings.append)
 
     assert results == [10, 20, 30]
@@ -98,6 +109,17 @@ def test_sequential_path_does_not_start_a_pool(monkeypatch):
     monkeypatch.setattr(parallel, "ProcessPoolExecutor", exploding)
     monkeypatch.setattr(parallel, "ThreadPoolExecutor", exploding)
     assert run_jobs([1, 2], lambda value: value, workers=1) == [1, 2]
+
+
+def test_unpicklable_worker_falls_back_to_threads_instead_of_failing_each_item():
+    """局部函数/闭包不能跨进程序列化：应改走线程池，而不是把每个作业标成失败。"""
+    warnings = []
+
+    results = run_jobs([1, 2, 3], lambda value: value * 10, workers=3,
+                       warn=warnings.append)
+
+    assert results == [10, 20, 30]
+    assert warnings and "不可 pickle" in warnings[0], warnings
 
 
 # --------------------------------------------------------- invert_file 作业

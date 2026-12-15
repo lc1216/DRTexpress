@@ -21,7 +21,7 @@ import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TARGET_PREFIXES = ("core/", "modules/")
+TARGET_PREFIXES = ("core/", "modules/", "style/")
 TARGET_FILES = ("main.py", "drtcli.py")
 
 
@@ -97,7 +97,9 @@ def main() -> int:
         threading.settrace(None)
 
     rows = []
-    for path in sorted(list((ROOT / "core").rglob("*.py")) + list((ROOT / "modules").rglob("*.py"))):
+    for path in sorted(list((ROOT / "core").rglob("*.py"))
+                       + list((ROOT / "modules").rglob("*.py"))
+                       + list((ROOT / "style").rglob("*.py"))):
         rel = path.relative_to(ROOT).as_posix()
         if "__pycache__" in rel:
             continue
@@ -110,7 +112,7 @@ def main() -> int:
         rows.append((rel, len(hit), len(executable), 100.0 * len(hit) / len(executable)))
 
     rows.sort(key=lambda row: row[3])
-    print("\n=== 行覆盖率（只统计 core/ 与 modules/）===")
+    print("\n=== 行覆盖率（只统计 core/、modules/ 与 style/）===")
     for rel, hit, total, pct in rows:
         bar = "#" * int(pct / 4)
         print(f"{rel:34s} {pct:5.1f}%  {hit:4d}/{total:<4d} {bar}")

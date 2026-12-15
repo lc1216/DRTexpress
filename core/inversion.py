@@ -17,15 +17,13 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
-from scipy.optimize import curve_fit
 from sklearn.linear_model import ARDRegression
 
 import core.evidence as ev
 import core.math_engine as eng
 from core.config import DRTConfig
 
-# 基块列的顺序由 build_A_matrix 保证：R_inf, L0, C0, 扩散列
-_BASE_NAMES = ("R_inf", "L0", "C0", "diff")
+# 基块列名由 engine.base_column_names 统一生成（列按条件追加，不能截固定前缀）
 # GCV 搜索下界（按数据源区分，沿用既有标定）
 _GCV_LOWER_BOUND = {
     "Combined Re-Im Data": -6,
@@ -83,6 +81,14 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
     z_exp = np.asarray(z_exp, dtype=complex)
     if freq.size != z_exp.size:
         raise ValueError(f"频率与阻抗长度不一致：{freq.size} vs {z_exp.size}")
+    # 有限性与正值检查：NaN/0/负频率进入 generate_tau_grid 会炸成 OverflowError，
+    # 阻抗含 NaN 会在求解器里变成 LinAlgError，报错点离用户输入太远
+    if not np.all(np.isfinite(freq)):
+        raise ValueError("频率含非有限值（NaN/Inf），无法反演。")
+    if np.any(freq <= 0):
+        raise ValueError("频率存在非正值（<= 0 Hz），无法反演。")
+    if not np.all(np.isfinite(z_exp)):
+        raise ValueError("阻抗含非有限值（NaN/Inf），无法反演。")
     if freq.size < eng.MIN_FREQ_POINTS:
         raise ValueError(
             f"有效频点仅 {freq.size} 个，少于下限 {eng.MIN_FREQ_POINTS} 个，无法反演。"
@@ -103,9 +109,10 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
         z_exp = z_exp[mask]
     n_points_dropped = n_points_total - n_points_used
 
-    if freq[0] < freq[-1]:
-        freq = freq[::-1]
-        z_exp = z_exp[::-1]
+    # 任意顺序都统一成降序（高频→低频）；早先只比较首尾两个元素，
+    # 乱序数组不会被排序，下游（Im Data 的 R_inf 反推、绘图、稳健性）会取错点
+    order = np.argsort(freq)[::-1]
+    freq, z_exp = freq[order], z_exp[order]
 
     omega = 2.0 * np.pi * freq
     M = int(freq.size)
@@ -120,7 +127,11 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
         rbf_shape=config.rbf_shape, rbf_val=config.rbf_val,
     )
 
-    base_names = list(_BASE_NAMES[: n_base_full])
+    base_names = eng.base_column_names(config.use_L0, config.use_C0, config.use_diff)
+    if len(base_names) != n_base_full:
+        raise ValueError(
+            f"基块列名数量（{len(base_names)}）与 build_A_matrix 实际生成的列数（{n_base_full}）不一致"
+        )
     base_cols, base_scales = _select_base_columns(base_names, scales, config.data_used)
     n_base = len(base_cols)
 
@@ -146,7 +157,12 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
     # ------------------------------------------------------------- 超参数 λ
     reg = None
     scale_z = 1.0
-    if config.mode == "Bayesian DRT" and config.bayes_method == "ARD Regression (Sklearn)":
+    # 只有非 ARD 分支会写 l1_shift；ARD 分支也必须在后面 Huber / 置信区间调用前有定义
+    l1_shift = None
+    tv_iterations_run = 0
+    ard_path = (config.mode == "Bayesian DRT"
+                and config.bayes_method == "ARD Regression (Sklearn)")
+    if ard_path:
         lam_opt = (
             eng.auto_find_lambda(A, b, L_penalty_final, n_base, Nd, gcv_lb)
             if config.use_gcv
@@ -172,7 +188,6 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
             if config.use_gcv
             else config.lam_manual
         )
-        l1_shift = None
         if config.reg_kernel == "Elastic Net" and config.sparsity_alpha > 0:
             l1_shift = np.zeros(n_base + N_tau)
             l1_shift[n_base:] = config.sparsity_alpha * lam_opt
@@ -180,6 +195,7 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
         # TV 正则化：IRLS 把 |D1·γ| 的 L1 罚逐次线性化为加权二次罚。
         # λ 仍由初始（未加权）罚矩阵的 GCV 选定，避免每轮重算 GCV。
         iterations = _TV_IRLS_ITERATIONS if config.reg_kernel == "TV Regularization" else 1
+        tv_iterations_run = _TV_IRLS_ITERATIONS if iterations > 1 else 0
         weights = None
         for _ in range(iterations):
             L_penalty_final = np.zeros((n_base + N_tau, n_base + N_tau))
@@ -233,8 +249,10 @@ def invert(freq, z_exp, config: DRTConfig) -> DRTResult:
         "r2": _r_squared(z_exp, residual),
         "lambda": float(lam_opt),
         # 基函数框架下 γ = Φθ，弹性网的 L1 项无法在 θ 空间等价表示，这里如实记录
-        "elastic_net_l1_applied": config.reg_kernel == "Elastic Net" and phi is None,
-        "tv_irls_iterations": _TV_IRLS_ITERATIONS if config.reg_kernel == "TV Regularization" else 0,
+        "elastic_net_l1_applied": (l1_shift is not None) and phi is None,
+        # ARD 分支没有 TV-IRLS 循环，诊断必须按**实际执行**的分支填写
+        "tv_irls_iterations": tv_iterations_run,
+        "ard_path": bool(ard_path),
         "noise_model": getattr(config, "noise_model", "Gaussian"),
     }
     if robust_weights is not None:
@@ -551,6 +569,10 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
         return _marginalized_lambda_bounds(A, b, penalty, n_base, gamma, phi, lam_opt, mu,
                                           sigma_sq, sigma_sq_raw, effective_dof)
 
+    H_full = A.T @ A + lam_opt * penalty
+    if n_base > 0:
+        H_full[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
+
     if config.ci_method == "Bayesian Posterior" and reg is not None and hasattr(reg, "sigma_"):
         n_features = A.shape[1]
         std_w = np.zeros(n_features)
@@ -572,9 +594,19 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
             lower, upper = _bounds_from_std(gamma, _propagate_std(phi, std_theta, cov_w[n_base:, n_base:]))
         return lower, upper, {"ci_source": "ARD posterior"}
 
-    H_full = A.T @ A + lam_opt * penalty
-    if n_base > 0:
-        H_full[0:n_base, 0:n_base] += 1e-7 * np.eye(n_base)
+    if config.ci_method == "Bayesian Posterior":
+        # 非 ARD（Analytical MAP）路径没有 reg 后验：用线性高斯 MAP 后验协方差给区间，
+        # 而不是落空 —— 早先这里直接掉到函数末尾返回 (None, None, {})，
+        # 用户选了 "Bayesian Posterior" 却什么区间都没有，诊断里也没有 ci_source。
+        cov = _posterior_covariance(H_full, sigma_sq)
+        std_theta = np.sqrt(np.maximum(np.diag(cov)[n_base:], 0.0))
+        lower, upper = _bounds_from_std(
+            gamma, _propagate_std(phi, std_theta, cov[n_base:, n_base:]))
+        return lower, upper, {
+            "ci_source": "MAP posterior covariance (Analytical; ARD posterior unavailable)",
+            "noise_sigma_sq": float(sigma_sq),
+            "noise_effective_dof": float(effective_dof),
+        }
 
     if config.ci_method in ("Bayesian Covariance", "Bayesian Posterior Sampling"):
         # 线性高斯模型 + 高斯先验 N(0, (lambda*L)^-1) 下的后验协方差 Sigma = sigma^2 * H^-1。
@@ -642,7 +674,7 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
         # 电化学数据的噪声通常随 |Z| 变化（异方差），符号扰动比重抽更贴合这种结构。
         rng = np.random.default_rng(_CI_SEED)
         samples = []
-        fallback = np.asarray(gamma, dtype=float)
+        failures = 0
         for _ in range(_CI_BOOTSTRAP_ROUNDS):
             signs = rng.choice(np.array([-1.0, 1.0]), size=len(b))
             b_boot = A @ mu + signs * residual
@@ -650,77 +682,107 @@ def _confidence_bounds(config, A, b, mu, n_base, N_tau, gamma, penalty, lam_opt,
                 mu_boot = eng.solve_nonneg_qp(A, b_boot, penalty, lam_opt, n_base, l1_shift)
                 samples.append(_gamma_of(mu_boot[n_base:], phi))
             except Exception:
-                samples.append(fallback)
+                failures += 1
+        if len(samples) < 2:
+            return None, None, {
+                "ci_source": "wild bootstrap (failed)",
+                "bootstrap_failures": failures,
+            }
         lower, upper = _bounds_from_std(gamma, np.std(np.array(samples), axis=0))
-        return lower, upper, {"bootstrap_rounds": _CI_BOOTSTRAP_ROUNDS,
-                              "ci_source": "wild bootstrap (Rademacher weights)"}
+        info = {"bootstrap_rounds": _CI_BOOTSTRAP_ROUNDS,
+                "bootstrap_successes": len(samples),
+                "ci_source": "wild bootstrap (Rademacher weights)"}
+        if failures:
+            info["bootstrap_failures"] = failures
+        return lower, upper, info
 
     if config.ci_method == "Bootstrap Residuals":
+        # 与 Wild 一样必须用固定种子：可信区间属于报告级结果，必须可复现
+        rng = np.random.default_rng(_CI_SEED)
         samples = []
-        fallback = np.asarray(gamma, dtype=float)
+        failures = 0
         for _ in range(_CI_BOOTSTRAP_ROUNDS):
-            b_boot = A @ mu + np.random.choice(residual, size=len(b), replace=True)
+            b_boot = A @ mu + rng.choice(residual, size=len(b), replace=True)
             try:
                 mu_boot = eng.solve_nonneg_qp(A, b_boot, penalty, lam_opt, n_base, l1_shift)
                 samples.append(_gamma_of(mu_boot[n_base:], phi))
             except Exception:
-                samples.append(fallback)
+                failures += 1
+        if len(samples) < 2:
+            return None, None, {
+                "ci_source": "residual bootstrap (failed)",
+                "bootstrap_failures": failures,
+            }
         lower, upper = _bounds_from_std(gamma, np.std(np.array(samples), axis=0))
-        return lower, upper, {"bootstrap_rounds": _CI_BOOTSTRAP_ROUNDS}
+        info = {"bootstrap_rounds": _CI_BOOTSTRAP_ROUNDS,
+                "bootstrap_successes": len(samples),
+                "ci_source": "residual bootstrap (resampled residuals)"}
+        if failures:
+            info["bootstrap_failures"] = failures
+        return lower, upper, info
 
     return None, None, {}
 
 
 def _track_peaks(config: DRTConfig, tau_vec, gamma, d_ln_tau) -> dict:
-    """按给定峰位初值做伪 Voigt 分解，输出各峰面积/时间常数及其 95% 误差。"""
+    """按给定峰位初值做峰分解，输出各峰面积/时间常数及其 95% 误差。
+
+    统一走 `core.peaks` 的唯一分峰实现，遵循 `config.peak_model` 与
+    `config.peak_n_selection`。早先这里固定调用伪 Voigt，完全忽略 `peak_model`：
+    用户选了 ZARC / Cole-Davidson，报告里的峰面积仍来自伪 Voigt。
+    """
     results = {}
     init_taus = list(config.peak_tau_positions or ())
     if not (config.peak_deconv_enabled and init_taus):
         return results
 
+    from core.peaks import fit_peaks, select_peak_count
+
     ln_tau = np.log(tau_vec)
-    max_gamma = float(np.max(gamma)) if gamma.size else 1.0
-    p0, lower, upper = [], [], []
-    for tau_val in init_taus:
-        mu_init = float(np.log(tau_val))
-        nearest = int(np.argmin(np.abs(ln_tau - mu_init)))
-        amp_init = max(float(gamma[nearest]), max_gamma * 0.1)
-        p0.extend([amp_init, mu_init, 0.5, 0.25])
-        lower.extend([0.0, mu_init - 1.2, 0.05, 0.0])
-        upper.extend([max(max_gamma * 2.5, 10.0), mu_init + 1.2, 3.0, 1.0])
-
+    model = getattr(config, "peak_model", None) or "Pseudo-Voigt"
     try:
-        popt, pcov = curve_fit(
-            eng.batch_multi_pseudo_voigt, ln_tau, gamma,
-            p0=p0, bounds=(lower, upper), maxfev=3000,
-        )
-        perr = np.sqrt(np.diag(pcov)) if pcov is not None else np.zeros_like(popt)
-        params = popt.reshape(-1, 4)
-        errors = perr.reshape(-1, 4)
-        order = np.argsort(params[:, 1])
-        params, errors = params[order], errors[order]
+        if getattr(config, "peak_n_selection", "Manual") == "Auto (BIC)":
+            upper_count = max(len(init_taus), 5)
+            fit, _table = select_peak_count(
+                ln_tau, gamma, model=model,
+                counts=tuple(range(1, upper_count + 1)),
+                criterion="BIC", init_taus=init_taus)
+        else:
+            fit = fit_peaks(ln_tau, gamma, model=model, init_taus=init_taus)
+    except Exception as exc:
+        # 拟合失败不再伪装成"面积为 0、误差为 0"：标 nan + 写明原因
+        results["peaks_status"] = f"峰分解失败（{type(exc).__name__}: {exc}）"
+        for index, tau_val in enumerate(init_taus, start=1):
+            results[f"R_Peak_{index}"] = float("nan")
+            results[f"R_Peak_{index}_Err"] = float("nan")
+            results[f"Tau_Peak_{index}"] = float(tau_val)
+            results[f"Tau_Peak_{index}_Err"] = float("nan")
+        return results
 
-        for index in range(len(params)):
-            amp, mu_i, sigma, eta = params[index]
-            amp_err, mu_err, sigma_err, _ = errors[index]
-            safe_sigma = max(sigma, 1e-4)
-            gauss = np.exp(-((ln_tau - mu_i) ** 2) / (2.0 * safe_sigma ** 2))
-            lorentz = 1.0 / (1.0 + ((ln_tau - mu_i) / safe_sigma) ** 2)
-            curve = amp * ((1.0 - eta) * gauss + eta * lorentz)
-            area = float(np.sum(curve) * d_ln_tau)
-            rel_err = np.sqrt(
-                (amp_err / max(amp, 1e-5)) ** 2 + (sigma_err / safe_sigma) ** 2
-            )
-            results[f"R_Peak_{index + 1}"] = area
-            results[f"R_Peak_{index + 1}_Err"] = float(area * rel_err * 1.96)
-            results[f"Tau_Peak_{index + 1}"] = float(np.exp(mu_i))
-            results[f"Tau_Peak_{index + 1}_Err"] = float(np.exp(mu_i) * mu_err * 1.96)
-    except Exception:
-        for index, tau_val in enumerate(init_taus):
-            results[f"R_Peak_{index + 1}"] = 0.0
-            results[f"R_Peak_{index + 1}_Err"] = 0.0
-            results[f"Tau_Peak_{index + 1}"] = float(tau_val)
-            results[f"Tau_Peak_{index + 1}_Err"] = 0.0
+    if not fit.success and fit.message:
+        results["peaks_status"] = fit.message
+
+    for index, component in enumerate(fit.components, start=1):
+        params = component.params
+        errors = component.errors or {}
+        area = float(component.area)
+        if fit.model == "Pseudo-Voigt":
+            amp = max(float(params.get("amp", 0.0)), 1e-12)
+            sigma = max(float(params.get("sigma", 1e-4)), 1e-4)
+            rel_err = float(np.sqrt(
+                (float(errors.get("amp", 0.0)) / amp) ** 2
+                + (float(errors.get("sigma", 0.0)) / sigma) ** 2))
+            tau_val = float(np.exp(params.get("ln_tau", 0.0)))
+            tau_err = float(tau_val * float(errors.get("ln_tau", 0.0)) * 1.96)
+        else:
+            resistance = max(float(params.get("R", 0.0)), 1e-12)
+            rel_err = float(errors.get("R", 0.0)) / resistance
+            tau_val = float(np.exp(params.get("ln_tau0", 0.0)))
+            tau_err = float(tau_val * float(errors.get("ln_tau0", 0.0)) * 1.96)
+        results[f"R_Peak_{index}"] = area
+        results[f"R_Peak_{index}_Err"] = float(area * rel_err * 1.96)
+        results[f"Tau_Peak_{index}"] = tau_val
+        results[f"Tau_Peak_{index}_Err"] = tau_err
     return results
 
 

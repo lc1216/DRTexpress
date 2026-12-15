@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import os
+import pickle
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
@@ -161,12 +162,24 @@ def run_jobs(items, worker, workers=1, progress=None, warn=None, should_stop=Non
                 progress(done, len(items))
         return outcomes
 
+    # 先判断 worker 是否可 pickle：局部函数/闭包不能跨进程序列化，
+    # 提交后只会让**每个**作业都以 "Can't pickle local object" 失败（测试里踩过）。
+    # 这种情况直接退到线程池，并在日志里说明原因，而不是逐项静默失败。
     try:
-        with ProcessPoolExecutor(max_workers=count) as pool:
-            return _collect(pool)
+        pickle.dumps(worker)
+        picklable = True
     except Exception as exc:
+        picklable = False
         if warn:
-            warn(f"⚠️ 进程池不可用（{type(exc).__name__}: {exc}），已退回线程池并发")
+            warn(f"⚠️ worker 不可 pickle（{type(exc).__name__}: {exc}），改用线程池并发")
+
+    if picklable:
+        try:
+            with ProcessPoolExecutor(max_workers=count) as pool:
+                return _collect(pool)
+        except Exception as exc:
+            if warn:
+                warn(f"⚠️ 进程池不可用（{type(exc).__name__}: {exc}），已退回线程池并发")
 
     try:
         with ThreadPoolExecutor(max_workers=count) as pool:
@@ -174,4 +187,6 @@ def run_jobs(items, worker, workers=1, progress=None, warn=None, should_stop=Non
     except Exception as exc:
         if warn:
             warn(f"⚠️ 线程池也不可用（{type(exc).__name__}: {exc}），改为串行执行")
-        return run_jobs(items, worker, workers=1, progress=progress)
+        # 末级串行兜底同样要保留取消语义与警告通道
+        return run_jobs(items, worker, workers=1, progress=progress,
+                        warn=warn, should_stop=should_stop)

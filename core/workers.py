@@ -5,6 +5,7 @@ import numpy as np
 from scipy.signal import find_peaks
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from core.config import DRTConfig
 from core.inversion import invert
 from core.kk import lin_kk
 from core.robustness import assess_peak_stability

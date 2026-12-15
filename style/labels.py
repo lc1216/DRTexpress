@@ -10,8 +10,11 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Optional, Tuple
+
+_LOGGER = logging.getLogger(__name__)
 
 INK_DEFAULT = 11.0
 
@@ -66,19 +69,16 @@ def apply_axis_label(ax, which: str, spec: Optional[LabelSpec]) -> bool:
     label = axis.label
     label.set_visible(bool(spec.visible))
     if spec.text is not None:
-        ok, _message = validate_mathtext(spec.text)
-        if not ok:
-            # 宁可显示纯文本，也不要把整张图搞崩
-            label.set_text(spec.text)
-        else:
-            label.set_text(spec.text)
+        # 不成对的 $ 由 matplotlib 自行按字面渲染（实测不会崩），
+        # 这里只如实写入；`validate_mathtext` 的结果留给调用方做提示用。
+        label.set_text(spec.text)
     if spec.size is not None:
         label.set_fontsize(max(1.0, float(spec.size)))
     if spec.family:
         try:
             label.set_fontfamily(spec.family)
-        except Exception:
-            pass
+        except Exception as exc:        # noqa: BLE001 - 字体不存在时 matplotlib 会忽略
+            _LOGGER.debug("set_fontfamily(%s) 失败：%s", spec.family, exc)
     return True
 
 
@@ -100,4 +100,10 @@ def apply_colorbar_label(colorbar, spec: Optional[LabelSpec]) -> bool:
         label.set_visible(bool(spec.visible))
     if spec.size is not None:
         label.set_fontsize(max(1.0, float(spec.size)))
+    if spec.family:
+        # 与 apply_axis_label 保持一致：颜色条标签同样支持独立字体
+        try:
+            label.set_fontfamily(spec.family)
+        except Exception as exc:        # noqa: BLE001 - 字体不存在时 matplotlib 会忽略
+            _LOGGER.debug("颜色条 set_fontfamily(%s) 失败：%s", spec.family, exc)
     return True

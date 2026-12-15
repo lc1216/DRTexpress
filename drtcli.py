@@ -288,6 +288,7 @@ def _invert_files(config, files, output, prefix="", jobs=1, quiet=False,
                              "jobs": jobs, "resume": resume, "robustness": robustness})()
     os.makedirs(output, exist_ok=True)
     rows, skipped = [], []
+    all_inputs = list(files)          # 清单必须记录**完整**输入（含续跑跳过的），否则 rerun 失效
 
     resumed_rows, resumed_skipped = [], []
     if args.resume:
@@ -334,10 +335,11 @@ def _invert_files(config, files, output, prefix="", jobs=1, quiet=False,
                 print(f"       · {note}")
 
     summary_path = os.path.join(args.output, "Batch_DRT_Summary_Report.xlsx")
+    completed_names = [row.get("Filename", "") for row in rows]
     rows = merge_rows(resumed_rows, rows)
-    skipped = merge_skipped(resumed_skipped, skipped)
+    skipped = merge_skipped(resumed_skipped, skipped, completed=completed_names)
     written = write_summary_workbook(rows, skipped, summary_path)
-    write_manifest(output, config, files, summary_path=written,
+    write_manifest(output, config, all_inputs, summary_path=written,
                    ok_count=len(rows), skipped=skipped)
     write_session_files(args.output, config, outputs=[written] if written else [])
     if stop_flag.is_set():

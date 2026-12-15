@@ -4784,3 +4784,54 @@ labels = 1.5 / 4.3 / 1.5
 而且看起来"两处都对"。这类残留只能靠：
 1. 每次改动后跑与该功能相关的测试（这次是靠"刻度必须铺开"的断言抓住的）；
 2. 代码评审时留意"同一个量设了两遍"。
+
+
+---
+
+# 73. 代码审查（架构 / 逻辑 / 功能）与修复
+
+## 73.1 审查方式
+
+通读 `core/`、`modules/`、`style/`、`drtcli.py`、测试与 CI；运行 `lint_probe`、相关测试文件与一组只读复现脚本；
+另用 3 个并行审查任务分别看 core / UI / 工程化，我对每条高优先级结论都用脚本复核过（下表"验证"列）。
+
+## 73.2 已修复（每条都有回归测试，见 tests/test_review_fixes.py）
+
+| # | 问题 | 位置 | 修法 | 验证 |
+|---|---|---|---|---|
+| 1 | ARD 贝叶斯路径 `l1_shift` 未定义 -> `UnboundLocalError`，该模式完全不可用 | core/inversion.py | 分支前初始化 `l1_shift=None`；诊断 `tv_irls_iterations` / `elastic_net_l1_applied` / `ard_path` 按实际分支填写 | ARD + Gaussian/Huber 均可运行 |
+| 2 | 基块列名用固定前缀截取，L0/C0 关闭时 diff 被标成 L0、`R_diff` 恒 0、Re Data 丢扩散列 | core/inversion.py, core/math_engine.py | 新增 `base_column_names(use_L, use_C, use_diff)`，与 `build_A_matrix` 追加顺序严格一致 | diff-only 谱 `R_diff=100.000`（改前 0） |
+| 3 | 批处理取消按钮读 `self.batch_worker`，worker 存在 `self.worker` -> 取消永远无效；非法配置先禁用 Run 再校验 -> 按钮永久锁死 | modules/drt_batch.py | 两属性指向同一 worker；先校验后禁用按钮；启动异常回滚按钮 | 取消按钮测试 + 非法配置不锁 Run 测试 |
+| 4 | 自定义色阶在 Plane Curve / Ridge / 3D Waterfall 直接 `plt.get_cmap("custom")` -> 绘图失败 | modules/drt_batch.py | 全部改走 `sequence_colors` / `build_cmap`（含 reverse） | 4 种 DRT 样式 + 3D Waterfall 渲染测试 |
+| 5 | 并发测试在进程池可用时 2 项必挂（局部 worker 不可 pickle）；`osqp` 未列入依赖 | tests/test_gui_parallel.py, requirements.txt, pyproject.toml | worker 提到模块顶层；依赖清单补 `osqp>=0.6.2`；`run_jobs` 对不可 pickle 的 worker 明确退回线程池而非逐项失败 | `test_gui_parallel.py` 9 项通过 |
+| 6 | `_track_peaks` 固定伪 Voigt，忽略 `peak_model` | core/inversion.py | 委托 `core.peaks.fit_peaks / select_peak_count`；失败标 nan + `peaks_status`，不再伪装 0 | 三种模型 `R_Peak` 各不相同 |
+| 7 | 频率"任意顺序"只比较首尾；Im Data 的 `R_inf` 依赖 index 0 | core/inversion.py | 入口统一 `argsort` 降序；校验正频率/有限值 | 乱序输入输出恒降序；非法输入报 ValueError |
+| 8 | `Bootstrap Residuals` 用全局 `np.random` 不可复现；失败样本用当前解兜底 | core/inversion.py | 两条 bootstrap 都用 `default_rng(_CI_SEED)`；失败计数并跳过，样本不足返回无区间 + 说明 | 两次调用完全一致 |
+| 9 | `Bayesian DRT` + `Analytical (MAP)` + `Bayesian Posterior` 静默无区间 | core/inversion.py | 非 ARD 时用 MAP 后验协方差给区间并写 `ci_source` | 区间非 None |
+| 10 | NaN 配置/脏频率/NaN 阻抗能穿过校验并炸在求解器里 | core/config.py, core/inversion.py | `validate()` 用 `math.isfinite` 兜底；入口检查 freq 正有限、z 有限 | 均被拦截 |
+| 11 | 模板浮点用 `:g`，写读一遍精度丢失（续跑/校验会误判） | core/config.py | float/tuple 用 `repr`（最短往返） | 6 位小数往返精确相等 |
+| 12 | 缺配置快照仍续跑（混参数）；`to_dict` 不存在导致差异提示永远为空；`merge_skipped` 保留已被本次成功的旧失败 | core/resume.py, core/config.py, drtcli.py, modules/drt_batch.py | 快照缺失拒绝续跑；新增 `DRTConfig.to_dict()`；`merge_skipped(..., completed=...)` | 三条回归测试 |
+| 13 | BOM 文件首行数值被当表头丢掉；列数不足的数值行静默丢弃 | core/io.py | 编码优先 `utf-8-sig`；`_numeric_rows` 统计丢弃行并写 notes | BOM 3 行读回 3 行；短行有说明 |
+| 14 | 稳健性频段扰动以数据极值为基准，收紧 f_min 后反而放宽频段；失败原因丢失 | core/robustness.py | 基准取 `max(data,f_min)/min(data,f_max)`；新增 `failed_details` 并写入 summary | 新测试 |
+| 15 | CHI 宏：`np.loadtxt` 读不了带表头 CSV；默认模式 2 首点必为边界 -> 对齐从不执行；模式 1/3 目标越界只在写出时静默 clamp | modules/chi_macro.py | 改用 `core.io.read_gcd`；边界首点写反向 CP 对齐（eh=Eh/el=El，合法）；`validate_plan` 提前拦截越界目标 | CSV 加载、对齐块、越界校验三条测试 |
+| 16 | 等比例分支提前 return 跳过手动轴范围（Nyquist 上默认失效）；Nyquist 分支绕过开关强制 equal | modules/drt_batch.py | 轴范围应用移到 return 之前；Nyquist 的 set_aspect 受 `cb_equal_aspect` 控制 | 新测试（等比例 + 手动范围） |
+| 17 | 每次控件变化都重读目录里全部 CSV | modules/drt_batch.py | 按 (文件列表, mtime, 列名) 缓存解析结果 | 渲染两次只读一次盘 |
+| 18 | 批处理扫描目录而非本次选中的文件；预处理加前缀后产物无法再发现 | modules/drt_batch.py | 预处理记录产物并在批处理优先使用；`get_valid_input_eis_files(prefix=...)` 识别 `前缀-EIS-*.csv` | 两条新测试 |
+| 19 | `workers.py` 用 `DRTConfig` 却未导入（config=None 时 NameError 被吞） | core/workers.py | 补导入 | 导入断言测试 |
+| 20 | `run_jobs` 末级串行兜底丢 `should_stop`/`warn`；进程池不可用时的回退信息误导 | core/parallel.py | 递归传入停止标志与 warn；worker 不可 pickle 时直接线程池并明确告警 | 取消语义保持 |
+| 21 | `lint_probe` 恒返回 0、不扫 `style/`，无法做门禁；`--fix-imports` 会删多名字 import；CI 未跑 lint；覆盖率不含 style | tools/lint_probe.py, .github/workflows/tests.yml, pyproject.toml, tools/coverage_probe.py | 问题/语法错误返回 1；扫描 core/modules/style/packaging；仅删单名字 import 行；CI 加 lint 步骤；覆盖率纳入 style | lint 0/0/0 且 exit 0 |
+| 22 | `apply_axis_label`/`apply_colorbar_label` 的 mathtext 分支是 no-op、颜色条标签忽略 family；style 内 10 处静默吞错 | style/axes.py, style/labels.py, style/colorbar.py, style/curves.py | 去掉无效分支、颜色条标签支持 family；静默 except 改为 debug 日志 | lint 新扫描通过 |
+
+## 73.3 未修 / 后续（诚实边界）
+
+* **架构层**：`modules/drt_batch.py` 仍是 2400 行混合体（UI + 渲染分支 + 颜色条几何 + worker + 项目校验）。
+  "渲染样式收敛为纯控制器 / 把颜色与轴入口下沉到 style/" 属于结构性改造，未在本次做；
+  已先把最常复制错的几处（色阶、轴范围、颜色条）收敛并加分支级测试。
+* **单谱模块任务状态**：多个 QThread 可并发操作同一 `data_state`，换数据不清派生结果（peaks/KK/robustness）——
+  需要任务 token / busy 状态机，未做。
+* **设置持久化**：主题、绘图/视图设置未进 QSettings 或项目清单，重开无法复现同图。
+* **渲染防抖**：做了数据缓存，但控件连锁触发的多次重绘没有合并（QTimer 防抖）——
+  直接调用 `_render_current_view` 的测试需要同步渲染，贸然加会改变测试语义。
+* **其他**：`cli/GUI` 的曲线 CSV 列仍有细微差异（GUI 不写 `Gamma_Ohm_cm2`）；resume 仍以 basename 为键；
+  3D Waterfall 的曲线样式仍绕过 `draw_curve_with_style`；部分测试仍只断言属性而非行为；
+  OSQP 降级时日志仍只有 qpsolvers 的 warning。

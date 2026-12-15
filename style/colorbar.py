@@ -9,10 +9,13 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import List, Optional
 
 import numpy as np
+
+_LOGGER = logging.getLogger(__name__)
 
 MAX_TICKS = 60          # 手动间隔算出来的刻度上限，超了就退回自动，避免糊成一片
 
@@ -110,8 +113,8 @@ def apply_colorbar_style(colorbar, style: Optional[ColorbarStyle]) -> bool:
     if ticks:
         try:
             colorbar.set_ticks(ticks)
-        except Exception:
-            pass
+        except Exception as exc:        # noqa: BLE001 - 刻度数非法时 matplotlib 会拒绝
+            _LOGGER.debug("set_ticks(%s) 失败：%s", ticks, exc)
 
     length = max(0.0, float(style.tick_length))
     width = max(0.1, float(style.tick_width))
@@ -146,13 +149,13 @@ def apply_colorbar_style(colorbar, style: Optional[ColorbarStyle]) -> bool:
             major = colorbar.ax.yaxis.get_major_ticks()
             if major:
                 label_colour = major[0].label1.get_color()
-        except Exception:
-            pass
+        except Exception as exc:        # noqa: BLE001 - 取不到就用默认黑
+            _LOGGER.debug("读取刻度数字颜色失败：%s", exc)
         try:
             colorbar.ax.tick_params(axis="both", which="both", color=style.tick_color)
             colorbar.ax.tick_params(axis="both", which="both", labelcolor=label_colour)
-        except Exception:
-            pass
+        except Exception as exc:        # noqa: BLE001 - 老版本 matplotlib 可能不支持
+            _LOGGER.debug("刻度颜色设置失败：%s", exc)
 
     # 提到色块之上：`direction='in'` 时刻度画在色条内部，zorder 低于 QuadMesh 会被盖住
     for axis in (colorbar.ax.yaxis, colorbar.ax.xaxis):
@@ -166,17 +169,17 @@ def apply_colorbar_style(colorbar, style: Optional[ColorbarStyle]) -> bool:
     if style.label_text is not None:
         try:
             colorbar.set_label(style.label_text)
-        except Exception:
-            pass
+        except Exception as exc:        # noqa: BLE001 - 直接写 label 文本兜底
+            _LOGGER.debug("set_label 失败：%s", exc)
     label = colorbar.ax.yaxis.label
     label.set_visible(bool(style.label_visible))
     label.set_fontsize(size)
     try:
         label.set_fontfamily(style.label_family)
-    except Exception:
-        pass
+    except Exception as exc:            # noqa: BLE001 - 字体不存在时 matplotlib 会忽略
+        _LOGGER.debug("颜色条标签 set_fontfamily 失败：%s", exc)
     try:
         colorbar.outline.set_linewidth(width)
-    except Exception:
-        pass
+    except Exception as exc:            # noqa: BLE001 - outline 缺失不影响主体
+        _LOGGER.debug("颜色条 outline 设置失败：%s", exc)
     return True

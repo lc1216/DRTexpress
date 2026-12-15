@@ -222,6 +222,51 @@ def _unreachable_targets(params, gcd_x, gcd_y) -> list:
     return sorted(set(unreachable))
 
 
+def _target_voltages(params, gcd_x, gcd_y) -> list:
+    """各采样模式的实际目标电压（充/放两段）。
+
+    与 `ModChiMacro._calculate_sampling_points` 保持同一分段/点数规则；
+    放电段首点与充电段末点共享，这里同样去掉重复的首点。
+    """
+    mode = int(params.get('mode', 2) or 2)
+    total = int(params.get('n_points', 51) or 51)
+    if total % 2 == 0:
+        total += 1
+    n_charge = (total // 2) + 1
+    n_discharge = total - n_charge + 1
+    lower = float(params.get('El', 0.0) or 0.0)
+    upper = float(params.get('Eh', 0.0) or 0.0)
+    if mode == 2:
+        return [np.linspace(lower, upper, n_charge).tolist(),
+                np.linspace(upper, lower, n_discharge).tolist()]
+
+    (seg1_x, seg1_y), (seg2_x, seg2_y) = _split_segments(gcd_x, gcd_y)
+    _x1, y1, _ = ModChiMacro.extract_target_points(
+        seg1_x, seg1_y, n_charge, mode, (lower, upper))
+    _x2, y2, _ = ModChiMacro.extract_target_points(
+        seg2_x, seg2_y, n_discharge, mode, (lower, upper))
+    return [np.asarray(y1, dtype=float).tolist(),
+            np.asarray(y2, dtype=float)[1:].tolist()]
+
+
+def _out_of_range_targets(params, gcd_x, gcd_y) -> list:
+    """模式 1/3 的目标由数据插值得到，可能超出预设 [El, Eh]。
+
+    写出阶段会用 `max(El, min(Eh, V))` 夹紧 —— 若目标已越界，夹紧会产生
+    大量重复端点电压的步骤，校验必须提前拦下而不是静默生成。
+    """
+    if int(params.get('mode', 2) or 2) == 2:
+        return []
+    lower = float(params.get('El', 0.0) or 0.0)
+    upper = float(params.get('Eh', 0.0) or 0.0)
+    eps = 1e-6
+    values = []
+    for segment in _target_voltages(params, gcd_x, gcd_y):
+        values.extend(round(float(v), 4) for v in segment
+                      if not (lower - eps <= float(v) <= upper + eps))
+    return sorted(set(values))
+
+
 class ModChiMacro(QWidget):
     log_ready = pyqtSignal(str)
 
@@ -263,6 +308,15 @@ class ModChiMacro(QWidget):
                 f"（已按 {_UNREACHABLE_TOLERANCE_V * 1000:.0f} mV 弛豫容差放宽），"
                 f"请把 Eh / El 收进该范围（当前 Eh={float(params.get('Eh', 0) or 0):.3f}、"
                 f"El={float(params.get('El', 0) or 0):.3f} V）"
+            )
+        out_of_range = _out_of_range_targets(params, gcd_x, gcd_y)
+        if out_of_range:
+            shown = ", ".join(f"{value:.3f} V" for value in out_of_range[:6])
+            more = " ..." if len(out_of_range) > 6 else ""
+            problems.append(
+                f"采样目标电压超出预设 [El, Eh] 范围: {shown}{more}；"
+                f"写出时会被夹到端点（多个测点重复同一电压）。"
+                f"请放宽上下限，或调整采样点数/模式（当前模式 {params.get('mode', 2)}）。"
             )
         return problems
 
@@ -410,12 +464,20 @@ class ModChiMacro(QWidget):
             return
 
         try:
-            data = np.loadtxt(file_path, delimiter=None)
-            if data.ndim == 1 or data.shape[1] < 2:
-                data = np.loadtxt(file_path, delimiter=',')
-                
-            self.gcd_x = data[:, 0]
-            self.gcd_y = data[:, 1]
+            # 统一读取层：支持带表头 / 逗号 / 分号 / UTF-8 / GBK 的 .txt / .csv。
+            # 早先用 np.loadtxt（只有首个调用报错时才试逗号分隔，而带表头的 CSV 第一次就抛异常，
+            # 回退分支根本到不了），界面写着支持 .csv 却完全读不了。
+            from core.io import read_gcd
+
+            gcd = read_gcd(file_path)
+            x = np.asarray(gcd.time, dtype=float)
+            y = np.asarray(gcd.voltage, dtype=float)
+            if x.size < 3:
+                raise ValueError(f"仅有 {x.size} 行有效数据，不足以确定充/放电分段")
+            self.gcd_x = x
+            self.gcd_y = y
+            for note in gcd.notes:
+                self.log_ready.emit(f"ℹ️ {note}")
             
             self.eh_spin.setValue(float(np.max(self.gcd_y)))
             self.el_spin.setValue(float(np.min(self.gcd_y)))
@@ -706,10 +768,22 @@ class ModChiMacro(QWidget):
                     fid.write(f"# EIS-{eis_idx}\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-{pn_s}-{eis_idx}\ntsave=EIS-{pn_s}-{eis_idx}\ndelay: {cls.num2plain(delay)}\n\n")
                     eis_idx += 1
                 elif is_boundary_target(V_lst[0], is_ch, Eh, El):
-                    # 起点就在边界电位（如充电方向目标 = El）：无需 CP 对齐，
-                    # 直接测 EIS —— 否则这个端点会被整点丢掉（用户要含端点的网格）。
+                    # 首点正好是边界（默认"等电压"模式下必然如此）：从任意 OCV 对齐到边界
+                    # 需要**反向**一步 —— 充电方向目标 = El（放下去），放电方向目标 = Eh（充上去），
+                    # 两者都有 eh(=Eh) > el(=El)，是合法 CP。
+                    # 早先这里直接跳过对齐只写 EIS，导致"首节点充放电对齐"在默认模式下从未生效，
+                    # 第一张 EIS 实际是在未对齐的 OCV 下测的。
+                    align_is_charge = not is_ch
+                    pn_align = 'p' if align_is_charge else 'n'
+                    fid.write(
+                        f"# === Boundary Alignment to {float(V_lst[0]):.3f} V "
+                        f"(反向{'充电' if align_is_charge else '放电'}) ===\n")
+                    fid.write(f"# Align to: {float(V_lst[0]):.3f} V\ntech: cp\nic: {cls.num2plain(Ic)}\nia: {cls.num2plain(Ia)}\n")
+                    fid.write(f"eh: {cls.num2plain(Eh)}\nel: {cls.num2plain(El)}\ntc: {cls.num2plain(Tc)}\nta: {cls.num2plain(Ta)}\npn: {pn_align}\n")
+                    fid.write(f"si: {cls.num2plain(si)}\ncl: {cls.num2plain(cl)}\nrun\nsave=GCD-Align\ntsave=GCD-Align\ndelay: {cls.num2plain(delay)}\n\n")
+
                     pn_s = 'p' if is_ch else 'n'
-                    fid.write(f"# === Boundary EIS at {float(V_lst[0]):.3f} V (无需对齐) ===\n")
+                    fid.write(f"# Boundary EIS at {float(V_lst[0]):.3f} V\n")
                     fid.write(f"# EIS-{eis_idx}\ntech: imp\neio\nfh: {cls.num2plain(fh)}\nfl: {cls.num2plain(fl)}\namp: {cls.num2plain(amp)}\nqt: {cls.num2plain(qt)}\nrun\nsave=EIS-{pn_s}-{eis_idx}\ntsave=EIS-{pn_s}-{eis_idx}\ndelay: {cls.num2plain(delay)}\n\n")
                     eis_idx += 1
                 else:

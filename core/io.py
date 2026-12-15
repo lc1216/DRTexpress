@@ -34,7 +34,9 @@ _CURRENT_PATTERN = re.compile(
     r'current\s*(?:\(a\))?\s*[=:]\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)',
     re.IGNORECASE,
 )
-_ENCODINGS = ("utf-8", "utf-8-sig", "gbk", "latin-1")
+# utf-8-sig 放最前：BOM 文件用 "utf-8" 也能解码成功但会在首行留下 \ufeff，
+# 于是无表头的首行数值会被当成"表头"丢掉（实测 3 行只读回 2 行）。
+_ENCODINGS = ("utf-8-sig", "utf-8", "gbk", "latin-1")
 
 
 @dataclass
@@ -64,7 +66,9 @@ def read_eis(path) -> EISData:
     """读取 EIS 谱（任意分隔符 / 常见编码 / 表头顺序可变）。"""
     text, encoding_note = _read_text(str(path))
     notes = [encoding_note] if encoding_note else []
-    rows, header = _numeric_rows(text)
+    rows, header, dropped_rows = _numeric_rows(text)
+    if dropped_rows:
+        notes.append(f"丢弃 {dropped_rows} 行数值数据（列数少于 3，无法用于 EIS）")
 
     if not rows:
         raise ValueError(f"未能从 {os.path.basename(str(path))} 解析出数值数据行。")
@@ -130,7 +134,9 @@ def read_gcd(path) -> GCDData:
         except ValueError:
             current = None
 
-    rows, _ = _numeric_rows(text, min_columns=2)
+    rows, _, dropped_rows = _numeric_rows(text, min_columns=2)
+    if dropped_rows:
+        notes.append(f"丢弃 {dropped_rows} 行数值数据（列数少于 2，无法用于 GCD）")
     if not rows:
         raise ValueError(f"未能从 {os.path.basename(str(path))} 解析出时间/电位数据行。")
 
@@ -160,8 +166,13 @@ def _split_line(line):
 
 
 def _numeric_rows(text, min_columns=3):
-    """返回 (数值行列表, 表头行列表)。表头/注释行会被收集起来用于列名映射。"""
+    """返回 (数值行列表, 表头行列表, 被丢弃的数值行数)。表头/注释行会被收集起来用于列名映射。
+
+    第三项用于如实告知"解析为数值但列数不足"的行 —— 早先这些行既不进 rows 也不进 header，
+    也不写 notes，数据会无提示缺失。
+    """
     rows, header = [], []
+    dropped = 0
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith(("#", "%", "//", "!")):
@@ -176,7 +187,9 @@ def _numeric_rows(text, min_columns=3):
             continue
         if len(values) >= min_columns:
             rows.append(values)  # 保留全部列：列顺序可能被打乱，不能只取前三列
-    return rows, header
+        else:
+            dropped += 1
+    return rows, header, dropped
 
 
 def _to_matrix(rows):

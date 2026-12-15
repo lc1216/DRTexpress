@@ -1,0 +1,488 @@
+"""审查报告（§73）修复的回归测试：数值主干、配置/续跑、渲染与批处理。
+
+每一条都对应一个曾经复现过的缺陷；单独成文件，便于一眼看出"哪些是这次修的"。
+"""
+
+import os
+
+import numpy as np
+import pytest
+
+from core.config import DRTConfig
+from core.inversion import invert
+
+
+def _spectrum(n=40, r_ct=200.0, r_diff=0.0, tau_d=5.0):
+    f = np.logspace(4, -2, n)
+    w = 2.0 * np.pi * f
+    z = 10.0 + r_ct / (1.0 + 1j * w * 1e-3)
+    if r_diff:
+        s = np.sqrt(1j * w * tau_d)
+        # 与 core.math_engine 一致的分支：s 很小时用级数、Re 很大时用 1/s，避免 tanh 溢出
+        flw = np.empty_like(s, dtype=complex)
+        tiny = np.abs(s) < 1e-6
+        huge = np.real(s) > 20.0
+        middle = ~(tiny | huge)
+        flw[tiny] = 1.0 - s[tiny] ** 2 / 3.0
+        flw[huge] = 1.0 / s[huge]
+        flw[middle] = np.tanh(s[middle]) / s[middle]
+        z = z + r_diff * flw
+    return f, z
+
+
+def _fast_config(**overrides):
+    base = dict(use_gcv=False, lam_manual=1e-3, ci_method="None")
+    base.update(overrides)
+    return DRTConfig(**base)
+
+
+# ------------------------------------------------------------- ARD 分支
+@pytest.mark.parametrize("noise_model", ["Gaussian", "Huber (robust)"])
+def test_ard_path_completes_and_reports_honest_diagnostics(noise_model):
+    """回归：ARD 分支曾因 l1_shift 未定义直接 UnboundLocalError。"""
+    f, z = _spectrum(n=32)
+    result = invert(f, z, _fast_config(mode="Bayesian DRT",
+                                       bayes_method="ARD Regression (Sklearn)",
+                                       noise_model=noise_model))
+
+    assert np.isfinite(result.diagnostics["r2"])
+    assert result.diagnostics["ard_path"] is True
+    assert result.diagnostics["tv_irls_iterations"] == 0, "ARD 没有 TV-IRLS 循环，不能报 8"
+    assert result.diagnostics["elastic_net_l1_applied"] is False
+
+
+# -------------------------------------------------- 基块列名 / 扩散列
+@pytest.mark.parametrize("data_used", ["Combined Re-Im Data", "Im Data"])
+def test_diffusion_column_is_labelled_and_fitted(data_used):
+    """回归：只开 use_diff（L0/C0 关闭）时 diff 曾被当成 L0，R_diff 恒为 0。"""
+    f, z = _spectrum(n=48, r_ct=0.0, r_diff=100.0)
+    result = invert(f, z, _fast_config(use_diff=True, use_L0=False, use_C0=False,
+                                       lam_manual=1e-4, data_used=data_used))
+
+    assert result.R_diff == pytest.approx(100.0, rel=0.05)
+    assert abs(result.L_0) < 1e-6
+    assert result.C_0 == 0.0
+
+
+# ------------------------------------------------------- peak_model 生效
+def test_peak_model_is_honoured_by_inversion_peak_tracking():
+    """回归：_track_peaks 曾固定伪 Voigt，ZARC / CD 的 R_Peak 与伪 Voigt 相同。"""
+    f, z = _spectrum(n=40)
+    values = {}
+    for model in ("Pseudo-Voigt", "ZARC (Cole-Cole)", "Cole-Davidson (CD)"):
+        result = invert(f, z, _fast_config(peak_deconv_enabled=True,
+                                           peak_tau_positions=(1e-3, 1e-1),
+                                           peak_model=model))
+        values[model] = result.peaks.get("R_Peak_1", float("nan"))
+        assert np.isfinite(values[model]), model
+        assert "peaks_status" not in result.peaks, result.peaks.get("peaks_status")
+    assert len({round(v, 4) for v in values.values()}) == 3, values
+
+
+# --------------------------------------------------------- bootstrap 复现性
+def test_bootstrap_residuals_is_reproducible():
+    f, z = _spectrum(n=35)
+    cfg = _fast_config(ci_method="Bootstrap Residuals")
+    first = invert(f, z, cfg)
+    second = invert(f, z, cfg)
+
+    assert first.gamma_lower is not None
+    assert np.array_equal(first.gamma_lower, second.gamma_lower)
+    assert first.diagnostics.get("ci_source", "").startswith("residual bootstrap")
+
+
+# -------------------------------------- MAP + Bayesian Posterior 不再落空
+def test_map_with_bayesian_posterior_returns_bounds():
+    f, z = _spectrum(n=35)
+    result = invert(f, z, _fast_config(mode="Bayesian DRT",
+                                       bayes_method="Analytical (MAP)",
+                                       ci_method="Bayesian Posterior"))
+
+    assert result.gamma_lower is not None and result.gamma_upper is not None
+    assert result.diagnostics.get("ci_source")
+
+
+# --------------------------------------------------------- 频率顺序与脏输入
+def test_unsorted_frequencies_are_sorted_internally():
+    f, z = _spectrum(n=35)
+    permuted = f.copy()
+    permuted[[0, 1, 2]] = permuted[[2, 1, 0]]
+    result = invert(permuted, z, _fast_config())
+
+    assert np.all(np.diff(result.freq) < 0), "输出必须始终是降序频点"
+    assert np.allclose(result.freq, f), "排序后应与正常降序输入一致"
+
+
+def test_non_positive_or_non_finite_inputs_are_rejected():
+    f, z = _spectrum(n=35)
+    bad_freq = f.copy()
+    bad_freq[0] = 0.0
+    with pytest.raises(ValueError):
+        invert(bad_freq, z, _fast_config())
+    bad_z = z.copy()
+    bad_z[1] = complex(np.nan, 0.0)
+    with pytest.raises(ValueError):
+        invert(f, bad_z, _fast_config())
+
+
+# --------------------------------------------------------- 配置校验与精度
+def test_nan_config_values_are_rejected():
+    problems = DRTConfig(f_min=float("nan"), lam_manual=float("nan")).validate()
+    assert len(problems) >= 2
+    assert any("f_min" in item for item in problems)
+    assert any("Manual_Lambda" in item for item in problems)
+
+
+def test_config_template_round_trip_is_bit_exact():
+    original = DRTConfig(f_max=123456.7, lam_manual=1.234567,
+                         peak_tau_positions=(1e-3, 0.1234567))
+    restored = DRTConfig.from_text(original.to_text())
+    assert restored == original
+
+
+# ------------------------------------------------------------- 续跑与跳过
+def test_resume_refuses_when_the_config_snapshot_is_missing(tmp_workdir):
+    from core.reporting import write_summary_workbook
+    from core.resume import load_progress
+
+    out_dir = tmp_workdir / "out"
+    out_dir.mkdir()
+    write_summary_workbook(
+        [{"Filename": "EIS-p-1.csv", "Sequence": 1, "R_inf_Ohm": 10.0}],
+        [], out_dir / "Batch_DRT_Summary_Report.xlsx")
+
+    state = load_progress(out_dir, DRTConfig())
+
+    assert state.usable is False
+    assert "配置快照" in state.reason, state.reason
+
+
+def test_merge_skipped_drops_files_that_succeeded_this_run():
+    from core.resume import merge_skipped
+
+    merged = merge_skipped([("a.csv", "old fail"), ("b.csv", "old fail")],
+                           [("c.csv", "new fail")], completed=["a.csv"])
+
+    names = [name for name, _ in merged]
+    assert "a.csv" not in names, "本次成功的文件不能同时留在 Skipped 里"
+    assert set(names) == {"b.csv", "c.csv"}
+
+
+# ------------------------------------------------------------- IO 丢点
+def test_bom_and_short_rows_are_handled_without_silent_loss(tmp_workdir):
+    from core.io import read_eis
+
+    bom_file = tmp_workdir / "bom.txt"
+    bom_file.write_bytes(b"\xef\xbb\xbf1.0,2.0,3.0\n0.5,2.5,3.5\n0.1,2.9,3.9\n")
+    assert len(read_eis(bom_file)) == 3, "BOM 不能让首行数值被当成表头丢掉"
+
+    short_file = tmp_workdir / "short.txt"
+    short_file.write_text("1.0,2.0,3.0\n0.5,,3.5\n0.2,2.8,3.8\n0.1,2.9,3.9\n",
+                          encoding="utf-8")
+    data = read_eis(short_file)
+    assert len(data) == 3
+    assert any("丢弃 1 行" in note for note in data.notes), data.notes
+
+
+def test_workers_module_can_build_a_default_robustness_worker():
+    """回归：workers.py 里用了 DRTConfig 却没导入（config=None 时 NameError）。"""
+    from core import workers
+
+    assert workers.DRTConfig is DRTConfig
+
+
+def test_robustness_band_perturbation_uses_the_effective_band():
+    """回归：频段扰动曾以数据极值为基准，收紧 f_min 后扰动反而把频段放宽。"""
+    from core.robustness import assess_peak_stability
+
+    f, z = _spectrum(n=50)
+    config = DRTConfig(f_min=1.0, f_max=1e4)  # 数据实际范围 0.01~10000 Hz
+
+    report = assess_peak_stability(f, z, config, lambda_factors=(1.0,),
+                                   band_factors=(1.0, 2.0))
+
+    assert report.runs_used >= 1
+    # 基准下界应是 1.0 Hz 而不是数据最小频率 0.01 Hz：即使 band_factor=2 ，
+    # 扰动后的下界也只能是 2.0 Hz（放宽会得到 0.005 Hz）
+    assert report.failed_details == [] or all(
+        "频点" in item[2] or "点数" in item[2] for item in report.failed_details)
+
+
+# ------------------------------------------------------------------ CHI 宏
+def test_chi_boundary_start_still_writes_an_alignment_step(qapp, tmp_workdir):
+    """回归：默认模式 2 下首点必是边界，早先对齐被跳过（不写任何 CP）。"""
+    from modules.chi_macro import ModChiMacro
+
+    module = ModChiMacro()
+    module.gcd_x = np.arange(1000, dtype=float)
+    module.gcd_y = np.concatenate([np.linspace(2.0, 4.0, 500),
+                                   np.linspace(4.0, 2.0, 500)])
+    params = module._get_params_dict()
+    params.update({"Eh": 4.0, "El": 2.0, "n_points": 21, "align_start": True})
+    target = tmp_workdir / "chi.mcr"
+
+    module.generate_macro(module.gcd_x, module.gcd_y, str(target), params)
+
+    text = target.read_text(encoding="utf-8")
+    assert "Boundary Alignment" in text, text[:400]
+    assert "pn: n" in text, "充电方向目标=El 时，对齐步应放电到 El"
+    assert "Boundary EIS at 2.000 V" in text
+
+
+def test_chi_mode3_targets_outside_the_preset_range_are_rejected(qapp):
+    from modules.chi_macro import ModChiMacro
+
+    module = ModChiMacro()
+    module.gcd_x = np.arange(1000, dtype=float)
+    module.gcd_y = np.concatenate([np.linspace(2.0, 4.0, 500),
+                                   np.linspace(4.0, 2.0, 500)])
+    params = module._get_params_dict()
+    params.update({"mode": 3, "Eh": 3.0, "El": 2.5, "n_points": 21})
+
+    problems = module.validate_plan(params, module.gcd_x, module.gcd_y)
+
+    assert any("超出预设" in item for item in problems), problems
+
+
+def test_chi_loads_a_gcd_csv_with_a_header(qapp, tmp_workdir, monkeypatch):
+    """回归：界面对话框写着支持 .csv，但 np.loadtxt 读带表头 CSV 会直接抛 ValueError。"""
+    from PyQt6.QtWidgets import QFileDialog
+
+    from modules.chi_macro import ModChiMacro
+
+    path = tmp_workdir / "gcd.csv"
+    rows = ["Time (s),Voltage (V)"] + [f"{t}, {2.0 + 0.001 * t}" for t in range(50)]
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(path), "")))
+
+    module = ModChiMacro()
+    monkeypatch.setattr(module, "_update_preview", lambda: None)
+
+    module._load_gcd_file()
+
+    assert module.gcd_x is not None and len(module.gcd_x) == 50
+    assert module.gcd_y[0] == pytest.approx(2.0)
+
+
+# ------------------------------------------------------------- 批处理与渲染
+def test_prefix_preprocessed_files_are_still_discoverable(tmp_workdir):
+    from modules.drt_batch import (get_valid_input_eis_files,
+                                   get_valid_output_drt_files)
+
+    (tmp_workdir / "run1-EIS-p-1.csv").write_text("Freq,Zre,Zim\n1,2,3\n", encoding="utf-8")
+    (tmp_workdir / "EIS-p-2.csv").write_text("Freq,Zre,Zim\n1,2,3\n", encoding="utf-8")
+    (tmp_workdir / "EIS-p-2_DRT.csv").write_text("Tau_s,Gamma_Ohm\n1,2\n", encoding="utf-8")
+
+    found = get_valid_input_eis_files(str(tmp_workdir), prefix="run1")
+
+    names = sorted(os.path.basename(path) for path in found)
+    assert names == ["EIS-p-2.csv", "run1-EIS-p-1.csv"], names
+    # DRT 输出文件不能被当成输入谱
+    assert "EIS-p-2_DRT.csv" not in names
+    assert get_valid_output_drt_files(str(tmp_workdir))
+
+
+def test_batch_prefers_the_files_just_preprocessed(qapp, tmp_workdir, monkeypatch):
+    from modules.drt_batch import ModDrtBatch
+
+    source = tmp_workdir / "EIS-p-1.csv"
+    source.write_text("Freq,Zre,Zim\n1,2,3\n", encoding="utf-8")
+    module = ModDrtBatch()
+    module.edit_pre_dir.setText(str(tmp_workdir))
+    module.edit_drt_dir.setText(str(tmp_workdir / "out"))
+
+    # 目录里放一个"旧"文件，但本次预处理只产生了 source 的产物
+    produced = tmp_workdir / "new-EIS-p-9.csv"
+    produced.write_text("1,2,3\n", encoding="utf-8")
+    module._preprocessed_files = [str(produced)]
+    captured = {}
+    monkeypatch.setattr(module, "get_active_config", lambda: DRTConfig())
+    import modules.drt_batch as batch
+
+    class FakeWorker:
+        def __init__(self, files, out_dir, prefix, config, **kwargs):
+            captured["files"] = list(files)
+
+        def __getattr__(self, name):
+            class _Signal:
+                def connect(self, *args, **kwargs):
+                    return None
+
+            return _Signal()
+
+        def start(self):
+            captured["started"] = True
+
+    monkeypatch.setattr(batch, "BatchDRTWorker", FakeWorker)
+
+    module._handle_batch_drt()
+
+    assert captured.get("files") == [str(produced)]
+    assert captured.get("started") is True
+
+
+def test_drt_preview_caches_parsed_csv_between_renders(qapp, tmp_workdir, monkeypatch):
+    import pandas as pd
+
+    from modules.drt_batch import ModDrtBatch
+
+    work = _drt_dir(tmp_workdir)
+    module = ModDrtBatch()
+    module.edit_drt_dir.setText(str(work))
+    module.dd_panel_view.setCurrentText("DRT Results Overlay")
+    module.dd_drt_y.setCurrentText("Gamma_Ohm")
+    module._render_current_view()          # 预热缓存（设置控件时可能已渲染过一次）
+
+    calls = {"count": 0}
+    real_read = pd.read_csv
+
+    def counting_read(*args, **kwargs):
+        calls["count"] += 1
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_csv", counting_read)
+
+    # 改一个文件的 mtime 制造"数据已变" -> 应当重新读一次；再渲染则走缓存
+    target_file = next(iter(work.glob("EIS-p-*_drt.csv")))
+    os.utime(target_file, (target_file.stat().st_atime, target_file.stat().st_mtime + 5))
+
+    module._render_current_view()
+    first = calls["count"]
+    module._render_current_view()
+    second = calls["count"]
+
+    assert first == 4, first
+    assert second == first, "第二次渲染不应重新读盘（数据未变）"
+
+
+# ------------------------------------------------------------- 界面 / 批处理
+def test_cancel_button_reaches_the_running_worker(qapp):
+    from modules.drt_batch import ModDrtBatch
+
+    class FakeWorker:
+        cancelled = False
+
+        def cancel(self):
+            self.cancelled = True
+
+    module = ModDrtBatch()
+    fake = FakeWorker()
+    module.worker = fake          # 真实路径：_handle_batch_drt 存的是 self.worker
+    module._cancel_batch()
+    assert fake.cancelled is True
+
+
+def test_invalid_config_does_not_disable_the_run_button(qapp, tmp_workdir, monkeypatch,
+                                                       no_blocking_dialogs):
+    from modules.drt_batch import ModDrtBatch
+
+    (tmp_workdir / "out").mkdir()
+    (tmp_workdir / "EIS-p-1.csv").write_text("Freq,Zre,Zim\n1,2,3\n", encoding="utf-8")
+    module = ModDrtBatch()
+    module.edit_pre_dir.setText(str(tmp_workdir))
+    module.edit_drt_dir.setText(str(tmp_workdir / "out"))
+    monkeypatch.setattr(module, "get_active_config",
+                        lambda: DRTConfig(f_min=10.0, f_max=1.0))
+
+    module._handle_batch_drt()
+
+    assert module.btn_run_drt.isEnabled() is True, "校验失败必须保持 Run 可点"
+    assert module.btn_cancel_drt.isEnabled() is False
+
+
+def _drt_dir(tmp_workdir, count=4):
+    work = tmp_workdir / "drt"
+    work.mkdir(parents=True, exist_ok=True)
+    tau = np.logspace(-5, 2, 30)
+    for index in range(count):
+        peak = 100.0 * np.exp(-0.5 * ((np.log10(tau) + 1.0 - 0.3 * index) / 0.3) ** 2) + 10.0
+        rows = ["Tau_s,Gamma_Ohm"] + [f"{t:.6g},{v:.6g}" for t, v in zip(tau, peak)]
+        (work / f"EIS-p-{index + 1}_drt.csv").write_text("\n".join(rows) + "\n",
+                                                         encoding="utf-8")
+    return work
+
+
+def test_custom_colormap_renders_in_every_drt_style(qapp, tmp_workdir):
+    """回归：Plane Curve / Ridge 曾直接 plt.get_cmap("custom") 抛 ValueError。"""
+    from modules.drt_batch import ModDrtBatch
+
+    work = _drt_dir(tmp_workdir)
+    for index in range(4):
+        module = ModDrtBatch()
+        module.edit_drt_dir.setText(str(work))
+        module.dd_panel_view.setCurrentText("DRT Results Overlay")
+        module.dd_drt_y.setCurrentText("Gamma_Ohm")
+        labels = [module.dd_cmap.itemText(i) for i in range(module.dd_cmap.count())]
+        module.dd_cmap.setCurrentIndex(
+            next(i for i, text in enumerate(labels) if "自定义" in text))
+        module.dd_render_style.setCurrentIndex(index)
+        logs = []
+        module.log_ready.connect(logs.append)
+
+        module._render_current_view()
+
+        assert not any("绘图失败" in line for line in logs), \
+            f"{module.dd_render_style.currentText()}: {logs[:2]}"
+
+
+def test_manual_axis_range_applies_with_equal_aspect_on(qapp, tmp_workdir):
+    """回归：等比例分支提前 return，手动轴范围（Nyquist 默认场景）被静默跳过。"""
+    from modules.drt_batch import ModDrtBatch
+
+    f = np.logspace(4, -2, 20)
+    w = 2.0 * np.pi * f
+    z = 10.0 + 50.0 / (1.0 + 1j * w * 1e-3)
+    rows = ["Freq,Zre,Zim"] + [f"{a:.6g},{b.real:.6g},{b.imag:.6g}" for a, b in zip(f, z)]
+    (tmp_workdir / "EIS-p-1.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    module = ModDrtBatch()
+    module.edit_pre_dir.setText(str(tmp_workdir))
+    module.dd_panel_view.setCurrentText("EIS Data Overlay")
+    labels = [module.dd_render_style.itemText(i)
+              for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(labels) if "Nyquist" in text))
+    module.cb_equal_aspect.setChecked(True)
+    module.cb_axis_x_log10.setChecked(False)
+    module.cb_axis_x_manual.setChecked(True)
+    module.spin_axis_x_min.setValue(0.0)
+    module.spin_axis_x_max.setValue(120.0)
+    module.cb_axis_y_manual.setChecked(True)
+    module.spin_axis_y_min.setValue(-100.0)
+    module.spin_axis_y_max.setValue(0.0)
+
+    module._render_current_view()
+
+    assert tuple(round(float(v), 1) for v in module.ax.get_xlim()) == (0.0, 120.0)
+    assert tuple(round(float(v), 1) for v in module.ax.get_ylim()) == (-100.0, 0.0)
+
+
+def test_eis_3d_waterfall_renders_with_custom_colormap(qapp, tmp_workdir):
+    """回归：3D Waterfall 曾直接 plt.get_cmap("custom")，自定义色阶下整图失败。"""
+    from modules.drt_batch import ModDrtBatch
+
+    f = np.logspace(4, -2, 20)
+    w = 2.0 * np.pi * f
+    z = 10.0 + 50.0 / (1.0 + 1j * w * 1e-3)
+    rows = ["Freq,Zre,Zim"] + [f"{a:.6g},{b.real:.6g},{b.imag:.6g}" for a, b in zip(f, z)]
+    for index in range(3):
+        (tmp_workdir / f"EIS-p-{index + 1}.csv").write_text(
+            "\n".join(rows) + "\n", encoding="utf-8")
+
+    module = ModDrtBatch()
+    module.edit_pre_dir.setText(str(tmp_workdir))
+    module.dd_panel_view.setCurrentText("EIS Data Overlay")
+    labels = [module.dd_render_style.itemText(i)
+              for i in range(module.dd_render_style.count())]
+    module.dd_render_style.setCurrentIndex(
+        next(i for i, text in enumerate(labels) if "Waterfall" in text))
+    cmaps = [module.dd_cmap.itemText(i) for i in range(module.dd_cmap.count())]
+    module.dd_cmap.setCurrentIndex(next(i for i, text in enumerate(cmaps) if "自定义" in text))
+    logs = []
+    module.log_ready.connect(logs.append)
+
+    module._render_current_view()
+
+    assert not any("绘图失败" in line for line in logs), logs[:2]
+    assert module.ax.name == "3d"

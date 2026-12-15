@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, replace
 
@@ -149,6 +150,14 @@ class DRTConfig:
         def problem(field_name, message):
             problems.append(f"{_KEY_BY_FIELD[field_name]}: {message}")
 
+        # 有限性先行：NaN 参与的比较一律为 False，后面所有区间/大小检查都会放行。
+        for field_name in ("tau_ext", "sparsity_alpha", "rbf_val", "lam_manual",
+                           "tau_diff", "ard_tol", "huber_k", "area_cm2",
+                           "f_min", "f_max"):
+            value = float(getattr(self, field_name))
+            if not math.isfinite(value):
+                problem(field_name, f"必须是有限数值，当前 {value!r}")
+
         if self.mode not in _MODES:
             problem("mode", f"未知模式 {self.mode!r}，可选 {_MODES}")
         if self.framework not in _FRAMEWORKS:
@@ -207,7 +216,7 @@ class DRTConfig:
             taus = tuple(self.peak_tau_positions or ())
             if not taus:
                 problem("peak_tau_positions", "已启用分峰追踪但没有给出峰位时间常数")
-            elif any(float(t) <= 0 for t in taus):
+            elif any((not math.isfinite(float(t))) or float(t) <= 0 for t in taus):
                 problem("peak_tau_positions", f"峰位时间常数必须为正数，当前 {taus}")
 
         return problems
@@ -221,6 +230,10 @@ class DRTConfig:
 
     def replace(self, **changes) -> "DRTConfig":
         return replace(self, **changes)
+
+    def to_dict(self) -> dict:
+        """模型字段字典（供配置差异比较、会话记录等只读用途）。"""
+        return {name: getattr(self, name) for name, _key, _kind in _FIELDS}
 
     # ------------------------------------------------------------ 序列化
     def to_text(self) -> str:
@@ -244,7 +257,7 @@ class DRTConfig:
             f"Peak_Deconv_Enabled = {_format_value(self.peak_deconv_enabled)}",
             f"Num_Peaks = {len(self.peak_tau_positions or ())}",
             "Peak_Tau_Positions = "
-            + ", ".join(f"{float(t):g}" for t in (self.peak_tau_positions or ())),
+            + ", ".join(repr(float(t)) for t in (self.peak_tau_positions or ())),
         ]
         return "\n".join(lines) + "\n"
 
@@ -306,9 +319,11 @@ def _format_value(value) -> str:
     if isinstance(value, bool):
         return "True" if value else "False"
     if isinstance(value, float):
-        return f"{value:g}"
+        # repr 给出最短可往返表示：早先用 :g（6 位有效数字），
+        # f_max=123456.7 写读一遍就变成 123457.0，模板不能精确复现配置
+        return repr(float(value))
     if isinstance(value, tuple):
-        return ", ".join(f"{float(v):g}" for v in value)
+        return ", ".join(repr(float(v)) for v in value)
     return str(value)
 
 

@@ -13,7 +13,6 @@ from PyQt6.QtGui import QColor
 from PyQt6.QtCore import pyqtSignal, QThread
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-import matplotlib.pyplot as plt
 
 from core.config import SCHEMA_VERSION, ConfigError, DRTConfig
 from core.io import read_eis
@@ -62,10 +61,15 @@ def parse_sort_key(filename: str):
         
     return (2, 2, 999999, fname)
 
-def get_valid_input_eis_files(dir_path: str) -> list:
-    """提取预处理目录中的有效 EIS 输入谱图文件"""
+def get_valid_input_eis_files(dir_path: str, prefix: str = "") -> list:
+    """提取预处理目录中的有效 EIS 输入谱图文件。
+
+    `prefix`：预处理时若填了前缀，产物名是 `前缀-EIS-p-1.csv`，
+    不带前缀扫描规则就再也找不到它们（界面"前缀"功能因此等于不可用）。
+    """
     if not os.path.exists(dir_path):
         return []
+    head = (prefix.strip().lower() + "-") if prefix.strip() else ""
     valid = []
     for f in os.listdir(dir_path):
         f_lower = f.lower()
@@ -75,7 +79,8 @@ def get_valid_input_eis_files(dir_path: str) -> list:
             continue
         if f_lower.startswith('gcd'):
             continue
-        if f_lower.startswith('eis'):
+        stem = f_lower[len(head):] if head and f_lower.startswith(head) else f_lower
+        if stem.startswith('eis'):
             valid.append(os.path.join(dir_path, f))
     valid.sort(key=parse_sort_key)
     return valid
@@ -274,8 +279,9 @@ class BatchDRTWorker(QThread):
                     continue
 
             summary_path = os.path.join(self.out_dir, "Batch_DRT_Summary_Report.xlsx")
+            completed_names = [row.get("Filename", "") for row in summary_records]
             summary_records = merge_rows(resumed_rows, summary_records)
-            skipped = merge_skipped(resumed_skipped, skipped)
+            skipped = merge_skipped(resumed_skipped, skipped, completed=completed_names)
             written = write_summary_workbook(summary_records, skipped, summary_path)
             if not written:
                 summary_path = ""
@@ -287,7 +293,7 @@ class BatchDRTWorker(QThread):
             # 项目清单：让这个目录可验证、可重跑、可对比
             write_manifest(
                 self.out_dir, self.config, self.files, summary_path=summary_path,
-                ok_count=success_count, skipped=skipped,
+                ok_count=len(summary_records), skipped=skipped,
                 curve_paths=[os.path.join(self.out_dir, name) for name in
                              sorted(os.listdir(self.out_dir))
                              if name.endswith("_DRT.csv") or name.endswith(".csv")],
@@ -1706,6 +1712,20 @@ class ModDrtBatch(QWidget):
         equal_aspect = bool(getattr(self, "cb_equal_aspect", None) is not None
                             and self.cb_equal_aspect.isChecked() and not offset_on)
 
+        # 手动坐标范围必须在"等比例"提前 return **之前**应用：
+        # 等比例默认勾选，早先它先 return，手动轴范围就被静默跳过（Nyquist 上完全失效）。
+        if not is_3d:
+            # 手动坐标范围（style/axes.py）：对数轴按 log10 输入换算成数据值。
+            # 电压折叠轴的纵轴单位是"位置"，所以这时不套用手动 Y 范围（只套用 X）。
+            limits = self._axis_limits()
+            voltage_mode = bool(getattr(self, "cb_axis_voltage", None) is not None
+                                and self.cb_axis_voltage.isChecked())
+            if limits is not None and voltage_mode:
+                limits = AxisLimits(x_min=limits.x_min, x_max=limits.x_max,
+                                    log10_x=limits.log10_x)
+            apply_axis_limits(ax, limits)
+            self._refresh_axis_button()
+
         if not is_3d and equal_aspect and ax.get_xscale() == "linear" \
                 and ax.get_yscale() == "linear":
             # 关键：等比例让 1 Ω 在横纵方向一样长，Nyquist 弧才不会被竖向拉长。
@@ -1720,18 +1740,6 @@ class ModDrtBatch(QWidget):
                 ax.set_box_aspect(h_val / w_val)
 
         # 字体 / 刻度粗细 / 边框粗细已在函数开头应用（见上方注释）
-        if not is_3d:
-            # 手动坐标范围（style/axes.py）：对数轴按 log10 输入换算成数据值。
-            # 电压折叠轴的纵轴单位是"位置"，所以这时不套用手动 Y 范围（只套用 X）。
-            limits = self._axis_limits()
-            voltage_mode = bool(getattr(self, "cb_axis_voltage", None) is not None
-                                and self.cb_axis_voltage.isChecked())
-            if limits is not None and voltage_mode:
-                limits = AxisLimits(x_min=limits.x_min, x_max=limits.x_max,
-                                    log10_x=limits.log10_x)
-            apply_axis_limits(ax, limits)
-            self._refresh_axis_button()
-
     def _browse_dir(self, line_edit):
         folder = QFileDialog.getExistingDirectory(self, "Select Directory", os.getcwd())
         if folder: line_edit.setText(folder)
@@ -1815,6 +1823,7 @@ class ModDrtBatch(QWidget):
         delimiter = ',' if ext == '.csv' else '\t'
         
         success_count = 0
+        written_files = []
         for fp in self.raw_files:
             try:
                 # 统一读取层：分隔符/编码/表头映射/Z'' 符号一次性归一，再写标准三列
@@ -1823,12 +1832,17 @@ class ModDrtBatch(QWidget):
                 if data.shape[0] > 0 and data.shape[1] >= 3:
                     base_name = os.path.splitext(os.path.basename(fp))[0]
                     new_name = f"{prefix}-{base_name}{ext}" if prefix else f"{base_name}{ext}"
-                    np.savetxt(os.path.join(out_dir, new_name), data, delimiter=delimiter, fmt='%.8e')
+                    target = os.path.join(out_dir, new_name)
+                    np.savetxt(target, data, delimiter=delimiter, fmt='%.8e')
+                    written_files.append(target)
                     success_count += 1
             except Exception as e:
                 self.log_ready.emit(f"⚠️ 预处理跳过文件 {os.path.basename(fp)}: {str(e)}")
                 continue
-                
+
+        # 记下本次预处理产物：批处理优先用这份"用户本次选中的文件"，
+        # 而不是无条件扫描整个目录（旧运行的文件会混进来，新选的文件反而被忽略）
+        self._preprocessed_files = written_files
         self.log_ready.emit(f"✅ Preprocessing complete: {success_count}/{len(self.raw_files)} files saved.")
 
     def _preview_eis(self):
@@ -1912,7 +1926,7 @@ class ModDrtBatch(QWidget):
 
         if current_mode == "EIS Data Overlay":
             pre_dir = self.edit_pre_dir.text()
-            files = get_valid_input_eis_files(pre_dir)
+            files = get_valid_input_eis_files(pre_dir, prefix=self.edit_pre_prefix.text())
             if not files:
                 self.ax = self.fig.add_subplot(111)
                 self._apply_scientific_grid(self.ax, "EIS Data Preview", "Z' ($\\Omega$)", "-Z'' ($\\Omega$)")
@@ -1931,7 +1945,8 @@ class ModDrtBatch(QWidget):
                 self.fig.subplots_adjust(left=0.14, right=0.86, top=0.92, bottom=0.14)
                 self.ax = self.fig.add_subplot(111)
                 sequence_palette = sequence_colors(max(1, total_lines), cmap_key,
-                                          colors=self._custom_colors_arg())
+                                          colors=self._custom_colors_arg(),
+                                          reverse=self._cmap_reverse())
                 offset_step = self._y_offset_step()
                 drawn = 0
                 for idx, v in enumerate(curves):
@@ -1977,7 +1992,9 @@ class ModDrtBatch(QWidget):
                 bar = self._create_colorbar(sm, extend="neither",
                                             label="Sequence / Time index")
                 # 只有不做纵向上移时才是真正的 Nyquist，等比例才有意义
-                if offset_step <= 0:
+                equal_checked = bool(getattr(self, "cb_equal_aspect", None) is not None
+                                     and self.cb_equal_aspect.isChecked())
+                if offset_step <= 0 and equal_checked:
                     self.ax.set_aspect('equal', adjustable='box')   # 等比例但不改数据范围
                 self.ax.margins(0.05)
                 self._apply_scientific_grid(
@@ -1989,9 +2006,13 @@ class ModDrtBatch(QWidget):
             if "3D Waterfall Point-Line" in style and total_lines >= 3:
                 self.fig.subplots_adjust(left=0.05, right=0.95, top=0.95, bottom=0.05)
                 self.ax = self.fig.add_subplot(111, projection='3d')
+                # 统一走 sequence_colors：直接 plt.get_cmap("custom") 会抛 ValueError
+                waterfall_palette = sequence_colors(max(1, total_lines), cmap_key,
+                                                    colors=self._custom_colors_arg(),
+                                                    reverse=self._cmap_reverse())
 
                 for idx, v in enumerate(curves):
-                    line_color = plt.get_cmap(cmap_key)(idx / max(1, total_lines - 1))
+                    line_color = waterfall_palette[min(idx, len(waterfall_palette) - 1)]
                     x_data = v[x_idx]
                     y_data = np.full_like(x_data, idx, dtype=float)
                     z_data = v[y_idx]
@@ -2037,19 +2058,31 @@ class ModDrtBatch(QWidget):
             x_col = self.dd_drt_x.currentText()
             y_col = self.dd_drt_y.currentText()
 
-            all_data = []
-            skipped_curves = []
-            for fpath in files:
-                name = os.path.basename(fpath)
-                try:
-                    df = pd.read_csv(fpath)
-                except Exception as exc:
-                    skipped_curves.append(f"{name} (读取失败: {exc})")
-                    continue
-                if x_col not in df.columns or y_col not in df.columns:
-                    skipped_curves.append(f"{name} (缺少列 {x_col} / {y_col})")
-                    continue
-                all_data.append((df[x_col].values, df[y_col].values))
+            # 每次调整色标/字号/坐标范围都会重新触发本函数 —— 早先每次都把目录里所有 CSV
+            # 重新读一遍。按 (文件列表, mtime, 列名) 缓存解析结果，控件抖动时不再重复读盘。
+            try:
+                cache_key = (tuple(files), tuple(os.path.getmtime(f) for f in files), x_col, y_col)
+            except OSError:
+                cache_key = None
+            cached = getattr(self, "_drt_preview_cache", None)
+            if cache_key is not None and cached is not None and cached[0] == cache_key:
+                all_data, skipped_curves = cached[1]
+            else:
+                all_data = []
+                skipped_curves = []
+                for fpath in files:
+                    name = os.path.basename(fpath)
+                    try:
+                        df = pd.read_csv(fpath)
+                    except Exception as exc:
+                        skipped_curves.append(f"{name} (读取失败: {exc})")
+                        continue
+                    if x_col not in df.columns or y_col not in df.columns:
+                        skipped_curves.append(f"{name} (缺少列 {x_col} / {y_col})")
+                        continue
+                    all_data.append((df[x_col].values, df[y_col].values))
+                if cache_key is not None:
+                    self._drt_preview_cache = (cache_key, (all_data, skipped_curves))
 
             if skipped_curves:
                 shown = "; ".join(skipped_curves[:5])
@@ -2067,8 +2100,11 @@ class ModDrtBatch(QWidget):
 
             if "Plane Curve" in style:
                 self.fig.subplots_adjust(left=0.15, right=0.95, top=0.92, bottom=0.15)
+                plane_palette = sequence_colors(max(1, valid_files_count), cmap_key,
+                                                colors=self._custom_colors_arg(),
+                                                reverse=self._cmap_reverse())
                 for idx, (xv, yv) in enumerate(all_data):
-                    line_color = plt.get_cmap(cmap_key)(idx / max(1, valid_files_count - 1))
+                    line_color = plane_palette[min(idx, len(plane_palette) - 1)]
                     self.ax.plot(xv, yv, '-', color=line_color, linewidth=1.5, alpha=0.8)
                 
                 if x_col in ["Tau_s", "Freq_Hz"]:
@@ -2155,12 +2191,14 @@ class ModDrtBatch(QWidget):
 
                 max_peak = np.max([np.max(yv) for _, yv in all_data]) if len(all_data) > 0 else 1.0
                 vertical_spacing = max_peak * 0.12
+                ridge_cmap = build_cmap(cmap_key, colors=self._custom_colors_arg(),
+                                        reverse=self._cmap_reverse())
 
                 for idx in range(valid_files_count - 1, -1, -1):
                     xv, yv = all_data[idx]
                     y_base = idx * vertical_spacing
                     y_wave = yv + y_base
-                    line_color = plt.get_cmap(cmap_key)(idx / max(1, valid_files_count - 1))
+                    line_color = ridge_cmap(idx / max(1, valid_files_count - 1))
 
                     self.ax.fill_between(xv, y_base, y_wave, facecolor=line_color, edgecolor='whitesmoke', linewidth=0.3, alpha=0.85, zorder=idx)
                     self.ax.plot(xv, y_wave, color='black', linewidth=0.8, alpha=0.9, zorder=idx + 0.5)
@@ -2173,7 +2211,7 @@ class ModDrtBatch(QWidget):
 
                     mappable = ScalarMappable(
                         norm=Normalize(vmin=0, vmax=valid_files_count - 1),
-                        cmap=plt.get_cmap(cmap_key))
+                        cmap=ridge_cmap)
                     mappable.set_array([])
                     self._create_colorbar(mappable, extend="neither",
                                           label="Step index (p → n)")
@@ -2287,47 +2325,64 @@ class ModDrtBatch(QWidget):
             self.log_ready.emit(f"📂 {line}")
 
     def _cancel_batch(self):
-        if getattr(self, "batch_worker", None) is not None:
-            self.batch_worker.cancel()
-            self.log_ready.emit("⏹ 已请求取消，正在收尾（已完成的谱仍会写入汇总表）...")
+        worker = getattr(self, "batch_worker", None) or getattr(self, "worker", None)
+        if worker is None:
+            return
+        worker.cancel()
+        self.log_ready.emit("⏹ 已请求取消，正在收尾（已完成的谱仍会写入汇总表）...")
 
     def _handle_batch_drt(self):
         pre_dir = self.edit_pre_dir.text()
-        target_files = get_valid_input_eis_files(pre_dir)
+        selected = getattr(self, "_preprocessed_files", None)
+        if selected and all(os.path.isfile(path) for path in selected):
+            target_files = list(selected)
+        else:
+            target_files = get_valid_input_eis_files(pre_dir, prefix=self.edit_pre_prefix.text())
         
         if not target_files:
             QMessageBox.warning(self, "Warning", f"No valid EIS files (starting with 'EIS') found in {pre_dir}")
             return
-            
-        self.btn_run_drt.setEnabled(False)
-        self.btn_cancel_drt.setEnabled(True)
+
         out_dir = self.edit_drt_dir.text()
         prefix = self.edit_drt_prefix.text()
-        
+
+        # 先校验再改按钮状态：早先是"先禁用 Run、再 validate"，校验失败直接 return，
+        # 结果 Run 永久禁用、Cancel 又没 worker —— 用户只能重启程序
         active_config = self.get_active_config()
         problems = active_config.validate()
         if problems:
             QMessageBox.critical(self, "Invalid Configuration",
                                  "参数校验未通过：\n• " + "\n• ".join(problems))
             return
+
+        self.btn_run_drt.setEnabled(False)
+        self.btn_cancel_drt.setEnabled(True)
         self.log_ready.emit(
             f"🚀 启动大批量自动化求解管线，识别到有效 EIS 谱图: {len(target_files)} 组"
             f"（数据源 {active_config.data_used}，L0={active_config.use_L0}，C0={active_config.use_C0}，"
             f"扩散模型={'开' if active_config.use_diff else '关'}）..."
         )
 
-        self.worker = BatchDRTWorker(target_files, out_dir, prefix, active_config,
+        try:
+            worker = BatchDRTWorker(target_files, out_dir, prefix, active_config,
                                     workers=self.spin_jobs.value(),
                                     resume=self.cb_resume.isChecked())
-        self.worker.progress.connect(lambda c, t, f: self.log_ready.emit(f"[{c}/{t}] 求解并评估置信区间: {f}"))
-        self.worker.error.connect(lambda e: self.log_ready.emit(f"Error: {e}"))
-        self.worker.work_done.connect(self._on_batch_drt_finished)
-        # 兜底：即使工作器因故没发 work_done，QThread 的结束事件也要把按钮交还给用户。
-        self.worker.finished.connect(self._ensure_batch_button_enabled)
-        self.worker.start()
+            # 取消按钮读的是 batch_worker；两处引用指向同一个对象，避免再出现"属性名对不上"
+            self.worker = self.batch_worker = worker
+            worker.progress.connect(lambda c, t, f: self.log_ready.emit(f"[{c}/{t}] 求解并评估置信区间: {f}"))
+            worker.error.connect(lambda e: self.log_ready.emit(f"Error: {e}"))
+            worker.work_done.connect(self._on_batch_drt_finished)
+            # 兜底：即使工作器因故没发 work_done，QThread 的结束事件也要把按钮交还给用户。
+            worker.finished.connect(self._ensure_batch_button_enabled)
+            worker.start()
+        except Exception as exc:                    # 启动失败必须把按钮交还
+            self.log_ready.emit(f"❌ 批处理启动失败: {type(exc).__name__}: {exc}")
+            self.btn_run_drt.setEnabled(True)
+            self.btn_cancel_drt.setEnabled(False)
 
     def _ensure_batch_button_enabled(self):
         self.btn_run_drt.setEnabled(True)
+        self.btn_cancel_drt.setEnabled(False)
 
     def _on_batch_drt_finished(self, success_count, summary_path, skipped):
         """批次结束（成功或失败）的唯一回调：无论如何都要把按钮交还给用户。"""

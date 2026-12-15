@@ -70,6 +70,8 @@ class StabilityReport:
     survival_threshold: float = DEFAULT_SURVIVAL_THRESHOLD
     shift_tolerance_decades: float = DEFAULT_SHIFT_TOLERANCE_DECADES
     cancelled: bool = False
+    # 失败运行的明细：[(λ 因子, 频段因子, 失败原因), ...]，便于定位"为什么少了 N 次"
+    failed_details: list = field(default_factory=list)
 
     def robust_peaks(self) -> list:
         return [peak for peak in self.peaks if peak.robust]
@@ -96,6 +98,9 @@ class StabilityReport:
         ))
         if self.runs_failed:
             lines.append(f"其中 {self.runs_failed} 次运行失败/数值无效，已从统计中剔除")
+        if self.failed_details:
+            first = self.failed_details[0]
+            lines.append(f"  首次失败原因（λ×{first[0]}, 频段×{first[1]}）: {first[2]}")
         return "\n".join(lines)
 
 
@@ -235,9 +240,19 @@ def assess_peak_stability(freq, z_exp, config: DRTConfig = None, *,
 
     reference = invert(freq, z_exp, config)
     lam_reference = float(reference.lam)
-    f_min, f_max = float(np.min(freq)), float(np.max(freq))
+    # 频段扰动的基准是**参考反演实际使用的有效频段**，而不是数据全频段：
+    # 用户若把 f_min/f_max 收紧过，以数据极值为基准再乘 band_factor 反而可能
+    # 把被参考解排除掉的频点重新纳入，参考解与扰动解就不在同一语义下了。
+    data_low, data_high = float(np.min(freq)), float(np.max(freq))
+    configured_low = float(getattr(config, "f_min", 0.0) or 0.0)
+    configured_high = float(getattr(config, "f_max", 0.0) or np.inf)
+    f_min = max(data_low, configured_low)
+    f_max = min(data_high, configured_high)
+    if not (f_max > f_min > 0):
+        f_min, f_max = data_low, data_high
 
     runs, dropped, stopped = [], 0, False
+    failed_details = []
     for lam_factor in lambda_factors:
         for band_factor in band_factors:
             if should_stop is not None and (
@@ -248,7 +263,10 @@ def assess_peak_stability(freq, z_exp, config: DRTConfig = None, *,
             perturbed = _perturbed_config(config, lam_reference, lam_factor, band_factor, f_min, f_max)
             try:
                 result = invert(freq, z_exp, perturbed)
-            except Exception:
+            except Exception as exc:
+                # 不再只塞一条 NaN 哑运行：把原因记下来（点数不足 / 数值失败…）
+                failed_details.append((float(lam_factor), float(band_factor),
+                                       f"{type(exc).__name__}: {exc}"))
                 runs.append((np.array([1.0, 2.0]), np.array([np.nan, np.nan])))
                 continue
             runs.append((result.tau, result.gamma))
@@ -276,4 +294,5 @@ def assess_peak_stability(freq, z_exp, config: DRTConfig = None, *,
     report.runs = len(lambda_factors) * len(band_factors)
     report.dropped_points = dropped
     report.cancelled = bool(stopped)
+    report.failed_details = failed_details
     return report

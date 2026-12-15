@@ -116,6 +116,24 @@ def build_A_matrix(omega, tau_vec, d_ln_tau, use_L, use_C, use_diff=False, tau_d
     A_im = np.hstack([A_im_base, A_im_drt])
     return A_re, A_im, A_re_base.shape[1], np.array(scales)
 
+
+def base_column_names(use_L, use_C, use_diff=False):
+    """与 `build_A_matrix` 追加基块的顺序**严格一致**的列名列表。
+
+    列按条件追加（不是固定前缀）：只有 use_L 时才有 L0、只有 use_C 时才有 C0。
+    早先调用方用 `("R_inf","L0","C0","diff")[:n]` 截前缀当列名，
+    一旦 L0 关闭而 C0/diff 打开，列名就整体错位（C0 被当成 L0、diff 被当成 C0，
+    Re Data 下还会把扩散列整列丢掉）。这里把顺序的唯一来源放在本函数里。
+    """
+    names = ["R_inf"]
+    if use_L:
+        names.append("L0")
+    if use_C:
+        names.append("C0")
+    if use_diff:
+        names.append("diff")
+    return names
+
 def calc_gcv(lam_opt, A, b, L_sq, n_base, Nd):
     lam = 10**lam_opt
     Hr = A.T @ A + lam * L_sq

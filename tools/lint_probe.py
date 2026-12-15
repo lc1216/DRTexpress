@@ -19,7 +19,7 @@ import ast
 import sys
 from pathlib import Path
 
-TARGET_DIRS = ("core", "modules")
+TARGET_DIRS = ("core", "modules", "style", "packaging")
 TARGET_FILES = ("main.py", "drtcli.py", "tools")
 SKIP_PARTS = {"__pycache__", ".git", "tests"}
 
@@ -126,12 +126,14 @@ def main() -> int:
     root = Path(args.root).resolve()
 
     total_unused = total_swallow = total_print = 0
+    syntax_errors = 0
     for path in iter_sources(root):
         source = path.read_text(encoding="utf-8", errors="replace")
         try:
             tree = ast.parse(source)
         except SyntaxError as exc:
             print(f"{path.relative_to(root)}: 语法错误 {exc}")
+            syntax_errors += 1
             continue
         rel = path.relative_to(root)
         unused = find_unused_imports(tree)
@@ -152,19 +154,28 @@ def main() -> int:
 
         if args.fix_imports and unused:
             lines = source.splitlines(keepends=True)
+            # 只删"整条只有这一个名字"的 import 语句；一行多名字/括号多行导入保守跳过
+            single_name_lines = {
+                node.lineno for node in ast.walk(tree)
+                if isinstance(node, (ast.Import, ast.ImportFrom)) and len(node.names) == 1
+            }
             for lineno, _, _ in sorted(unused, reverse=True):
+                if lineno not in single_name_lines:
+                    print(f"  -> 跳过 {rel}:{lineno}（该行 import 含多个名字或为多行导入）")
+                    continue
                 index = lineno - 1
                 line = lines[index]
                 if line.strip().startswith(("import ", "from ")):
-                    # 一行里有多个名字时只删名字，保守起见整行跳过
                     lines[index] = ""
             path.write_text("".join(lines), encoding="utf-8")
             print(f"  -> 已删除 {len(unused)} 行未使用 import：{rel}")
 
     print(
-        f"\n合计：未使用 import {total_unused}，吞异常 {total_swallow}，库内 print {total_print}"
+        f"\n合计：未使用 import {total_unused}，吞异常 {total_swallow}，库内 print {total_print}，"
+        f"语法错误 {syntax_errors}"
     )
-    return 0
+    # 发现问题必须返回非 0，才能当门禁用（早先恒返回 0，CI 里等于没跑）
+    return 1 if (total_unused or total_swallow or total_print or syntax_errors) else 0
 
 
 if __name__ == "__main__":

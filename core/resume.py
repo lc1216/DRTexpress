@@ -56,25 +56,32 @@ def load_progress(out_dir, config: DRTConfig, csv_resolver=None) -> ResumeState:
         return ResumeState(usable=False, reason="该目录还没有汇总表，按整批处理",
                            summary_path=summary_path)
 
-    # 配置快照比对：不一致就不续跑（避免把不同参数的结果混在一张表里）
+    # 配置快照比对：不一致就不续跑（避免把不同参数的结果混在一张表里）。
+    # 快照**缺失**同样拒绝：旧版本/手工拷来的汇总表没有参数记录，无法判断是否同参数，
+    # 早先这种情况直接续跑，正好允许了"混参数成一张表"。
     params_path = os.path.join(out_dir, PARAMS_FILENAME)
-    if os.path.isfile(params_path):
-        try:
-            previous = DRTConfig.from_file(params_path)
-        except Exception as exc:
-            return ResumeState(usable=False, reason=f"上次的配置快照无法读取（{exc}），按整批处理",
-                               summary_path=summary_path, config_matches=False)
-        if previous != config:
-            differences = sorted(
-                name for name in previous.to_dict()
-                if previous.to_dict()[name] != config.to_dict().get(name)
-            ) if hasattr(previous, "to_dict") else []
-            detail = f"（变化字段: {', '.join(differences[:5])}）" if differences else ""
-            return ResumeState(
-                usable=False,
-                reason=f"配置与上次不同{detail}，为避免混入不同参数的结果，按整批重跑",
-                summary_path=summary_path, config_matches=False,
-            )
+    if not os.path.isfile(params_path):
+        return ResumeState(
+            usable=False,
+            reason=f"缺少配置快照 {PARAMS_FILENAME}，无法确认与上次同参数，按整批重跑",
+            summary_path=summary_path, config_matches=False,
+        )
+    try:
+        previous = DRTConfig.from_file(params_path)
+    except Exception as exc:
+        return ResumeState(usable=False, reason=f"上次的配置快照无法读取（{exc}），按整批处理",
+                           summary_path=summary_path, config_matches=False)
+    if previous != config:
+        differences = sorted(
+            name for name, old_value in previous.to_dict().items()
+            if old_value != config.to_dict().get(name)
+        )
+        detail = f"（变化字段: {', '.join(differences[:5])}）" if differences else ""
+        return ResumeState(
+            usable=False,
+            reason=f"配置与上次不同{detail}，为避免混入不同参数的结果，按整批重跑",
+            summary_path=summary_path, config_matches=False,
+        )
 
     summary = _read_sheet(summary_path, "DRT_Summary")
     if summary is None or summary.empty:
@@ -116,16 +123,20 @@ def load_progress(out_dir, config: DRTConfig, csv_resolver=None) -> ResumeState:
                        reason=note, summary_path=summary_path)
 
 
-def merge_skipped(resumed_skipped, fresh_skipped) -> list:
+def merge_skipped(resumed_skipped, fresh_skipped, completed=None) -> list:
     """合并跳过清单：同一文件名只保留一条（以**最新**的原因为准）。
 
     为什么不是简单叠加：续跑会**重试**上次跳过的文件（用户可能已经把它修好了），
     如果它这次又失败，简单叠加就会在同一张 Skipped 页里出现两行同名记录。
+
+    `completed`：本次**成功**的文件名集合。上次失败、本次成功的文件必须从 Skipped 里
+    消失 —— 否则同一个文件会同时出现在 DRT_Summary 与 Skipped 两张表里。
     """
+    done = {str(name).strip() for name in (completed or []) if str(name).strip()}
     merged = {}
     for name, reason in list(resumed_skipped or []):
         key = str(name).strip()
-        if key:
+        if key and key not in done:
             merged[key] = (key, reason)
     for name, reason in list(fresh_skipped or []):
         key = str(name).strip()

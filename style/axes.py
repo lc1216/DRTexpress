@@ -13,13 +13,13 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import numpy as np
 
-from style.labels import validate_mathtext
-
+_LOGGER = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class AxisLimits:
@@ -94,8 +94,8 @@ def apply_axis_limits(ax, limits: Optional[AxisLimits]) -> bool:
     if pair_x is not None:
         try:
             ax.set_xlim(*pair_x)
-        except Exception:
-            pass
+        except Exception as exc:        # noqa: BLE001 - 对数轴收到非正值时 matplotlib 会拒绝
+            _LOGGER.debug("set_xlim(%s) 失败（忽略）：%s", pair_x, exc)
         # matplotlib 对"对数轴给非正值"只警告并忽略 —— 所以以**实际结果**为准
         changed = changed or bool(np.allclose(ax.get_xlim(), pair_x, rtol=1e-9, atol=0.0))
 
@@ -103,8 +103,8 @@ def apply_axis_limits(ax, limits: Optional[AxisLimits]) -> bool:
     if pair_y is not None:
         try:
             ax.set_ylim(*pair_y)
-        except Exception:
-            pass
+        except Exception as exc:        # noqa: BLE001 - 同上
+            _LOGGER.debug("set_ylim(%s) 失败（忽略）：%s", pair_y, exc)
         changed = changed or bool(np.allclose(ax.get_ylim(), pair_y, rtol=1e-9, atol=0.0))
 
     return changed
@@ -247,9 +247,8 @@ def apply_text_and_frame(ax, style: Optional[TextStyle]) -> bool:
             (ax.yaxis, style.show_y_label, style.y_label_text,
              style.y_label_size, style.y_label_family, style.y_label_bold)):
         if text is not None:
-            ok, _message = validate_mathtext(text)
-            # 不成对时退化为纯文本 —— 宁可显示难看，也不让整张图渲染失败
-            axis.label.set_text(text if ok or not text else text)
+            # 不成对的 $ 由 matplotlib 按字面渲染（实测不会崩），不再做无效分支
+            axis.label.set_text(text)
         axis.label.set_visible(bool(visible))
         if visible:
             axis.label.set_fontsize(max(1.0, float(own_size if own_size else size)))

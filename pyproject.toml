@@ -15,6 +15,7 @@ dependencies = [
     "scipy>=1.10",
     "scikit-learn>=1.2",
     "qpsolvers>=4.0",
+    "osqp>=0.6.2",
     "pandas>=2.0",
     "matplotlib>=3.7",
     "openpyxl>=3.1",
@@ -54,7 +55,7 @@ ignore = ["F401"]          # 未使用的 import 已在 tools/lint_probe.py 里�
 # 装了 coverage/pytest-cov 之后：`pytest --cov=core --cov=modules`
 # 未安装时用 stdlib 版：`python tools/coverage_probe.py`
 [tool.coverage.run]
-source = ["core", "modules"]
+source = ["core", "modules", "style"]
 omit = ["*/__pycache__/*"]
 
 [tool.coverage.report]
