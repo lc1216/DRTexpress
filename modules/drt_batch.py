@@ -5,8 +5,8 @@ from PyQt6.QtWidgets import (QWidget, QCheckBox, QSpinBox, QRadioButton, QVBoxLa
                              QLabel, QFileDialog, QMessageBox, QGroupBox, 
                              QComboBox, QLineEdit, QDoubleSpinBox, QGridLayout, QDialog, QDialogButtonBox,
                              QColorDialog)
-from PyQt6.QtGui import QColor
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPixmap
+from PyQt6.QtCore import QSize, pyqtSignal
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
@@ -17,8 +17,9 @@ import logging
 _LOGGER = logging.getLogger(__name__)
 from style.export import (DEFAULT_DPI, EXPORT_FORMATS, MAX_DPI, MIN_DPI,
                         describe as describe_export, export_figure)
-from style.colors import (DEFAULT_CUSTOM_COLORS, YUAN_SERIES_TITLE, is_custom_cmap,
-                          is_yuan_colormap, COLORMAP_CHOICES, format_color,
+from style.colors import (DEFAULT_CUSTOM_COLORS, YUAN_CHOICE_KEY, YUAN_PALETTES,
+                          YUAN_SERIES_TITLE, is_custom_cmap, is_yuan_colormap,
+                          yuan_colormap_name, COLORMAP_CHOICES, format_color,
                           parse_color)
 from style.axes import available_font_families
 from style.curves import CURVE_STYLES, MARKER_CHOICES
@@ -220,17 +221,15 @@ class ModDrtBatch(BatchViewMixin, QWidget):
         
         self.dd_cmap = QComboBox()
         # 色阶目录集中在 style/colors.py（原来写死在这里）
-        yuan_header_added = False
         for label, key in COLORMAP_CHOICES:
-            if is_yuan_colormap(key) and not yuan_header_added:
-                # 鸢系列分组标题（不可选）：16 张代号鸢角色配色卡列在它下面
-                yuan_header_added = True
-                self.dd_cmap.addItem(f"──── {YUAN_SERIES_TITLE} ────", None)
-                header_item = self.dd_cmap.model().item(self.dd_cmap.count() - 1)
-                if header_item is not None:
-                    header_item.setEnabled(False)
             self.dd_cmap.addItem(label, key)
-        self.dd_cmap.currentIndexChanged.connect(self._schedule_render)
+        # 鸢系列：下拉里只有一个入口；点击它弹出 16 张配色卡的选择窗
+        self._yuan_key = YUAN_PALETTES[0][0]
+        self._yuan_dialog_choice = None
+        self._cmap_previous_index = None
+        self._last_cmap_index = self.dd_cmap.currentIndex()
+        self.dd_cmap.currentIndexChanged.connect(self._on_cmap_index_changed)
+        self.dd_cmap.activated.connect(self._on_cmap_activated)
         
         self._build_plot_settings_dialog()
 
@@ -736,6 +735,7 @@ class ModDrtBatch(BatchViewMixin, QWidget):
         # 注意：Close 必须在**另一行**（第 7 行）。之前它和网格开关同在 (6,0,1,4)，
         # 按钮叠在勾选框上，导致"显示虚线网格"根本点不到。
         plot_grid.addWidget(plot_buttons, 7, 0, 1, 4)
+        self._build_yuan_palette_dialog()
 
     def _update_render_style_options(self, view_text):
         self.dd_render_style.blockSignals(True)
@@ -792,6 +792,121 @@ class ModDrtBatch(BatchViewMixin, QWidget):
     def _open_plot_settings(self):
         self._refresh_plot_settings_button()
         self._plot_settings_dialog.exec()
+
+    # ------------------------------------------------ 鸢系列配色选择
+    def _on_cmap_index_changed(self, index):
+        """Colormap 变更：记录进入鸢系列前的色阶（取消时回退），并触发防抖渲染。"""
+        previous = getattr(self, "_last_cmap_index", None)
+        data = self.dd_cmap.itemData(index)
+        previous_data = (self.dd_cmap.itemData(previous)
+                         if previous is not None else None)
+        if data == YUAN_CHOICE_KEY:
+            if previous_data != YUAN_CHOICE_KEY:
+                self._cmap_previous_index = previous
+        else:
+            self._cmap_previous_index = None
+        self._last_cmap_index = index
+        self._schedule_render()
+
+    def _on_cmap_activated(self, index):
+        """用户在下拉里点"鸢系列"时弹出配色选择窗，而不是直接展开/直接上色。"""
+        if self.dd_cmap.itemData(index) != YUAN_CHOICE_KEY:
+            return
+        self._yuan_dialog_choice = None
+        self._open_yuan_palette_dialog()
+        if self._yuan_dialog_choice is None:
+            # 没选配色就关窗：回到点击鸢系列之前的色阶
+            previous = getattr(self, "_cmap_previous_index", None)
+            if previous is not None and previous != index:
+                self.dd_cmap.blockSignals(True)
+                self.dd_cmap.setCurrentIndex(previous)
+                self.dd_cmap.blockSignals(False)
+                self._last_cmap_index = previous
+                self._cmap_previous_index = None
+                self._schedule_render()
+
+    def _build_yuan_palette_dialog(self):
+        """鸢系列配色选择窗：16 张配色卡各有一个色带预览按钮，点击即应用。"""
+        self._yuan_palette_dialog = QDialog(self)
+        self._yuan_palette_dialog.setWindowTitle("鸢系列配色")
+        lay = QVBoxLayout(self._yuan_palette_dialog)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+        lay.addWidget(QLabel("选择《代号鸢》角色配色（点击色带即应用到当前图）："))
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        self._yuan_buttons = {}
+        for index, (key, name, colors) in enumerate(YUAN_PALETTES):
+            button = QPushButton(name)
+            button.setIcon(self._make_palette_icon(colors))
+            button.setIconSize(QSize(84, 18))
+            button.setToolTip(f"{YUAN_SERIES_TITLE} · {name}（{len(colors)} 色）")
+            button.clicked.connect(lambda _=False, k=key: self._choose_yuan_palette(k))
+            grid.addWidget(button, index // 4, index % 4)
+            self._yuan_buttons[key] = button
+        lay.addLayout(grid)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self._yuan_palette_dialog.reject)
+        buttons.clicked.connect(lambda _: self._yuan_palette_dialog.accept())
+        lay.addWidget(buttons)
+        self._refresh_yuan_palette_buttons()
+
+    @staticmethod
+    def _make_palette_icon(colors, width=84, height=18):
+        """把配色卡画成水平色带（QIcon），用于选择窗里的预览。"""
+        pixmap = QPixmap(width, height)
+        pixmap.fill(QColor("#FFFFFF"))
+        painter = QPainter(pixmap)
+        gradient = QLinearGradient(0, 0, width, 0)
+        last = max(1, len(colors) - 1)
+        for position, hex_color in enumerate(colors):
+            gradient.setColorAt(position / last, QColor(hex_color))
+        painter.fillRect(0, 0, width, height, gradient)
+        painter.end()
+        return QIcon(pixmap)
+
+    def _refresh_yuan_palette_buttons(self):
+        current = getattr(self, "_yuan_key", None)
+        for key, button in getattr(self, "_yuan_buttons", {}).items():
+            name = yuan_colormap_name(key) or key
+            button.setText(f"✓ {name}" if key == current else name)
+
+    def _refresh_yuan_item_label(self):
+        """把下拉里的"鸢系列"入口文字更新为当前选中的配色。"""
+        index = self.dd_cmap.findData(YUAN_CHOICE_KEY)
+        if index < 0:
+            return
+        name = yuan_colormap_name(self._yuan_key) or YUAN_SERIES_TITLE
+        colors = next((cols for key, _name, cols in YUAN_PALETTES
+                       if key == self._yuan_key), ())
+        label = f"鸢系列 · {name}"
+        if colors and "色）" not in name:
+            label += f"（{len(colors)} 色）"
+        self.dd_cmap.setItemText(index, label)
+
+    def _open_yuan_palette_dialog(self):
+        """弹出鸢系列配色选择窗（模态）。"""
+        self._refresh_yuan_palette_buttons()
+        self._yuan_palette_dialog.exec()
+
+    def _choose_yuan_palette(self, key):
+        """选定一张鸢系列配色卡：立即生效、更新入口文字并重绘。"""
+        if not is_yuan_colormap(key):
+            return
+        self._yuan_dialog_choice = key
+        self._yuan_key = key
+        yuan_index = self.dd_cmap.findData(YUAN_CHOICE_KEY)
+        if yuan_index >= 0:
+            self.dd_cmap.blockSignals(True)
+            self.dd_cmap.setCurrentIndex(yuan_index)
+            self.dd_cmap.blockSignals(False)
+            self._last_cmap_index = yuan_index
+        self._cmap_previous_index = None
+        self._refresh_yuan_item_label()
+        self._refresh_yuan_palette_buttons()
+        if hasattr(self, "_yuan_palette_dialog"):
+            self._yuan_palette_dialog.accept()
+        self._render_current_view()
 
     # ------------------------------------------------ 绘图/视图设置持久化
     _VIEW_CHECKBOXES = (
@@ -859,6 +974,7 @@ class ModDrtBatch(BatchViewMixin, QWidget):
         values["custom_colors"] = [str(color) for color in
                                    getattr(self, "_custom_colors", [])]
         values["cbar_tick_color"] = str(getattr(self, "_cbar_tick_color", ""))
+        values["yuan_palette"] = str(getattr(self, "_yuan_key", YUAN_PALETTES[0][0]))
         return values
 
     def apply_view_settings(self, values) -> int:
@@ -961,6 +1077,17 @@ class ModDrtBatch(BatchViewMixin, QWidget):
             if hasattr(self, "btn_cbar_tick_color"):
                 self.btn_cbar_tick_color.setText(self._cbar_tick_color or "默认黑")
             applied += 1
+
+        # 鸢系列：下拉项只存"yuan"，具体配色单独保存（旧设置没有该键时保留当前配色）
+        yuan_palette = values.get("yuan_palette")
+        if isinstance(yuan_palette, str) and is_yuan_colormap(yuan_palette):
+            self._yuan_key = yuan_palette
+            applied += 1
+        self._last_cmap_index = self.dd_cmap.currentIndex()
+        self._cmap_previous_index = None
+        if self.dd_cmap.currentData() == YUAN_CHOICE_KEY:
+            self._refresh_yuan_item_label()
+        self._refresh_yuan_palette_buttons()
 
         self._refresh_custom_color_buttons()
         self._render_current_view()

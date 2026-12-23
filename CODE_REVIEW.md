@@ -5038,32 +5038,42 @@ X-Y-Frame+标签）全部挤在一个方法里。现在拆为：
 在 Plot Settings 的 Colormap 中增加"鸢系列"，可选用户提供的 16 张《代号鸢》角色配色卡，
 用于给 DRT 或 EIS 的任何着色视图上色。
 
-## 77.2 实现
+## 77.2 实现（点击弹出配色选择窗）
 
 * `style/colors.py`：
-  - 新增 `YUAN_PALETTES`（key、中文名、从左到右的 HEX 列表）：16 张配色卡一一对应，
-    张辽有"三色 / 五色"两版，其余为 3 色、5 色或 16 色；
-  - 颜色取值来源：16 色卡取图片下方印刷的 R/G/B，3~5 色卡取图片标注的 HEX；
-  - `YUAN_COLORMAP_CHOICES` 生成下拉标签（`鸢·郭女王（16 色）` 等），
-    并把它们并入 `COLORMAP_CHOICES`（放在内置色阶之后、自定义渐变之前）；
+  - `YUAN_PALETTES`（key、中文名、从左到右的 HEX 列表）：16 张配色卡一一对应，
+    张辽有"三色 / 五色"两版，其余为 3 色、5 色或 16 色；颜色来源为图片印刷的
+    R/G/B（16 色卡）或 HEX（3~5 色卡）；
+  - `YUAN_CHOICE_KEY = "yuan"`、`YUAN_CHOICE_LABEL`：Colormap 下拉里**只放一个**
+    "鸢系列（代号鸢角色配色）…"入口（不直接展开 16 张卡）；
   - `is_yuan_colormap / yuan_colormap_name / build_yuan_colormap`；
-  - `build_cmap` 对 `yuan_*` 键按配色卡顺序构造 `LinearSegmentedColormap`，
-    反转（reverse）与 under/over 越界颜色的处理与内置色阶一致。
-* `modules/drt_batch.py`：组装 Colormap 下拉时，在第一条鸢系列之前插入不可选的
-  分组标题 `──── 鸢系列（代号鸢角色配色） ────`；原有内置色阶、自定义渐变的位置与行为不变。
-* 因为所有渲染分支（EIS Nyquist/3D 瀑布/平面曲线、DRT Plane Curve/2D Map/Ridge/3D Relief）
-  都通过 `build_cmap` / `sequence_colors` 取色阶，所以新配色自动适用于全部视图；
-  视图设置持久化（`dd_cmap` 的 data key）也无需额外改动。
+  - `build_cmap` 对 `yuan_*` 键按配色卡顺序构造 `LinearSegmentedColormap`（反转、
+    under/over 与内置色阶一致）；防御性地把组合项 `"yuan"` 解析为第一张配色卡。
+* `modules/drt_batch.py`：
+  - 下拉框只列出 `COLORMAP_CHOICES`（内置色阶 → 鸢系列入口 → 自定义渐变）；
+  - 用户在下拉里点"鸢系列"时（`QComboBox.activated`）弹出 `_yuan_palette_dialog`：
+    16 个按钮各带一条由配色卡画出的水平色带（QIcon）和角色名，点色带即应用；当前
+    配色以 ✓ 标出；
+  - 取消/关闭选择窗时回到点击前的色阶（不会停在未确认的鸢系列上）；
+  - 选定后内部 `_yuan_key` 生效，下拉入口文字显示当前配色
+    （如"鸢系列 · 郭女王（16 色）"），再次点击可重新选择；
+  - `_effective_colormap_key()`（在 `BatchViewMixin` 中）把组合项 `"yuan"` 解析为
+    `_yuan_key`；渲染与 `_color_limits_for` 都改用它，所以 DRT/EIS 各视图直接用上所选配色；
+  - 视图设置持久化：`dd_cmap` 保存组合项 `"yuan"`，另存 `yuan_palette` = 所选配色 key；
+    恢复时还原入口文字并标记当前色带。
 
-## 77.3 验证
+# 77.3 验证
 
-`tests/test_yuan_colormaps.py`（27 项）：
+`tests/test_yuan_colormaps.py`（33 项）：
 
-* 16 张配色卡都在目录中，key 以 `yuan_` 开头，不是自定义渐变，名字与标签对应；
+* 16 张配色卡都存在，但下拉目录里只有单个 `"yuan"` 入口、没有直接展开的 `yuan_*` 条目；
 * 每个色阶 `cmap(0)` / `cmap(1)` 等于配色卡首/末色，16 色卡的中间色等于第 9 个色块；
-* 反转配色首末互换、under/over 颜色设置正确；
-* 下拉框存在不可选的"鸢系列"标题，其后为 16 个可选条目，自定义渐变仍在其后；
-  选中鸢系列时自定义渐变按钮保持禁用；
+* 反转配色首末互换、under/over 颜色设置正确；组合项 `"yuan"` 防御性回退到第一张配色卡；
+* 下拉框只有一个"鸢系列"条目；点击（activated）弹出选择窗；没选配色就关窗会回到原色阶；
+  选定配色后 `_effective_colormap_key()` 正确、入口文字显示角色名、自定义渐变按钮保持禁用；
+  选择窗内 16 个按钮都带色带预览且点击即应用；再次点击当前已选的鸢系列入口会重新打开
+  选择窗且取消重选不会改掉已生效的配色；
+* 视图设置往返保存/恢复 `dd_cmap="yuan"` 与 `yuan_palette`；
 * EIS（Plane Curve / Nyquist Overlay / 3D Waterfall）与 DRT（Plane Curve / 2D Map /
   Ridge Plot / 3D Relief）视图用鸢系列渲染后，线条颜色或 colormap 首尾与配色卡一致。
 

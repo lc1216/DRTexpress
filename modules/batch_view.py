@@ -20,8 +20,8 @@ from modules.batch_worker import (build_common_grid, get_valid_input_eis_files,
 from style.axes import (AxisLimits, TextStyle, apply_axis_limits,
                         apply_text_and_frame, folded_tick_positions)
 from style.colorbar import ColorbarStyle, apply_colorbar_style, resolve_extend
-from style.colors import (bake_boundary_colors, build_cmap, color_limits,
-                          parse_color)
+from style.colors import (YUAN_CHOICE_KEY, YUAN_PALETTES, bake_boundary_colors,
+                          build_cmap, color_limits, parse_color)
 from style.curves import CurveStyle, draw_curve_with_style, sequence_colors
 from style.labels import LabelSpec
 
@@ -31,6 +31,17 @@ DEFAULT_LABEL_FONT = "DejaVu Sans"
 
 class BatchViewMixin:
     """渲染 / 样式适配（由 ModDrtBatch 继承）。"""
+
+    def _effective_colormap_key(self) -> str:
+        """当前真正用于着色的色阶键。
+
+        Colormap 下拉里"鸢系列"只是一个入口（data = "yuan"），实际配色由
+        `_yuan_key`（在配色选择窗里选中的 16 张配色卡之一）决定。
+        """
+        key = self.dd_cmap.currentData() if getattr(self, "dd_cmap", None) is not None else None
+        if key == YUAN_CHOICE_KEY:
+            return getattr(self, "_yuan_key", YUAN_PALETTES[0][0])
+        return key
 
     def _axis_limits(self):
         """按控件状态构造坐标范围。
@@ -218,7 +229,7 @@ class BatchViewMixin:
             vmin = float(self.spin_cbar_min.value())
             vmax = float(self.spin_cbar_max.value())
         return color_limits(
-            values, self.dd_cmap.currentData(), vmin=vmin, vmax=vmax,
+            values, self._effective_colormap_key(), vmin=vmin, vmax=vmax,
             under=self.edit_under.text() if hasattr(self, "edit_under") else None,
             over=self.edit_over.text() if hasattr(self, "edit_over") else None,
             # 自定义渐变（双色/三色）的颜色必须从这里传下去，
@@ -559,7 +570,7 @@ class BatchViewMixin:
         self._colorbar = None
         current_mode = self.dd_panel_view.currentText()
         style = self.dd_render_style.currentText()
-        cmap_key = self.dd_cmap.currentData()
+        cmap_key = self._effective_colormap_key()
 
         if not style:
             return

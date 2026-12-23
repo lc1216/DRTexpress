@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from style.colors import (COLORMAP_CHOICES, YUAN_PALETTES, YUAN_SERIES_TITLE,
+from style.colors import (COLORMAP_CHOICES, YUAN_CHOICE_KEY, YUAN_PALETTES,
                           build_cmap, colormap_keys, is_custom_cmap,
                           is_yuan_colormap, yuan_colormap_name)
 
@@ -46,19 +46,21 @@ def _write_drt_folder(work):
 
 
 # ---------------------------------------------------------------- 目录与构建
-def test_yuan_series_has_16_palettes_listed_in_the_catalogue():
+def test_yuan_series_is_one_dropdown_entry_backed_by_16_palettes():
     assert len(YUAN_PALETTES) == 16, "16 张配色卡各对应一个可选方案（张辽有 3 色/5 色两版）"
     keys = colormap_keys()
     labels = [label for label, _ in COLORMAP_CHOICES]
+    assert YUAN_CHOICE_KEY in keys
+    assert all(not key.startswith("yuan_") for key in keys), "配色卡不应直接展开在下拉里"
+    assert len([label for label in labels if "鸢系列" in label]) == 1
     for key, name, colors in YUAN_PALETTES:
-        assert key in keys
+        assert key not in keys
         assert key.startswith("yuan_")
         assert is_yuan_colormap(key)
         assert is_yuan_colormap("coolwarm") is False
         assert is_custom_cmap(key) is False
         assert yuan_colormap_name(key) == name
         assert len(colors) in (3, 5, 16), (name, len(colors))
-        assert any(name in label for label in labels), name
 
 
 @pytest.mark.parametrize("key", list(YUAN_COLORS))
@@ -91,34 +93,116 @@ def test_unknown_yuan_key_is_not_mistaken_for_a_builtin():
     assert yuan_colormap_name("yuan_does_not_exist") is None
 
 
-# ------------------------------------------------------------------ 界面
-def test_colormap_dropdown_has_a_disabled_yuan_series_header(qapp):
-    from PyQt6.QtCore import Qt
+def test_combined_yuan_entry_falls_back_to_the_first_palette():
+    """防御：调用方若直接把组合项 "yuan" 传给 build_cmap，也应按第一张配色卡上色。"""
+    combined = build_cmap(YUAN_CHOICE_KEY)
+    first_colors = YUAN_COLORS[YUAN_PALETTES[0][0]]
+    assert _rgb(combined(0.0)) == pytest.approx(_hex_rgb(first_colors[0]), abs=0.01)
+    assert _rgb(combined(1.0)) == pytest.approx(_hex_rgb(first_colors[-1]), abs=0.01)
 
+
+# ------------------------------------------------------------------ 界面
+def test_colormap_dropdown_has_only_one_yuan_entry(qapp):
     from modules.drt_batch import ModDrtBatch
 
     module = ModDrtBatch()
     dd = module.dd_cmap
-    model = dd.model()
+    keys = [dd.itemData(i) for i in range(dd.count())]
 
-    def enabled(index):
-        return bool(model.flags(model.index(index, 0)) & Qt.ItemFlag.ItemIsEnabled)
+    assert keys.count(YUAN_CHOICE_KEY) == 1
+    assert not any(str(key).startswith("yuan_") for key in keys if key)
+    assert not any("鸢·" in dd.itemText(i) for i in range(dd.count())), \
+        "16 张配色卡不应直接列在下拉里"
+    yuan_index = dd.findData(YUAN_CHOICE_KEY)
+    assert yuan_index >= 0 and "鸢系列" in dd.itemText(yuan_index)
 
-    header_index = next(
-        i for i in range(dd.count()) if YUAN_SERIES_TITLE in dd.itemText(i))
-    assert dd.itemData(header_index) is None
-    assert not enabled(header_index), "分组标题只作标识，不能被选中"
 
-    yuan_indices = [i for i in range(dd.count()) if is_yuan_colormap(dd.itemData(i))]
-    assert len(yuan_indices) == 16
-    assert all(i > header_index for i in yuan_indices)
-    assert all(enabled(i) for i in yuan_indices)
-    assert dd.findData("custom") > header_index
+def test_clicking_yuan_entry_opens_the_chooser_and_cancel_reverts(qapp, monkeypatch):
+    from modules.drt_batch import ModDrtBatch
 
-    # 选鸢系列不等于选自定义渐变：自定义按钮保持禁用
-    dd.setCurrentIndex(dd.findData("yuan_liubao"))
+    module = ModDrtBatch()
+    dd = module.dd_cmap
+    yuan_index = dd.findData(YUAN_CHOICE_KEY)
+    previous = dd.currentIndex()
+    calls = []
+    monkeypatch.setattr(module, "_open_yuan_palette_dialog",
+                        lambda: calls.append(1))
+
+    dd.setCurrentIndex(yuan_index)
+    dd.activated.emit(yuan_index)          # 模拟用户点击"鸢系列"
+
+    assert calls == [1], "点击鸢系列应弹出配色选择窗"
+    assert dd.currentIndex() == previous, "没选配色就关窗，应回到点击前的色阶"
+
+
+def test_choosing_a_yuan_palette_sets_effective_cmap_and_label(qapp):
+    from modules.drt_batch import ModDrtBatch
+
+    module = ModDrtBatch()
+    dd = module.dd_cmap
+    dd.setCurrentIndex(dd.findData(YUAN_CHOICE_KEY))
+
+    module._choose_yuan_palette("yuan_liubao")
+
+    assert module._yuan_key == "yuan_liubao"
+    assert dd.currentData() == YUAN_CHOICE_KEY
+    assert "刘豹" in dd.itemText(dd.findData(YUAN_CHOICE_KEY))
+    assert module._effective_colormap_key() == "yuan_liubao"
     assert module._custom_cmap_selected() is False
     assert all(button.isEnabled() is False for button in module.btn_custom_colors)
+
+
+def test_clicking_yuan_again_after_choice_reopens_without_reverting(qapp, monkeypatch):
+    from modules.drt_batch import ModDrtBatch
+
+    module = ModDrtBatch()
+    module._choose_yuan_palette("yuan_liubao")
+    dd = module.dd_cmap
+    yuan_index = dd.findData(YUAN_CHOICE_KEY)
+    calls = []
+    monkeypatch.setattr(module, "_open_yuan_palette_dialog",
+                        lambda: calls.append(1))
+
+    dd.activated.emit(yuan_index)           # 再次点击当前已选的鸢系列入口
+
+    assert calls == [1], "再次点击应能重新打开配色选择窗"
+    assert dd.currentIndex() == yuan_index
+    assert module._yuan_key == "yuan_liubao", "取消重选不应改掉已生效的配色"
+
+
+def test_yuan_chooser_dialog_has_16_preview_buttons_that_apply_on_click(qapp):
+    from modules.drt_batch import ModDrtBatch
+
+    module = ModDrtBatch()
+    assert len(module._yuan_buttons) == 16
+    for key, name, _colors in YUAN_PALETTES:
+        button = module._yuan_buttons[key]
+        assert name in button.text()
+        assert not button.icon().isNull(), f"{name} 应带色带预览"
+
+    module._yuan_buttons["yuan_guonvwang"].click()
+
+    assert module._yuan_key == "yuan_guonvwang"
+    assert module._effective_colormap_key() == "yuan_guonvwang"
+    label = module.dd_cmap.itemText(module.dd_cmap.findData(YUAN_CHOICE_KEY))
+    assert "郭女王" in label
+
+
+def test_yuan_palette_survives_view_settings_roundtrip(qapp):
+    from modules.drt_batch import ModDrtBatch
+
+    source = ModDrtBatch()
+    source._choose_yuan_palette("yuan_fazheng")
+    saved = source.collect_view_settings()
+    assert saved["dd_cmap"] == YUAN_CHOICE_KEY
+    assert saved["yuan_palette"] == "yuan_fazheng"
+
+    target = ModDrtBatch()
+    target.apply_view_settings(saved)
+
+    assert target.dd_cmap.currentData() == YUAN_CHOICE_KEY
+    assert target._effective_colormap_key() == "yuan_fazheng"
+    assert "法正" in target.dd_cmap.itemText(target.dd_cmap.findData(YUAN_CHOICE_KEY))
 
 
 # ------------------------------------------------------- DRT / EIS 渲染
@@ -136,7 +220,7 @@ def test_yuan_palette_colours_eis_views(qapp, tmp_workdir, style_keyword):
               for i in range(module.dd_render_style.count())]
     module.dd_render_style.setCurrentIndex(
         next(i for i, text in enumerate(styles) if style_keyword in text))
-    module.dd_cmap.setCurrentIndex(module.dd_cmap.findData("yuan_guonvwang"))
+    module._choose_yuan_palette("yuan_guonvwang")
     logs = []
     module.log_ready.connect(logs.append)
 
@@ -165,7 +249,7 @@ def test_yuan_palette_colours_drt_views(qapp, tmp_workdir, style_keyword):
     module.dd_render_style.setCurrentIndex(
         next(i for i, text in enumerate(styles) if style_keyword in text))
     module.dd_drt_y.setCurrentText("Gamma_Ohm")
-    module.dd_cmap.setCurrentIndex(module.dd_cmap.findData("yuan_guonvwang"))
+    module._choose_yuan_palette("yuan_guonvwang")
     logs = []
     module.log_ready.connect(logs.append)
 

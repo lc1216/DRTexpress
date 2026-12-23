@@ -105,6 +105,9 @@ YUAN_COLORMAP_CHOICES = tuple(
     (_yuan_choice_label(name, colors), key)
     for key, name, colors in YUAN_PALETTES
 )
+# Colormap 下拉里只放一个"鸢系列"入口；点击它弹出配色选择窗，选中的配色存到 _yuan_key。
+YUAN_CHOICE_KEY = "yuan"
+YUAN_CHOICE_LABEL = f"{YUAN_SERIES_TITLE}…"
 
 # 色阶目录（原来写死在 modules/drt_batch.py 里，现在集中到这里）
 COLORMAP_CHOICES: Tuple[Tuple[str, str], ...] = (
@@ -118,8 +121,8 @@ COLORMAP_CHOICES: Tuple[Tuple[str, str], ...] = (
     ("Spectral (对称光谱蓝绿红)", "Spectral"),
     ("RdYlBu (经典红黄深蓝)", "RdYlBu"),
     ("Ocean (深海渐变)", "ocean"),
-    # 鸢系列：用户提供的 16 张代号鸢角色配色卡（界面会在它前面加一条分组标题）
-    *YUAN_COLORMAP_CHOICES,
+    # 鸢系列：不直接展开 16 张配色卡，点这一项会弹出配色选择窗（界面侧实现）
+    (YUAN_CHOICE_LABEL, YUAN_CHOICE_KEY),
     # 自定义渐变：双色/三色在同一个弹窗里选，颜色也用同一个控件设置
     ("自定义渐变（双色 / 三色）", "custom"),
 )
@@ -289,6 +292,9 @@ def build_cmap(key: str = DEFAULT_COLORMAP,
     `key` 为 `custom2` / `custom3` 时用 `colors` 现场构造渐变
     （双色：两端；三色：起点 / 中间 / 终点）；`yuan_*` 键按鸢系列配色卡构造渐变。
     """
+    # 防御：若调用方把下拉框里的组合项 "yuan" 直接传进来，退回配色卡第一个（界面会解析成具体配色）
+    if key == YUAN_CHOICE_KEY:
+        key = YUAN_PALETTES[0][0]
     if is_custom_cmap(key):
         # 自定义渐变本身已经把颜色顺序写死（起点→终点），反转对它没有意义，
         # 因此这里**忽略** reverse（界面也会把反转开关禁用并提示）
