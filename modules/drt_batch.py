@@ -832,7 +832,7 @@ class ModDrtBatch(BatchViewMixin, QWidget):
         lay = QVBoxLayout(self._yuan_palette_dialog)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(8)
-        lay.addWidget(QLabel("选择《代号鸢》角色配色（点击色带即应用到当前图）："))
+        lay.addWidget(QLabel("选择《代号鸢》角色配色（点击色带即应用，可连续试色；点 Close 关闭）："))
         grid = QGridLayout()
         grid.setSpacing(6)
         self._yuan_buttons = {}
@@ -841,7 +841,7 @@ class ModDrtBatch(BatchViewMixin, QWidget):
             button.setIcon(self._make_palette_icon(colors))
             button.setIconSize(QSize(84, 18))
             # 色带预览与名字靠按钮左侧对齐（默认会整体居中）
-            button.setStyleSheet("text-align: left; padding-left: 8px;")
+            button.setStyleSheet("text-align: left; padding: 4px 8px;")
             button.setToolTip(f"{YUAN_SERIES_TITLE} · {name}（{len(colors)} 色）")
             button.clicked.connect(lambda _=False, k=key: self._choose_yuan_palette(k))
             grid.addWidget(button, index // 4, index % 4)

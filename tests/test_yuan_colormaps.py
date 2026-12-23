@@ -46,8 +46,8 @@ def _write_drt_folder(work):
 
 
 # ---------------------------------------------------------------- 目录与构建
-def test_yuan_series_is_one_dropdown_entry_backed_by_16_palettes():
-    assert len(YUAN_PALETTES) == 16, "16 张配色卡各对应一个可选方案（张辽有 3 色/5 色两版）"
+def test_yuan_series_is_one_dropdown_entry_backed_by_35_palettes():
+    assert len(YUAN_PALETTES) == 35, "原有 16 张 + 新增 19 张（重复的诸葛瑾卡未重复收录）"
     keys = colormap_keys()
     labels = [label for label, _ in COLORMAP_CHOICES]
     assert YUAN_CHOICE_KEY in keys
@@ -60,7 +60,22 @@ def test_yuan_series_is_one_dropdown_entry_backed_by_16_palettes():
         assert is_yuan_colormap("coolwarm") is False
         assert is_custom_cmap(key) is False
         assert yuan_colormap_name(key) == name
-        assert len(colors) in (3, 5, 16), (name, len(colors))
+        assert len(colors) in (3, 4, 5, 15, 16), (name, len(colors))
+
+
+def test_yuan_palettes_are_unique_and_cover_the_new_cards():
+    seen = {}
+    for _key, name, colors in YUAN_PALETTES:
+        signature = tuple(colors)
+        assert signature not in seen, f"{name} 与 {seen[signature]} 配色重复"
+        seen[signature] = name
+    names = [name for _key, name, _colors in YUAN_PALETTES]
+    for expected in ("陈登·泰王", "陈登", "唤星", "双蛇", "孔融", "满宠", "孙权",
+                     "史子眇·赴烛", "史子眇", "荀攸", "甄宓", "钟繇", "诸葛诞",
+                     "傅融（三色）", "傅融（十六色）", "孙策（四色）", "孙策（十六色）",
+                     "袁基（五色）", "袁基（十六色）"):
+        assert expected in names, expected
+    assert names.count("诸葛瑾") == 1, "重复提交的诸葛瑾配色卡只保留一份"
 
 
 @pytest.mark.parametrize("key", list(YUAN_COLORS))
@@ -170,11 +185,11 @@ def test_clicking_yuan_again_after_choice_reopens_without_reverting(qapp, monkey
     assert module._yuan_key == "yuan_liubao", "取消重选不应改掉已生效的配色"
 
 
-def test_yuan_chooser_dialog_has_16_preview_buttons_that_apply_on_click(qapp):
+def test_yuan_chooser_dialog_has_preview_buttons_that_apply_on_click(qapp):
     from modules.drt_batch import ModDrtBatch
 
     module = ModDrtBatch()
-    assert len(module._yuan_buttons) == 16
+    assert len(module._yuan_buttons) == len(YUAN_PALETTES)
     for key, name, _colors in YUAN_PALETTES:
         button = module._yuan_buttons[key]
         assert name in button.text()
