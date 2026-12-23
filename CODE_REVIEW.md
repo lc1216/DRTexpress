@@ -5027,3 +5027,44 @@ X-Y-Frame+标签）全部挤在一个方法里。现在拆为：
 
 * 全量回归 `pytest -m "slow or not slow"` 通过；`lint_probe` 0/0/0；
 * 文档：本节与 CHANGELOG。
+
+
+---
+
+# 77. 鸢系列配色（Plot Settings → Colormap）
+
+## 77.1 需求
+
+在 Plot Settings 的 Colormap 中增加"鸢系列"，可选用户提供的 16 张《代号鸢》角色配色卡，
+用于给 DRT 或 EIS 的任何着色视图上色。
+
+## 77.2 实现
+
+* `style/colors.py`：
+  - 新增 `YUAN_PALETTES`（key、中文名、从左到右的 HEX 列表）：16 张配色卡一一对应，
+    张辽有"三色 / 五色"两版，其余为 3 色、5 色或 16 色；
+  - 颜色取值来源：16 色卡取图片下方印刷的 R/G/B，3~5 色卡取图片标注的 HEX；
+  - `YUAN_COLORMAP_CHOICES` 生成下拉标签（`鸢·郭女王（16 色）` 等），
+    并把它们并入 `COLORMAP_CHOICES`（放在内置色阶之后、自定义渐变之前）；
+  - `is_yuan_colormap / yuan_colormap_name / build_yuan_colormap`；
+  - `build_cmap` 对 `yuan_*` 键按配色卡顺序构造 `LinearSegmentedColormap`，
+    反转（reverse）与 under/over 越界颜色的处理与内置色阶一致。
+* `modules/drt_batch.py`：组装 Colormap 下拉时，在第一条鸢系列之前插入不可选的
+  分组标题 `──── 鸢系列（代号鸢角色配色） ────`；原有内置色阶、自定义渐变的位置与行为不变。
+* 因为所有渲染分支（EIS Nyquist/3D 瀑布/平面曲线、DRT Plane Curve/2D Map/Ridge/3D Relief）
+  都通过 `build_cmap` / `sequence_colors` 取色阶，所以新配色自动适用于全部视图；
+  视图设置持久化（`dd_cmap` 的 data key）也无需额外改动。
+
+## 77.3 验证
+
+`tests/test_yuan_colormaps.py`（27 项）：
+
+* 16 张配色卡都在目录中，key 以 `yuan_` 开头，不是自定义渐变，名字与标签对应；
+* 每个色阶 `cmap(0)` / `cmap(1)` 等于配色卡首/末色，16 色卡的中间色等于第 9 个色块；
+* 反转配色首末互换、under/over 颜色设置正确；
+* 下拉框存在不可选的"鸢系列"标题，其后为 16 个可选条目，自定义渐变仍在其后；
+  选中鸢系列时自定义渐变按钮保持禁用；
+* EIS（Plane Curve / Nyquist Overlay / 3D Waterfall）与 DRT（Plane Curve / 2D Map /
+  Ridge Plot / 3D Relief）视图用鸢系列渲染后，线条颜色或 colormap 首尾与配色卡一致。
+
+全量回归 `pytest -m "slow or not slow"` 通过；`lint_probe` 0/0/0。

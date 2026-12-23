@@ -17,8 +17,8 @@ import logging
 _LOGGER = logging.getLogger(__name__)
 from style.export import (DEFAULT_DPI, EXPORT_FORMATS, MAX_DPI, MIN_DPI,
                         describe as describe_export, export_figure)
-from style.colors import (DEFAULT_CUSTOM_COLORS, is_custom_cmap,
-                          COLORMAP_CHOICES, format_color,
+from style.colors import (DEFAULT_CUSTOM_COLORS, YUAN_SERIES_TITLE, is_custom_cmap,
+                          is_yuan_colormap, COLORMAP_CHOICES, format_color,
                           parse_color)
 from style.axes import available_font_families
 from style.curves import CURVE_STYLES, MARKER_CHOICES
@@ -220,7 +220,15 @@ class ModDrtBatch(BatchViewMixin, QWidget):
         
         self.dd_cmap = QComboBox()
         # 色阶目录集中在 style/colors.py（原来写死在这里）
+        yuan_header_added = False
         for label, key in COLORMAP_CHOICES:
+            if is_yuan_colormap(key) and not yuan_header_added:
+                # 鸢系列分组标题（不可选）：16 张代号鸢角色配色卡列在它下面
+                yuan_header_added = True
+                self.dd_cmap.addItem(f"──── {YUAN_SERIES_TITLE} ────", None)
+                header_item = self.dd_cmap.model().item(self.dd_cmap.count() - 1)
+                if header_item is not None:
+                    header_item.setEnabled(False)
             self.dd_cmap.addItem(label, key)
         self.dd_cmap.currentIndexChanged.connect(self._schedule_render)
         

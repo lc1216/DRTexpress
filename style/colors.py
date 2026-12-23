@@ -22,6 +22,90 @@ import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
 
+# ------------------------------------------------------------------ 鸢系列配色
+# 代号鸢角色配色卡（16 张）：颜色顺序与配色卡从左到右一致。
+# 16 色卡用图中标注的 R/G/B，3~5 色卡用图中标注的 HEX；key 用 ASCII，
+# 只用于配置 / QSettings 持久化，中文名只用于界面显示。
+YUAN_SERIES_TITLE = "鸢系列（代号鸢角色配色）"
+YUAN_PALETTES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("yuan_guonvwang", "郭女王", (
+        "#636AE0", "#5B85D9", "#52A1D3", "#4ABCCC", "#67C7D0", "#84D2D3",
+        "#A1DDD7", "#A9E2CA", "#B1E7BE", "#B9ECB1", "#C8F1B5", "#D8F7BA",
+        "#E7FCBE", "#EDF8C2", "#F4F4C5", "#FAF0C9",
+    )),
+    ("yuan_liubao", "刘豹", (
+        "#3E7EB0", "#5190B8", "#64A2BF", "#78B4C7", "#8EC5D0", "#AED6DE",
+        "#CFE6EB", "#EFF7F8", "#FCF8F0", "#F7E9D3", "#F1DAB6", "#EBCC98",
+        "#E5B581", "#DE9B6C", "#D88257", "#D16842",
+    )),
+    ("yuan_anqi", "安期", (
+        "#1B3B71", "#2D60A3", "#3F85D5", "#59A2F1", "#7CB8F6", "#9FCEFC",
+        "#C5E2FD", "#ECF5FE", "#FEFBEF", "#FDF2CE", "#FBEAAD", "#F7E4A9",
+        "#F3DDA6", "#F0D7A1", "#EDD09A", "#EAC994",
+    )),
+    ("yuan_zhangfei", "张飞", (
+        "#2F404B", "#689586", "#E49BAE",
+    )),
+    ("yuan_zhangjiao", "张角", (
+        "#282626", "#C0362D", "#F4B942",
+    )),
+    ("yuan_liuzhang", "刘璋", (
+        "#1F7289", "#9D2B26", "#2E3879", "#8DCECA", "#E5CE8A",
+    )),
+    ("yuan_pangde", "庞德", (
+        "#8F1A1F", "#715A55", "#DBC3A5",
+    )),
+    ("yuan_mateng", "马腾", (
+        "#B19360", "#494573", "#775248", "#BC5A2B", "#F2E7B0",
+    )),
+    ("yuan_achan", "阿蝉·貂蝉", (
+        "#D85467", "#FFAFAB", "#7D71A6", "#829294", "#E9BD8A",
+    )),
+    ("yuan_fazheng", "法正", (
+        "#635A93", "#7A3769", "#3365D7", "#90D9D9", "#B6D3DF",
+    )),
+    ("yuan_zhangliao3", "张辽（三色）", (
+        "#BE4653", "#6E5D55", "#62AEB4",
+    )),
+    ("yuan_zhangliao5", "张辽（五色）", (
+        "#BE4653", "#6E5D55", "#62AEB4", "#A9BBB7", "#19375E",
+    )),
+    ("yuan_zhugeliang", "诸葛亮", (
+        "#374771", "#425382", "#4D5E94", "#586AA5", "#607BA4", "#678BA4",
+        "#6F9CA3", "#84B1B2", "#9AC7C0", "#AFDCCF", "#BBE5D5", "#C6EEDB",
+        "#D2F7E1", "#E0F7D4", "#EFF6C7", "#FDF6BA",
+    )),
+    ("yuan_zhugejin", "诸葛瑾", (
+        "#29466A", "#305591", "#3764B8", "#5484CC", "#87B4CF", "#BAE4D1",
+        "#D6EBD0", "#F1F2CF", "#FBE0BF", "#F2B59E", "#E9897E", "#D36F69",
+        "#BD5554", "#A84041", "#932F2E", "#7E1E1C",
+    )),
+    ("yuan_pangxi", "庞羲", (
+        "#788064", "#828B6D", "#8C9676", "#96A27E", "#A0AD87", "#AAB890",
+        "#B8C39C", "#C6CEA7", "#D3DAB3", "#E1E5BE", "#EFF0CA", "#F1EFC9",
+        "#F2EEC8", "#F4EDC6", "#F5ECC5", "#F7EBC4",
+    )),
+    ("yuan_xixue", "戏学", (
+        "#1A4B3F", "#24534A", "#2E5B55", "#476C57", "#708750", "#99A14A",
+        "#B8BB56", "#D7D663", "#EAE67B", "#F1ED9F", "#F9F4C3", "#FBF2A3",
+        "#FDF184", "#FCE365", "#F9CA48", "#F5B12B",
+    )),
+)
+YUAN_COLORMAP_COLORS = {key: colors for key, _name, colors in YUAN_PALETTES}
+
+
+def _yuan_choice_label(name: str, colors: Tuple[str, ...]) -> str:
+    # "张辽（三色）/（五色）" 名字里已有色数标识，不再重复追加"（3 色）"
+    if "色）" in name:
+        return f"鸢·{name}"
+    return f"鸢·{name}（{len(colors)} 色）"
+
+
+YUAN_COLORMAP_CHOICES = tuple(
+    (_yuan_choice_label(name, colors), key)
+    for key, name, colors in YUAN_PALETTES
+)
+
 # 色阶目录（原来写死在 modules/drt_batch.py 里，现在集中到这里）
 COLORMAP_CHOICES: Tuple[Tuple[str, str], ...] = (
     ("Coolwarm (冷暖红蓝渐变)", "coolwarm"),
@@ -34,6 +118,8 @@ COLORMAP_CHOICES: Tuple[Tuple[str, str], ...] = (
     ("Spectral (对称光谱蓝绿红)", "Spectral"),
     ("RdYlBu (经典红黄深蓝)", "RdYlBu"),
     ("Ocean (深海渐变)", "ocean"),
+    # 鸢系列：用户提供的 16 张代号鸢角色配色卡（界面会在它前面加一条分组标题）
+    *YUAN_COLORMAP_CHOICES,
     # 自定义渐变：双色/三色在同一个弹窗里选，颜色也用同一个控件设置
     ("自定义渐变（双色 / 三色）", "custom"),
 )
@@ -47,6 +133,29 @@ DEFAULT_CUSTOM_COLORS = ("#3B4CC0", "#B40426", "#F2F2F2")
 
 def colormap_keys() -> list:
     return [key for _, key in COLORMAP_CHOICES]
+
+
+def is_yuan_colormap(key: Optional[str]) -> bool:
+    """是否为"鸢系列"配色（代号鸢角色配色卡）。"""
+    return str(key or "") in YUAN_COLORMAP_COLORS
+
+
+def yuan_colormap_name(key: Optional[str]) -> Optional[str]:
+    """鸢系列配色的中文名；不是鸢系列时返回 None。"""
+    for name_key, name, _colors in YUAN_PALETTES:
+        if name_key == str(key or ""):
+            return name
+    return None
+
+
+def build_yuan_colormap(key: str):
+    """按配色卡从左到右的颜色顺序构造连续渐变；未知 key 返回 None。"""
+    colors = YUAN_COLORMAP_COLORS.get(str(key or ""))
+    if not colors:
+        return None
+    from matplotlib.colors import LinearSegmentedColormap
+
+    return LinearSegmentedColormap.from_list(str(key), list(colors), N=256)
 
 
 # ------------------------------------------------------------------ 颜色解析
@@ -178,7 +287,7 @@ def build_cmap(key: str = DEFAULT_COLORMAP,
     低于下限用下限颜色"，也就是用户要的默认钳制行为。
 
     `key` 为 `custom2` / `custom3` 时用 `colors` 现场构造渐变
-    （双色：两端；三色：起点 / 中间 / 终点）。
+    （双色：两端；三色：起点 / 中间 / 终点）；`yuan_*` 键按鸢系列配色卡构造渐变。
     """
     if is_custom_cmap(key):
         # 自定义渐变本身已经把颜色顺序写死（起点→终点），反转对它没有意义，
@@ -188,7 +297,10 @@ def build_cmap(key: str = DEFAULT_COLORMAP,
         except Exception:
             base = plt.get_cmap(DEFAULT_COLORMAP)
     else:
-        base = plt.get_cmap(key or DEFAULT_COLORMAP)
+        if is_yuan_colormap(key):
+            base = build_yuan_colormap(key) or plt.get_cmap(DEFAULT_COLORMAP)
+        else:
+            base = plt.get_cmap(key or DEFAULT_COLORMAP)
         if reverse:
             try:
                 base = base.reversed()
