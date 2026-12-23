@@ -165,6 +165,26 @@ YUAN_PALETTES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         "#D2E0E0", "#F0F5F5", "#FCF6F5", "#F6E5E2", "#F0D4CE", "#EAC3BA",
         "#E5B2A7", "#DFA193", "#D99080", "#D37F6C",
     )),
+    ("yuan_liubian", "刘辩", (
+        "#39332E", "#534E4A", "#6E6966", "#888582", "#A3A09D", "#BDBBB9",
+        "#D7D6D5", "#F2F1F1", "#F9F0F1", "#EED3D5", "#E2B6BA", "#D7999E",
+        "#CB7C82", "#C05F66", "#B4424B", "#A9252F",
+    )),
+    ("yuan_zuoci", "左慈", (
+        "#CAC8EF", "#D1CFF1", "#D8D7F3", "#DFDEF5", "#E6E5F8", "#EDEDFA",
+        "#F4F4FC", "#FBFBFE", "#F9FBF8", "#EDF3EB", "#E1ECDE", "#D5E4D1",
+        "#C9DCC4", "#BDD4B6", "#B1CDA9", "#A5C59C",
+    )),
+    ("yuan_chenqun", "陈群", (
+        "#4C74D6", "#618AE1", "#76A0EC", "#8AB6F7", "#A1CAFE", "#BCD7F8",
+        "#D7E4F2", "#F2F1EC", "#FFF6E0", "#FFF2CF", "#FFEFBE", "#FFEBAD",
+        "#FEDD9B", "#FCCC88", "#FABB75", "#F8AA62",
+    )),
+    ("yuan_chenying", "陈应", (
+        "#5B62DF", "#6781D9", "#74A1D3", "#80C0CD", "#8DD9C6", "#9BDCC0",
+        "#A9E0BA", "#B8E3B4", "#C6E6B7", "#D4E9C3", "#E2ECCF", "#F0EEDB",
+        "#F2E4D4", "#F0D6C6", "#EDC8B9", "#EBBAAB",
+    )),
 )
 YUAN_COLORMAP_COLORS = {key: colors for key, _name, colors in YUAN_PALETTES}
 

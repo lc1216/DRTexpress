@@ -46,8 +46,8 @@ def _write_drt_folder(work):
 
 
 # ---------------------------------------------------------------- 目录与构建
-def test_yuan_series_is_one_dropdown_entry_backed_by_35_palettes():
-    assert len(YUAN_PALETTES) == 35, "原有 16 张 + 新增 19 张（重复的诸葛瑾卡未重复收录）"
+def test_yuan_series_is_one_dropdown_entry_backed_by_39_palettes():
+    assert len(YUAN_PALETTES) == 39, "原有 16 + 第二批 19 + 第三批 4（重复的诸葛瑾卡未收录）"
     keys = colormap_keys()
     labels = [label for label, _ in COLORMAP_CHOICES]
     assert YUAN_CHOICE_KEY in keys
@@ -73,7 +73,8 @@ def test_yuan_palettes_are_unique_and_cover_the_new_cards():
     for expected in ("陈登·泰王", "陈登", "唤星", "双蛇", "孔融", "满宠", "孙权",
                      "史子眇·赴烛", "史子眇", "荀攸", "甄宓", "钟繇", "诸葛诞",
                      "傅融（三色）", "傅融（十六色）", "孙策（四色）", "孙策（十六色）",
-                     "袁基（五色）", "袁基（十六色）"):
+                     "袁基（五色）", "袁基（十六色）",
+                     "刘辩", "左慈", "陈群", "陈应"):
         assert expected in names, expected
     assert names.count("诸葛瑾") == 1, "重复提交的诸葛瑾配色卡只保留一份"
 
