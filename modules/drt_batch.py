@@ -840,6 +840,8 @@ class ModDrtBatch(BatchViewMixin, QWidget):
             button = QPushButton(name)
             button.setIcon(self._make_palette_icon(colors))
             button.setIconSize(QSize(84, 18))
+            # 色带预览与名字靠按钮左侧对齐（默认会整体居中）
+            button.setStyleSheet("text-align: left; padding-left: 8px;")
             button.setToolTip(f"{YUAN_SERIES_TITLE} · {name}（{len(colors)} 色）")
             button.clicked.connect(lambda _=False, k=key: self._choose_yuan_palette(k))
             grid.addWidget(button, index // 4, index % 4)
@@ -904,8 +906,6 @@ class ModDrtBatch(BatchViewMixin, QWidget):
         self._cmap_previous_index = None
         self._refresh_yuan_item_label()
         self._refresh_yuan_palette_buttons()
-        if hasattr(self, "_yuan_palette_dialog"):
-            self._yuan_palette_dialog.accept()
         self._render_current_view()
 
     # ------------------------------------------------ 绘图/视图设置持久化

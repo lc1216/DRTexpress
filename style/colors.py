@@ -105,7 +105,8 @@ YUAN_COLORMAP_CHOICES = tuple(
     (_yuan_choice_label(name, colors), key)
     for key, name, colors in YUAN_PALETTES
 )
-# Colormap 下拉里只放一个"鸢系列"入口；点击它弹出配色选择窗，选中的配色存到 _yuan_key。
+# Colormap 下拉里只放一个"鸢系列"入口；点击它弹出配色选择窗（配色选择不关闭窗口，
+# 点 Close 才退出），选中的配色存到 _yuan_key。
 YUAN_CHOICE_KEY = "yuan"
 YUAN_CHOICE_LABEL = f"{YUAN_SERIES_TITLE}…"
 

@@ -179,6 +179,7 @@ def test_yuan_chooser_dialog_has_16_preview_buttons_that_apply_on_click(qapp):
         button = module._yuan_buttons[key]
         assert name in button.text()
         assert not button.icon().isNull(), f"{name} 应带色带预览"
+        assert "text-align: left" in button.styleSheet(), "色带预览应靠按钮左侧对齐"
 
     module._yuan_buttons["yuan_guonvwang"].click()
 
@@ -186,6 +187,53 @@ def test_yuan_chooser_dialog_has_16_preview_buttons_that_apply_on_click(qapp):
     assert module._effective_colormap_key() == "yuan_guonvwang"
     label = module.dd_cmap.itemText(module.dd_cmap.findData(YUAN_CHOICE_KEY))
     assert "郭女王" in label
+
+
+def test_choosing_palette_does_not_close_the_chooser(qapp):
+    from PyQt6.QtWidgets import QDialogButtonBox
+
+    from modules.drt_batch import ModDrtBatch
+
+    module = ModDrtBatch()
+    dialog = module._yuan_palette_dialog
+    dialog.show()
+    qapp.processEvents()
+
+    module._yuan_buttons["yuan_liubao"].click()
+    qapp.processEvents()
+
+    assert module._yuan_key == "yuan_liubao"
+    assert dialog.isVisible(), "选完配色后窗口应保持打开，等用户自己点 Close"
+
+    # 再选另一个配色也不关闭
+    module._yuan_buttons["yuan_fazheng"].click()
+    qapp.processEvents()
+    assert module._yuan_key == "yuan_fazheng"
+    assert dialog.isVisible()
+
+    close_button = dialog.findChild(QDialogButtonBox).button(
+        QDialogButtonBox.StandardButton.Close)
+    close_button.click()
+    qapp.processEvents()
+    assert not dialog.isVisible(), "点击 Close 后才退出鸢系列窗口"
+
+
+def test_choosing_palette_in_activated_flow_keeps_the_selection(qapp, monkeypatch):
+    from modules.drt_batch import ModDrtBatch
+
+    module = ModDrtBatch()
+    dd = module.dd_cmap
+    yuan_index = dd.findData(YUAN_CHOICE_KEY)
+    monkeypatch.setattr(
+        module, "_open_yuan_palette_dialog",
+        lambda: module._choose_yuan_palette("yuan_guonvwang"))
+
+    dd.setCurrentIndex(yuan_index)
+    dd.activated.emit(yuan_index)
+
+    assert dd.currentData() == YUAN_CHOICE_KEY, "选了配色就不应回退到原色阶"
+    assert module._yuan_key == "yuan_guonvwang"
+    assert "郭女王" in dd.itemText(yuan_index)
 
 
 def test_yuan_palette_survives_view_settings_roundtrip(qapp):
