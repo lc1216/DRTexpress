@@ -124,6 +124,25 @@ def test_auto_build_runs_in_background_shows_ranked_candidate_and_exports(
     assert rc.formula in module.lbl_candidate_detail.text()
     assert any("自动建电路完成" in line for line in logs)
     assert any("已选择自动候选" in line for line in logs)
+    report_path = tmp_workdir / "EIS-p-1_EIS_Analysis_Report.html"
+    assert report_path.exists(), "自动拟合完成后应自动生成分析报告"
+    assert module.last_report_path == str(report_path)
+    report_text = report_path.read_text(encoding="utf-8")
+    assert rc.formula in report_text and "EIS-p-1.csv" in report_text
+    assert report_text.count("data:image/png;base64,") == 3
+    assert module.btn_save_report.isEnabled() is True
+    assert module.btn_open_report.isEnabled() is True
+    assert "auto-saved" in module.lbl_report_status.text()
+    assert any("已生成分析报告" in line for line in logs)
+
+    saved_report = tmp_workdir / "saved_analysis_report.html"
+    monkeypatch.setattr(cf_ui.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *args, **kwargs: (str(saved_report), "")))
+    module._handle_save_report()
+    assert saved_report.exists()
+    assert module.last_report_path == str(saved_report)
+    assert "(saved)" in module.lbl_report_status.text()
+    assert any("已保存分析报告" in line for line in logs)
 
     target = tmp_workdir / "EIS-p-1_CircuitCandidates.csv"
     monkeypatch.setattr(cf_ui.QFileDialog, "getSaveFileName",
@@ -141,6 +160,9 @@ def test_auto_build_runs_in_background_shows_ranked_candidate_and_exports(
     assert module.search_result is None
     assert module.table_candidates.rowCount() == 0
     assert module.btn_auto_search.isEnabled() is True
+    assert module.last_report_path is None
+    assert module.btn_save_report.isEnabled() is False
+    assert module.btn_open_report.isEnabled() is False
     module.shutdown()
 
 
@@ -170,6 +192,7 @@ def test_weighting_change_clears_auto_candidates(qapp, tmp_workdir, monkeypatch)
     _wait_for_worker(qapp, module, 30000)
     assert module.table_candidates.rowCount() == 1
     assert module.fit_result is not None
+    assert module.last_report_path is not None
 
     module.dd_weighting.setCurrentIndex(module.dd_weighting.findData("uniform"))
     assert module.search_result is None
@@ -178,3 +201,6 @@ def test_weighting_change_clears_auto_candidates(qapp, tmp_workdir, monkeypatch)
     assert module.btn_export_fit.isEnabled() is False
     assert module.btn_export_candidates.isEnabled() is False
     assert module.btn_auto_search.isEnabled() is True
+    assert module.last_report_path is None
+    assert module.btn_save_report.isEnabled() is False
+    assert module.btn_open_report.isEnabled() is False

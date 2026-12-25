@@ -561,10 +561,17 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
    γ 局部峰额外提供 τ 初值提示，会增加耗时）。
 3. 完成后 `Candidates` 表列出 `# / Circuit / BIC / R² / p`；**点击任意候选行**，左侧 `Fit Results`
    与右侧 Nyquist/Bode/Residuals 切到该候选，下方详情显示完整公式、BIC、ΔBIC、AICc、feasible、
-    refined、origin 与 **flags**（warning）。表格可滚动查看前若干名。
-4. **`💾 Export Candidate Ranking CSV...`** 保存全部候选（Circuit/BIC/AICc/ΔBIC/R²/参数/Flags/Origin 等），
+   refined、origin 与 **flags**（warning）。表格可滚动查看前若干名。
+4. **自动生成分析报告**：搜索完成并选中候选后，自动在源文件同目录写出
+   `<源文件名>_EIS_Analysis_Report.html`（切换候选会按当前候选用同名文件更新）；状态行显示
+   `Analysis report: ... (auto-saved)`。报告是自包含 HTML（无外链资源），包含：数据与搜索概况、
+   所选电路公式/规范形式、R²/RMSE/相对 RMSE/χ²/dof/BIC/AICc、参数 ± 标准误差与相对标准误差、
+   自动诊断 flags 及中文解释、完整候选排名表、内嵌的 Nyquist/Bode/相对残差 PNG 图、
+   搜索预算/方法/可复现信息与解释边界。**`💾 Save Analysis Report As...`** 可另存到指定位置，
+   **`📄 Open Report`** 用系统默认浏览器打开当前报告。
+5. **`💾 Export Candidate Ranking CSV...`** 保存全部候选（Circuit/BIC/AICc/ΔBIC/R²/参数/Flags/Origin 等），
    **`💾 Export Fit CSV...`** 导出当前选中的逐频点拟合曲线。
-5. Auto Build 始终用 **linear loss** 计算 BIC/AICc（`Robust loss` 只作用于手动 `Run Circuit Fit`）；
+6. Auto Build 始终用 **linear loss** 计算 BIC/AICc（`Robust loss` 只作用于手动 `Run Circuit Fit`）；
    权重取 `Weighting` 当前选择。更改 Weighting / Robust 开关会清空自动候选，需重新搜索。
 
 #### 注意：

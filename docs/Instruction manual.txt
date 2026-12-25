@@ -162,6 +162,15 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
      导出当前选中候选的逐频点拟合曲线；
    - Auto Build 固定用 linear loss 计算 BIC/AICc (Robust loss 只用于手动 Run Circuit Fit)；
      更改 Weighting/Robust 会清空自动候选，需要重新搜索。
+8. 分析报告 (自动生成):
+   - 搜索完成或点击候选后，自动在输入 EIS 文件同目录写出
+     "<源文件名>_EIS_Analysis_Report.html" (切换候选会按当前候选更新同名报告)；
+   - 报告含数据/搜索概况、所选电路公式、R2/RMSE/相对 RMSE/chi2/dof/BIC/AICc、
+     参数 ± 标准误差与相对标准误差、诊断 flags 及解释、全部候选排名表、
+     内嵌 Nyquist/Bode/残差图、搜索预算/方法与解释边界；
+   - 状态行显示 "Analysis report: ... (auto-saved)"；点 "💾 Save Analysis Report As..."
+     可另存 HTML，点 "📄 Open Report" 用系统浏览器打开当前报告；
+   - 报告是自动拟合辅助材料，不能代替物理机理、重复性与残差判断。
 
 注意: 修改模型、加权方式或稳健损失开关会清空旧拟合，需要重新拟合；参数标准误差不可估计时
 显示 "—"，不伪造数值；一次拟合一条谱。BIC/AICc 第一名不是物理定论，请同时看 flags

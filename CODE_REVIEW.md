@@ -5957,3 +5957,119 @@ structure 并精修 5 个候选。
 * `shutdown()` 仅在主窗口 closeEvent 调用；直接销毁 ModCircuitFit 实例而不走主窗口关闭
   或未调用 shutdown 的测试/自定义宿主，仍需自行 cancel/wait，否则 Qt 可能在 QThread 运行中
   销毁对象并警告/崩溃。正常完成/取消有 `finished` 清理。
+
+---
+
+# 86. 自动拟合后生成分析报告（自包含 HTML + 内嵌图）
+
+## 86.1 需求与格式选择
+
+用户要求在自动拟合之后生成分析报告。选择**自包含 HTML**：
+
+* 浏览器可直接查看/打印，无需额外依赖或服务器；离线可用（CSS 内联、图以
+  `data:image/png;base64,...` 内嵌，无外链资源）；
+* 比纯文本/Markdown 更易读（表格、徽标、图片并排），比 PDF/DOCX 生成更简单、跨平台、
+  可直接从 Qt 打开（`QDesktopServices.openUrl`）。
+* 报告不写入仓库，也不上传：每次按输入 EIS 文件名在**源文件同目录**生成。
+
+新增 `src/core/circuit_report.py`（不依赖 Qt，可单独调用）：
+
+```
+default_report_path(source_path) -> "<同目录>/<stem>_EIS_Analysis_Report.html"
+build_fit_report_html(search_result, selected_index=0, *, source_name="", generated_at=None) -> str
+write_fit_report(search_result, selected_index, path, *, source_name="", generated_at=None) -> str
+```
+
+## 86.2 报告内容
+
+输入为 `CircuitSearchResult` + `selected_index`（默认 0，即 BIC 第一候选）；若 selected_index
+不是第一，明确标 `所选候选 #N（不是搜索第一行）`。报告各节：
+
+1. **头部与摘要**：源文件名、生成时间、软件名称；所选候选编号、公式、BIC/ΔBIC/AICc/R²/
+   p/元件数、feasible/refined/origin、flags 徽标；若 feasible=False 显示醒目的警告。
+2. **数据与搜索概况**：有效频点 N、频率范围、候选总数、最佳可行候选公式、实际 τ hints。
+3. **所选电路与拟合结果**：公式、canonical、R²、RMSE、相对 RMSE、chi2/dof、加权 chi²、
+   dof、BIC、AICc；参数表（Parameter/Value/Unit/Std. Error/Rel. Std. Error，含单位与
+   不可估计时的“—”）；若有 derived 则额外表（通用 DSL 候选 derived 为空）。
+4. **自动诊断与风险提示**：列出所有 flags，并按 `FLAG_EXPLANATIONS` 给出中文解释
+   （not_converged/near_boundary/stderr_unavailable/high_stderr/high_correlation/
+   residual_structure/duplicate_tau/tau_outside_band）；无 flags 则明确说“自动诊断未发现
+   flags，仍需物理判断”。另有提示：flags 是警告、不自动淘汰；“BIC 第一”不是绝对正确。
+5. **拟合图**：Nyquist（实测散点+拟合线，等比例）、Bode（|Z| log-log 与相位 semilogx）、
+   相对残差（Re/Im 的残差/|Z|×100% vs 频率）。用 matplotlib `Figure` +
+   `FigureCanvasAgg` 生成 PNG 再 base64，不触碰 pyplot/Qt 全局后端；`FigureCanvasAgg` 后
+   `figure.savefig(..., bbox_inches="tight")`。三张图计入内嵌图片数。
+6. **候选排名表**：全部候选的 # / Circuit / BIC / ΔBIC / AICc / R² / p / Feasible /
+   Flags / Origin；所选行加 `class="selected"` 高亮；表头/字段足以和搜索结果 UI 对照。
+7. **方法、搜索预算与可复现信息**：加权/loss、参数化与 TRF 多起点说明、config 各预算、
+   n_evaluated/n_refined/rounds/stop_reason、τ hints、success/status/message、n_starts/nfev；
+   BIC/AICc 公式与“工作信息准则（modulus 权重不是测量噪声方差）”的边界声明。
+8. **解释边界**：报告不构成物理机理或统计显著性的证明；高相关/近边界/残差结构时不可孤立
+   解释参数；建议结合实验背景、重复性和残差确认。
+
+示例输出（合成 RC 45 点）约 200 KB，含 3 个 base64 PNG，`build_fit_report_html` 约 1.3 s；
+HTML 用 `<meta charset="utf-8">`、内联样式；打印样式隐藏背景。时间戳默认本地
+`%Y-%m-%d %H:%M:%S`，测试传入固定 generated_at 以免不稳定。
+
+## 86.3 界面集成与生命周期
+
+* `ModCircuitFit` 增加 `current_path`（`load_file` 保存绝对/原始路径）、
+  `_active_candidate_index`、`last_report_path`，以及 UI 控件：
+  - 状态行 `lbl_report_status`（显示 `Analysis report: <basename> (auto-saved)` 或 `(saved)`）；
+  - `btn_save_report`：“💾 Save Analysis Report As...”保存对话框（HTML Files；默认到
+    `last_report_path` 或输入文件同目录的默认报告路径）；
+  - `btn_open_report`：“📄 Open Report”用 `QDesktopServices.openUrl(QUrl.fromLocalFile(...))`
+    打开当前报告；文件不存在时提示。
+* **自动生成时机**：`_apply_candidate` 成功应用一个候选后立即 `_write_auto_report(index)`：
+  默认路径 `default_report_path(current_path)`，生成/覆盖当前选中候选的 HTML。因此
+  Auto Build 完成自动选中第 1 个候选时报告已生成；点击其它候选会按新候选更新同名报告
+  （`_active_candidate_index` 同步）。取消搜索若已有候选也走 `_apply_candidate` 生成报告。
+* 报告生成失败（源目录只读、权限等）：只 emit 日志与把 `lbl_report_status` 置为失败信息，
+  不弹窗阻塞预览；`Save Analysis Report As...` 仍可用（active candidate 有 result 时），
+  可另存到可写目录。`last_report_path` 只在成功写出后设置。
+* 状态清理：`_clear_auto_results` 把 `search_result/active index/last_report_path` 和
+  report 标签归零并禁用报告按钮；`_invalidate_fit` 在模型/选项变化或手动拟合后清
+  active index + 报告状态（不删除已生成的旧文件）；`_run_fit` 手动拟合成功也清报告选择。
+  `_set_auto_running` 搜索运行中禁用 Save/Open；`_refresh_report_buttons` 按
+  `search_result != None && active_index 有效 && candidate.result != None && !running`
+  启用 Save，并在 `last_report_path` 存在时启用 Open。换数据/改 Weighting 自动候选被清后
+  报告状态同步清除。
+* 报告文件是普通 HTML，不能上传/自动外发；没有后台 worker：在候选选择的槽里同步生成
+  （1~2 s），期间按钮状态由 `_auto_running` 仍为 true 或本次调用栈保护；不会修改拟合数值。
+
+## 86.4 验证
+
+新增 `tests/test_circuit_report.py`（4 项）：
+
+* `test_report_has_summary_parameters_metrics_and_embedded_figures`：报告含 DOCTYPE/UTF-8、
+  源名/时间/公式/参数名、R²/RMSE/chi2/dof/BIC/AICc/Std. Error、3 个 base64 PNG、
+  候选排名与“无 flags”提示；
+* `test_report_renders_diagnostics_and_rejects_invalid_selection`：用 `dataclasses.replace`
+  把 flags 改成 residual_structure/high_correlation 后报告含 flag 名与中文解释；
+  index 越界抛 IndexError；候选 result=None/空候选列表抛 ValueError；
+* `test_report_marks_selected_candidate_beyond_the_first`：两个候选的搜索后选 index=1，
+  报告含“所选候选 #2（不是搜索第一行）”并高亮 selected 行；
+* `test_write_fit_report_and_default_report_path`：写嵌套目录成功；固定 generated_at、源名、
+  3 张图存在；默认路径为同目录 `<stem>_EIS_Analysis_Report.html`。
+
+更新 `tests/test_circuit_fit_ui_auto.py`（3 项）：自动搜索完成后断言默认报告文件已存在、
+`last_report_path` 正确、报告含 formula 源名、3 张图、Save/Open 按钮启用、状态显示
+auto-saved 且有日志；`Save Analysis Report As...` 另存成功并更新状态；换数据后报告状态
+清空、按钮禁用；Weighting 改变后报告状态/按钮也被清。
+
+全量回归（报告功能后）：`python -m pytest -c tests\pytest.ini -m "slow or not slow" -q --tb=short`
+—— **通过**：850 项（848 passed、1 xfailed、1 skipped），退出码 0。
+定向报告/电路/UI/布局测试 46 项通过；`tools/lint_probe.py` 0/0/0。
+
+## 86.5 边界与后续
+
+* 只生成 HTML；未直接导出 PDF/DOCX。浏览器“打印为 PDF”可用；若必须原生 Word 报告需另加
+  python-docx（当前依赖里没有）或 docx 模板。
+* 报告内容只基于当前 EIS 数据/搜索/所选候选，不含原始完整 CSV、仪器元数据或外部实验记录；
+  需归档完整原始数据时应同时保存原始文件和拟合/候选 CSV。
+* 自动生成的报告位置在源文件同目录；无写权限时自动保存失败（日志可见、不弹窗），
+  可用 Save As 选可写位置。报告切换候选会覆盖同名自动报告，不保留每个候选的历史版本。
+* 报告生成的 flags 解释是启发式文字，不替代专家判断；BIC/AICc 是工作信息准则；
+  真实 55 条最佳候选普遍 residual_structure 的边界仍然成立。报告不会把自动第一名
+  写成绝对正确。
+* 报告生成同步于 GUI 主线程（约 1~2 s），超大数据/更多图或未来 DOCX 转换应移后台线程。

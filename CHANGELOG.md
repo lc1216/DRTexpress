@@ -9,6 +9,21 @@
 
 ## Unreleased
 
+### 自动拟合后生成分析报告（HTML）
+
+* 新增 `src/core/circuit_report.py`：把 Auto Build 当前选中的候选生成自包含 HTML 报告，含
+  数据/搜索概况、所选电路公式与规范形式、R²/RMSE/相对 RMSE/加权 chi2/dof/BIC/AICc、
+  参数值 ± 标准误差/相对标准误差、诊断 flags 中文解释、完整候选排名表、
+  内嵌 PNG 的 Nyquist/Bode/相对残差图、搜索预算/方法与解释边界。
+* 拟合界面（`src/modules/circuit_fit.py`）：Auto Build 完成或点击候选行后自动在输入
+  EIS 文件同目录写出 `<源文件名>_EIS_Analysis_Report.html`，切换候选时按当前候选更新；
+  新增状态行、`💾 Save Analysis Report As...`（另存 HTML）与 `📄 Open Report`（系统浏览器打开）；
+  加载新文件/更改 Weighting/Robust/手动拟合会重置报告状态（不删除已生成文件）。
+  报告生成失败只日志提示，不阻断候选预览与拟合。
+* 新增 `tests/test_circuit_report.py`（4 项）：报告内容/三项内嵌图/指标/参数/无 flags 提示、
+  flags 与解释/非法选择/失败候选、选中非第一候选的标注、写文件（含嵌套目录）与默认路径。
+  原 `tests/test_circuit_fit_ui_auto.py` 增加自动生成、状态、另存、加载/加权更改清理的断言。
+
 ### EIS 拟合界面接入自动建电路（P4）
 
 * `🔌 EIS Equivalent Circuit Fitting` 页面新增 **`2b. Auto Circuit Builder`**：

@@ -22,7 +22,8 @@ import threading
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QGroupBox,
     QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton, QTableWidget,
@@ -38,6 +39,7 @@ from core.circuit_search import (
     CircuitSearchConfig, CircuitSearchResult, default_seed_circuits,
     export_search_candidates, search_circuits,
 )
+from core.circuit_report import default_report_path, write_fit_report
 from core.io import read_eis
 
 _LOGGER = logging.getLogger(__name__)
@@ -224,9 +226,12 @@ class ModCircuitFit(QWidget):
         self.z_exp = None
         self.fit_result = None
         self.current_filename = ""
+        self.current_path = None
         self.auto_worker = None
         self.search_result = None
         self._auto_running = False
+        self._active_candidate_index = None
+        self.last_report_path = None
         self.plot_panel = CircuitPlotPanel()
         self._init_ui()
 
@@ -388,6 +393,21 @@ class ModCircuitFit(QWidget):
         self.btn_export_candidates.setEnabled(False)
         self.btn_export_candidates.clicked.connect(self._handle_export_candidates)
         ga.addWidget(self.btn_export_candidates)
+        self.lbl_report_status = QLabel("Analysis report: not generated yet.")
+        self.lbl_report_status.setWordWrap(True)
+        self.lbl_report_status.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        ga.addWidget(self.lbl_report_status)
+        report_buttons = QHBoxLayout()
+        self.btn_save_report = QPushButton("💾 Save Analysis Report As...")
+        self.btn_save_report.setEnabled(False)
+        self.btn_save_report.clicked.connect(self._handle_save_report)
+        report_buttons.addWidget(self.btn_save_report, 1)
+        self.btn_open_report = QPushButton("📄 Open Report")
+        self.btn_open_report.setEnabled(False)
+        self.btn_open_report.clicked.connect(self._handle_open_report)
+        report_buttons.addWidget(self.btn_open_report)
+        ga.addLayout(report_buttons)
         lay.addWidget(grp_auto)
 
         # ---- 3. 结果
@@ -435,6 +455,7 @@ class ModCircuitFit(QWidget):
         self.freq = np.asarray(eis.freq, dtype=float).copy()
         self.z_exp = np.asarray(eis.z_exp, dtype=complex).copy()
         self.current_filename = os.path.splitext(os.path.basename(str(path)))[0]
+        self.current_path = str(path)
         self.fit_result = None
         for note in (eis.notes or []):
             self.log_ready.emit(f"ℹ️ {note}")
@@ -475,6 +496,12 @@ class ModCircuitFit(QWidget):
         self._invalidate_fit()
 
     def _invalidate_fit(self):
+        self._active_candidate_index = None
+        self._clear_report_state(
+            "Select an automatic candidate to generate its analysis report."
+            if getattr(self, "search_result", None) is not None
+            else "Analysis report: not generated yet."
+        )
         if getattr(self, "fit_result", None) is not None:
             self.fit_result = None
             self._clear_table("")
@@ -523,6 +550,9 @@ class ModCircuitFit(QWidget):
         else:
             self.lbl_candidate_detail.setText(
                 "Manual fit selected. Click Auto Build to generate circuits automatically.")
+        self._active_candidate_index = None
+        self._clear_report_state(
+            "Manual fit selected; the analysis report is generated from automatic candidates.")
         self._show_result(result)
         self.plot_panel.set_result(result)
         self.btn_export_fit.setEnabled(True)
@@ -573,15 +603,38 @@ class ModCircuitFit(QWidget):
             (not self._auto_running) and self.search_result is not None
             and bool(self.search_result.candidates)
         )
+        self._refresh_report_buttons()
+
+    def _refresh_report_buttons(self):
+        index = self._active_candidate_index
+        has_result = (
+            self.search_result is not None and index is not None
+            and 0 <= index < len(self.search_result.candidates)
+            and self.search_result.candidates[index].result is not None
+        )
+        self.btn_save_report.setEnabled((not self._auto_running) and has_result)
+        self.btn_open_report.setEnabled(
+            (not self._auto_running) and has_result
+            and bool(self.last_report_path) and os.path.exists(self.last_report_path)
+        )
+
+    def _clear_report_state(self, message: str = "Analysis report: not generated yet."):
+        self.last_report_path = None
+        if hasattr(self, "lbl_report_status"):
+            self.lbl_report_status.setText(message)
+            self.lbl_report_status.setToolTip("")
+            self._refresh_report_buttons()
 
     def _clear_auto_results(self, message: str = "No automatic candidate selected yet."):
         self.search_result = None
+        self._active_candidate_index = None
         self.table_candidates.blockSignals(True)
         self.table_candidates.clearContents()
         self.table_candidates.setRowCount(0)
         self.table_candidates.blockSignals(False)
         self.lbl_candidate_detail.setText(message)
         self.btn_export_candidates.setEnabled(False)
+        self._clear_report_state()
 
     def _start_auto_search(self):
         if self._auto_running:
@@ -705,11 +758,13 @@ class ModCircuitFit(QWidget):
 
     def _apply_candidate(self, candidate, index: int):
         self.lbl_candidate_detail.setText(self._candidate_details(candidate, index))
+        self._active_candidate_index = index
         if candidate.result is None:
             self.fit_result = None
             self._clear_table("Selected candidate failed to fit.")
             self.btn_export_fit.setEnabled(False)
             self.plot_panel.clear_result()
+            self._clear_report_state("No analysis report: selected candidate failed to fit.")
             self.log_ready.emit(
                 f"⚠️ 自动候选 #{index + 1} 拟合失败: {candidate.error}")
             return
@@ -720,6 +775,81 @@ class ModCircuitFit(QWidget):
         self.log_ready.emit(
             f"🧠 已选择自动候选 #{index + 1}: {candidate.formula} | "
             f"R2={candidate.result.r2:.6f} | BIC={candidate.bic:.3f}")
+        self._write_auto_report(index)
+
+    def _default_report_file(self) -> str:
+        if self.current_path:
+            return default_report_path(self.current_path)
+        base = self.current_filename or "EIS"
+        return os.path.join(os.getcwd(), f"{base}_EIS_Analysis_Report.html")
+
+    def _source_display_name(self) -> str:
+        if self.current_path:
+            return os.path.basename(self.current_path)
+        return self.current_filename or "(未提供文件名)"
+
+    def _write_auto_report(self, index: int) -> bool:
+        if self.search_result is None:
+            return False
+        target = self._default_report_file()
+        try:
+            write_fit_report(self.search_result, index, target,
+                             source_name=self._source_display_name())
+        except Exception as exc:               # noqa: BLE001 - 报告失败反馈到日志，不中断预览
+            self.last_report_path = None
+            self.lbl_report_status.setText(f"Automatic report failed: {exc}")
+            self.lbl_report_status.setToolTip("")
+            self._refresh_report_buttons()
+            self.log_ready.emit(f"❌ 自动生成分析报告失败: {exc}")
+            return False
+        self.last_report_path = target
+        self.lbl_report_status.setText(
+            f"Analysis report: {os.path.basename(target)} (auto-saved)")
+        self.lbl_report_status.setToolTip(target)
+        self._refresh_report_buttons()
+        self.log_ready.emit(f"📝 已生成分析报告: {target}")
+        return True
+
+    def _handle_save_report(self):
+        index = self._active_candidate_index
+        if self.search_result is None or index is None:
+            QMessageBox.information(
+                self, "Save Analysis Report",
+                "请先完成 Auto Build 并选择一个候选，再保存分析报告。")
+            return
+        candidate = self.search_result.candidates[index]
+        if candidate.result is None:
+            QMessageBox.information(self, "Save Analysis Report",
+                                    "所选候选拟合失败，没有可写的分析报告。")
+            return
+        default_name = self.last_report_path or self._default_report_file()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Analysis Report", default_name,
+            "HTML Files (*.html);;All Files (*)")
+        if not path:
+            return
+        try:
+            write_fit_report(self.search_result, index, path,
+                             source_name=self._source_display_name())
+        except Exception as exc:               # noqa: BLE001 - 落盘错误反馈到日志/弹窗
+            self.log_ready.emit(f"❌ 保存分析报告失败: {exc}")
+            QMessageBox.warning(self, "Save Analysis Report", f"保存失败：{exc}")
+            return
+        self.last_report_path = path
+        self.lbl_report_status.setText(
+            f"Analysis report: {os.path.basename(path)} (saved)")
+        self.lbl_report_status.setToolTip(path)
+        self._refresh_report_buttons()
+        self.log_ready.emit(f"📝 已保存分析报告: {path}")
+
+    def _handle_open_report(self):
+        path = self.last_report_path
+        if not path or not os.path.exists(path):
+            QMessageBox.information(self, "Open Analysis Report",
+                                    "尚未生成分析报告；请先完成 Auto Build。")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(path))):
+            self.log_ready.emit(f"⚠️ 无法用系统浏览器打开分析报告: {path}")
 
     def _handle_export_candidates(self):
         if self.search_result is None or not self.search_result.candidates:
