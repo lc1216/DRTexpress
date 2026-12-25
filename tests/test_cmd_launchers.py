@@ -57,6 +57,7 @@ def test_gui_launcher_dry_run_resolves_python_and_passes_args(tmp_workdir):
     assert result.returncode == 0, output
     assert "[DRTexpress] Mode: gui" in output
     assert "main.py" in output
+    assert os.path.join("src", "main.py") in output
     assert "--demo" in output
     assert "hello world" in output          # 含空格的参数保持完整（会被引号包住）
     assert "python" in output.lower()

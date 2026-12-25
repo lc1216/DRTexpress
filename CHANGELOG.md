@@ -9,6 +9,21 @@
 
 ## Unreleased
 
+### 仓库布局重构（根目录只保留 git / md / cmd）
+
+* 根目录不再保留 Python 源码与配置文件：`main.py`、`drtcli.py`、`core/`、`modules/`、
+  `style/` 全部迁入 `src/`；根目录现在只有子目录、`.gitignore`/`.gitattributes`、
+  Markdown 文档和两个 `.cmd` 启动器。
+* 测试夹具与配置迁入 `tests/`（`conftest.py`、`pytest.ini`）；依赖与打包配置迁入
+  `packaging/`（`requirements.txt`、`pyproject.toml`、`DRTexpress.spec`、运行时钩子）；
+  `Instruction manual.txt` 迁入 `docs/`。
+* 所有引用同步更新：
+  - cmd 启动器自动定位并运行 `src\main.py` / `src\drtcli.py`；
+  - 测试：`python -m pytest -c tests\pytest.ini`；依赖：`pip install -r packaging\requirements.txt`；
+  - 打包：`python -m PyInstaller --noconfirm packaging\DRTexpress.spec`；
+  - `tools/lint_probe.py`、`tools/coverage_probe.py`、CI 与 `tests/test_app_safety_net.py` 同步新路径。
+* 新增 `tests/test_repo_layout.py`（3 项）锁定根目录白名单与各子目录布局。
+
 ### Windows cmd 启动器（无需 exe）
 
 * 新增 `Start-DRTexpress.cmd`（双击启动 GUI，参数原样传给 `main.py`）与

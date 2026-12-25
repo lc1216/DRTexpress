@@ -10,8 +10,8 @@
 
 项目自带两个 `.cmd` 启动器，直接运行源码，不依赖 PyInstaller 打包产物：
 
-* **`Start-DRTexpress.cmd`**：双击或在 cmd 中运行，启动图形界面；后面的参数会原样传给 `main.py`。
-* **`drtcli.cmd`**：无头命令行包装（等价于 `python drtcli.py ...`），例如：
+* **`Start-DRTexpress.cmd`**：双击或在 cmd 中运行，启动图形界面；后面的参数会原样传给 `src\main.py`。
+* **`drtcli.cmd`**：无头命令行包装（等价于 `python src\drtcli.py ...`），例如：
 
   ```cmd
   drtcli.cmd presets
@@ -37,31 +37,30 @@
 ## 安装、运行与测试
 
 ```powershell
-# 1) 安装依赖（任选其一）
-pip install -r requirements.txt
-pip install -e .            # 或：可编辑安装，随后可直接运行 drtexpress
+# 1) 安装依赖
+pip install -r packaging\requirements.txt
 
 # 2) 启动界面
-python main.py              # 或（安装后）drtexpress
+python src\main.py          # 或直接用 Start-DRTexpress.cmd
 
-# 3) 运行测试
-python -m pytest              # 快集：368 项，实测 3 分 34 秒（跳过标记为 slow 的重测试）
-python -m pytest -m "slow or not slow"   # 全量：398 项，约 12~13 分钟 —— 提交/合并前跑这条
+# 3) 运行测试（配置文件在 tests\pytest.ini，需用 -c 指定）
+python -m pytest -c tests\pytest.ini              # 快集（跳过标记为 slow 的重测试）
+python -m pytest -c tests\pytest.ini -m "slow or not slow"   # 全量 —— 提交/合并前跑这条
 #   注意：PowerShell 会把 -m "" 里的空字符串吞掉（报 "expected one argument"），
 #   所以这里写成语义等价的 "slow or not slow"。cmd/bash 下 -m "" 也可以。
-python -m pytest -m slow       # 只跑重测试
+python -m pytest -c tests\pytest.ini -m slow       # 只跑重测试
 
 # 3b) 静态检查与覆盖率（两者都是 stdlib 实现，不需要装 ruff/coverage；
-#     装了的话 pyproject.toml 里已配好 `ruff check .` 与 `pytest --cov`）
+#     装了的话 packaging/pyproject.toml 里已配好 ruff 规则）
 python tools/lint_probe.py     # 未使用 import / 宽泛吞异常 / 库内 print
 python tools/coverage_probe.py # 行覆盖率（sys.settrace；默认跑快集）
 
 # 4) 无头命令行（不需要 Qt，适合脚本化批处理与回归）
-python drtcli.py inspect <file>...            # 数据体检：解析判断 + Lin-KK 结论 + 去点建议
-python drtcli.py invert --config <模板.txt> --input <文件或目录>... --output <目录> [--prefix P] [--jobs N] [--robustness]
+python src\drtcli.py inspect <file>...            # 数据体检：解析判断 + Lin-KK 结论 + 去点建议
+python src\drtcli.py invert --config <模板.txt> --input <文件或目录>... --output <目录> [--prefix P] [--jobs N] [--robustness]
 #    退出码：0 全部成功 / 1 有文件被跳过 / 2 致命错误（模板非法或没有可处理文件）
 #    --jobs N：并发处理文件（优先进程池，受限环境自动退回线程池）。结果与串行逐值一致。
-#    （GUI 批量模块的 Jobs 微调框与此走同一份实现 core/parallel，默认 1 = 串行）
+#    （GUI 批量模块的 Jobs 微调框与此走同一份实现 src/core/parallel，默认 1 = 串行）
 #    Ctrl+C 会先收尾：已完成的谱仍写出汇总表，退出码 130（128+SIGINT）
 #    --robustness：额外评估峰稳健性（每谱约 9 次反演，约 3~5 秒）
 #    --preset "名字"：用参数预设代替模板（drtcli presets 可列出全部）
@@ -133,11 +132,16 @@ drtcli project compare <目录A> <目录B> [--tolerance 1e-9]       # 逐谱逐�
 
 开发说明：
 
-* 测试配置在 `pytest.ini`；`conftest.py` 提供 `qapp`（无头 Qt）与 `tmp_workdir` 夹具。
+* 目录布局：根目录只保留 `.gitignore`/`.gitattributes`、Markdown 文档与 `.cmd` 启动器；
+  Python 源码在 `src/`（`main.py`、`drtcli.py`、`core/`、`modules/`、`style/`），
+  测试与 pytest 配置在 `tests/`（`conftest.py`、`pytest.ini`），依赖与打包配置在
+  `packaging/`（`requirements.txt`、`pyproject.toml`、`DRTexpress.spec`、运行时钩子），
+  使用手册在 `docs/`。
+* 测试配置在 `tests/pytest.ini`；`tests/conftest.py` 把 `src/` 加入 `sys.path`，并提供 `qapp`（无头 Qt）与 `tmp_workdir` 夹具。
   夹具刻意不使用 pytest 的 `tmp_path`：部分 Windows 环境下 `tempfile.mkdtemp()` 生成的目录
   连创建进程都无法访问，而 `os.makedirs` 正常，故测试自建临时目录并在同进程内清理。
-* 代码分层：`core/`（配置 schema、唯一反演引擎、Lin-KK、统一读取层、数值内核）与
-  `modules/`（五个界面模块）。界面只调用 `core` 的公开函数，不自己实现数值逻辑。
+* 代码分层：`src/core/`（配置 schema、唯一反演引擎、Lin-KK、统一读取层、数值内核）与
+  `src/modules/`（五个界面模块）、`src/style/`（绘图样式）。界面只调用 `core` 的公开函数，不自己实现数值逻辑。
 * CI：`.github/workflows/tests.yml` 在 Python 3.10 / 3.12 上以 `QT_QPA_PLATFORM=offscreen` 跑全量测试。
 * `tools/convert.py` 是与主程序无关的独立小工具（两列互换），不随包分发。
 
@@ -283,7 +287,7 @@ Nyquist 弧不会被拉长；取消勾选则回到 Ratio (H:W) 决定画框形�
 里填 `#RRGGBB` 或 `R,G,B`（0~255），或点 🎨 用取色器；此时色标两端会自动出现箭头。
 留空表示用色阶自身的首/末色。平台日志会报
 `色标 color 0 ~ 20（低于下限 N 点、高于上限 M 点按边界颜色）`，被压到边界的点数一目了然。
-颜色范围/颜色解析/曲线样式的实现都在 `style/` 包里（`colors.py` / `curves.py`，不依赖 Qt）。
+颜色范围/颜色解析/曲线样式的实现都在 `src/style/` 包里（`colors.py` / `curves.py`，不依赖 Qt）。
 
 **每个频点都会画出标记**（不做稀疏化）。若某条谱的点数看起来偏少，平台日志会给
 `ℹ️ EIS 读取说明`：常见原因是**同一频率出现多次**（分段数据的接缝处），
@@ -583,7 +587,7 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
 
 
 6. **单谱与批量的结果为什么必须一致？**
-* 两者共用同一个反演引擎（`core/inversion.py`），参数也来自同一份 schema（`*_Parameters.txt` 带 `Schema_Version`）。
+* 两者共用同一个反演引擎（`src/core/inversion.py`），参数也来自同一份 schema（`*_Parameters.txt` 带 `Schema_Version`）。
   如果你发现同一份数据在两边算出的 $R_\infty$ 或 $\gamma$ 不同，那是缺陷而不是特性，请连同数据一并反馈。
 
 
@@ -599,10 +603,10 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
 pip install pyinstaller
 ```
 
-然后在本仓库根目录（与 `main.py` 同级）执行：
+然后在本仓库根目录执行（spec 位于 `packaging/`，会自动定位 `src/main.py` 与 `src/`）：
 
 ```powershell
-python -m PyInstaller --noconfirm --clean DRTexpress.spec
+python -m PyInstaller --noconfirm --clean packaging\DRTexpress.spec
 ```
 
 产物在 `dist\DRTexpress\`，双击 `dist\DRTexpress\DRTexpress.exe` 即可；
@@ -616,7 +620,7 @@ python -m PyInstaller --noconfirm --clean DRTexpress.spec
 | 排查缺库 | 直接看 `_internal` | 难 |
 | 分发 | 整个文件夹 | 一个 exe |
 
-要单文件版：把 `DRTexpress.spec` 末尾的 `EXE(..., exclude_binaries=True, ...)` 与
+要单文件版：把 `packaging\DRTexpress.spec` 末尾的 `EXE(..., exclude_binaries=True, ...)` 与
 `COLLECT(...)` 换成 `EXE(pyz, a.scripts, a.binaries, a.datas, [], name="DRTexpress", console=False)`。
 
 ### 打包时踩过的三个坑（已在 spec 里处理好）

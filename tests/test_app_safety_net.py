@@ -12,10 +12,11 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_ROOT = REPO_ROOT / "src"
 
 CHILD_SCRIPT = '''
 import os, sys
-sys.path.insert(0, {repo_root!r})
+sys.path.insert(0, {src_root!r})
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
@@ -47,7 +48,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 def test_exception_in_slot_does_not_kill_the_process(qapp, tmp_workdir):
     """槽里抛异常后：进程必须正常退出（而非 abort），且异常被记录。"""
     child = tmp_workdir / "child_slot_boom.py"
-    child.write_text(CHILD_SCRIPT.format(repo_root=str(REPO_ROOT)), encoding="utf-8")
+    child.write_text(CHILD_SCRIPT.format(src_root=str(SRC_ROOT)), encoding="utf-8")
     result_file = tmp_workdir / "child_result.txt"
     log_file = tmp_workdir / "child_log.txt"
 

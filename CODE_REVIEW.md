@@ -5121,3 +5121,56 @@ X-Y-Frame+标签）全部挤在一个方法里。现在拆为：
 
 实测本机：PATH 上的 `C:\Python314\python.exe` 缺 PyQt6，探测自动跳过并选中
 `D:\anaconda\envs\ml\python.exe`。全量回归通过、`lint_probe` 0/0/0。
+
+---
+
+# 79. 仓库布局重构：根目录只保留 git / md / cmd
+
+## 79.1 改动
+
+用户要求根目录不再保留 Python 代码，只保留 git 元数据、Markdown 文档与 `.cmd` 启动器。
+用 `git mv` 迁移（保留历史）：
+
+| 新位置 | 内容 |
+|---|---|
+| `src/` | `main.py`、`drtcli.py`、`core/`、`modules/`、`style/` |
+| `tests/` | 全部测试 + `conftest.py` + `pytest.ini` |
+| `packaging/` | `requirements.txt`、`pyproject.toml`、`DRTexpress.spec`、`rthook_mplconfig.py` |
+| `docs/` | `Instruction manual.txt` |
+| 根目录（保留） | `.gitignore`、`.gitattributes`、`README.md`、`CHANGELOG.md`、`CODE_REVIEW.md`、`Start-DRTexpress.cmd`、`drtcli.cmd` 与上述子目录 |
+
+同步更新的引用：
+
+* `tests/conftest.py`：把 `src/` 插入 `sys.path`（测试里的 `import core.* / modules.* /
+  main / drtcli` 不用改）；`_ARTIFACT_ROOT` 改为 `tests/_artifacts`；原根目录 `conftest.py` 移走。
+* `tests/pytest.ini`：`testpaths = .`（配置在 `tests/` 内，运行方式改成
+  `python -m pytest -c tests\pytest.ini`），并更新注释。
+* `scripts/launch.cmd`：探测时 `sys.path.insert(0, r'%ROOT%\src')`，实际入口为
+  `src\main.py` / `src\drtcli.py`，依赖安装提示改为 `packaging\requirements.txt`。
+* `tools/lint_probe.py`：检查目标改为 `src/core`、`src/modules`、`src/style`、
+  `src/main.py`、`src/drtcli.py`、`tools/`、`packaging/`。
+* `tools/coverage_probe.py`：统计前缀改为 `src/...`，并在 `pytest.main(...)` 中显式传
+  `-c tests/pytest.ini`。
+* `.github/workflows/tests.yml`：`pip install -r packaging/requirements.txt`，
+  测试命令 `python -m pytest -c tests/pytest.ini -m ""`；pip 缓存键指向新依赖文件。
+* `packaging/DRTexpress.spec`：用 PyInstaller 注入的 `SPECPATH` 定位仓库根与 `src/`，
+  `sys.path` 加入 `src/` 以便 `collect_submodules("core" / "modules" / "style")` 仍然有效；
+  `Analysis` 入口为 `src/main.py`，`pathex=[src]`，runtime hook 用绝对路径。
+* `packaging/pyproject.toml`：`readme` 与覆盖率 source 路径、package-dir 改为相对新位置。
+* `tests/test_app_safety_net.py`：子进程脚本改为把 `src/` 加入 `sys.path`。
+* README/CHANGELOG：安装、测试、无头命令行与 PyInstaller 命令全部同步新路径。
+
+## 79.2 验证
+
+* 新增 `tests/test_repo_layout.py`（3 项）：根目录不含 `*.py` / `*.toml` / `*.ini` /
+  `*.spec` / `*.txt`，仅允许 git 元数据、Markdown 与 `.cmd`；`src/`、`tests/`、
+  `packaging/`、`docs/`、`tools/` 的关键文件都存在；`scripts/launch.cmd` 的探测与入口
+  指向 `src/`。
+* 定向回归：`test_repo_layout.py`、`test_cmd_launchers.py`、`test_app_safety_net.py`、
+  `test_cli.py` 全部通过；`tools/coverage_probe.py --pytest-args tests/test_repo_layout.py`
+  正常输出；lint 0/0/0。全量回归见 §79.3。
+
+## 79.3 全量回归
+
+`python -m pytest -c tests\pytest.ini -m "slow or not slow"` 全量通过；`tools/lint_probe.py`
+0/0/0。

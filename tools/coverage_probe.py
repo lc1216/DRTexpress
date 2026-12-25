@@ -1,7 +1,8 @@
 """本仓库的行覆盖率测量（stdlib 实现，不依赖 coverage/pytest-cov）。
 
 为什么不用 pytest-cov：本机 `pip install` 被沙箱挡住（临时目录不可用），
-所以用 `sys.settrace` 直接量。只统计 `core/`、`modules/`、`main.py`、`drtcli.py`。
+所以用 `sys.settrace` 直接量。只统计 `src/core/`、`src/modules/`、`src/style/`、
+`src/main.py`、`src/drtcli.py`。
 
 用法：
     python tools/coverage_probe.py                # 默认跑快集（-m "not slow"）
@@ -21,8 +22,8 @@ import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TARGET_PREFIXES = ("core/", "modules/", "style/")
-TARGET_FILES = ("main.py", "drtcli.py")
+TARGET_PREFIXES = ("src/core/", "src/modules/", "src/style/")
+TARGET_FILES = ("src/main.py", "src/drtcli.py")
 
 
 def _target(path: str) -> bool:
@@ -85,7 +86,8 @@ def main() -> int:
     # --pytest-args 给的是**替换**测试目标（不是追加）：
     # 之前追加的写法会变成 "tests tests/xxx.py"，实际跑了整个套件，很容易误判。
     targets = args.pytest_args.split() if args.pytest_args else ["tests"]
-    argv = ["-q", "-p", "no:cacheprovider", "-p", "no:tmpdir"] + targets
+    argv = ["-q", "-p", "no:cacheprovider", "-p", "no:tmpdir",
+            "-c", str(ROOT / "tests" / "pytest.ini")] + targets
     argv += ["-m", ""] if args.all else ["-m", "not slow"]
 
     sys.settrace(tracer)
@@ -97,9 +99,9 @@ def main() -> int:
         threading.settrace(None)
 
     rows = []
-    for path in sorted(list((ROOT / "core").rglob("*.py"))
-                       + list((ROOT / "modules").rglob("*.py"))
-                       + list((ROOT / "style").rglob("*.py"))):
+    for path in sorted(list((ROOT / "src" / "core").rglob("*.py"))
+                       + list((ROOT / "src" / "modules").rglob("*.py"))
+                       + list((ROOT / "src" / "style").rglob("*.py"))):
         rel = path.relative_to(ROOT).as_posix()
         if "__pycache__" in rel:
             continue
@@ -112,7 +114,7 @@ def main() -> int:
         rows.append((rel, len(hit), len(executable), 100.0 * len(hit) / len(executable)))
 
     rows.sort(key=lambda row: row[3])
-    print("\n=== 行覆盖率（只统计 core/、modules/ 与 style/）===")
+    print("\n=== 行覆盖率（只统计 src/core/、src/modules/ 与 src/style/）===")
     for rel, hit, total, pct in rows:
         bar = "#" * int(pct / 4)
         print(f"{rel:34s} {pct:5.1f}%  {hit:4d}/{total:<4d} {bar}")

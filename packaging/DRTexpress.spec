@@ -1,9 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller 打包配置（目录版，推荐）。
 
-用法（仓库根目录，与 main.py 同级）：
+用法（仓库根目录）：
 
-    python -m PyInstaller --noconfirm DRTexpress.spec
+    python -m PyInstaller --noconfirm packaging\DRTexpress.spec
 
 产物：dist/DRTexpress/DRTexpress.exe（整个文件夹一起拷给用户）
 
@@ -17,7 +17,7 @@
 单文件版运行时要解包到 %TEMP%，若 TEMP 不可写会报
 "Failed to create parent directory structure"。
 
-命令行工具 drtcli.py 想单独打包：复制本文件，把 ["main.py"] 改成 ["drtcli.py"]、
+命令行工具 src/drtcli.py 想单独打包：复制本文件，把入口改成 src/drtcli.py、
 name 改成 "drtcli"、console 改成 True。
 """
 
@@ -26,6 +26,13 @@ import os
 import sys
 
 from PyInstaller.utils.hooks import collect_submodules
+
+# spec 位于 packaging/，应用源码位于同级的 src/；全部用绝对路径，避免依赖当前目录。
+_SPEC_DIR = SPECPATH
+_REPO_ROOT = os.path.dirname(_SPEC_DIR)
+_SRC_DIR = os.path.join(_REPO_ROOT, "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
 
 # ---------------------------------------------------------------- 本项目模块
 _hidden = (
@@ -81,15 +88,15 @@ if os.path.isdir(_conda_bin):
         _binaries.append((dll, "."))
 
 a = Analysis(
-    ["main.py"],
-    pathex=[],
+    [os.path.join(_SRC_DIR, "main.py")],
+    pathex=[_SRC_DIR],
     binaries=_binaries,
     datas=[],                       # 项目无 qss/图标等外部资源
     hiddenimports=_hidden,
     hookspath=[],
     hooksconfig={},
     # 把 matplotlib 缓存指到 %LOCALAPPDATA%，避免在程序目录生成 tmpXXXX
-    runtime_hooks=[os.path.join("packaging", "rthook_mplconfig.py")],
+    runtime_hooks=[os.path.join(_SPEC_DIR, "rthook_mplconfig.py")],
     excludes=_excludes,
     noarchive=False,
 )

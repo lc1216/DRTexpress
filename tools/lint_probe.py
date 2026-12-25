@@ -1,8 +1,9 @@
 """本仓库的静态检查（stdlib 实现，不依赖 ruff）。
 
 为什么不用 ruff：本机 `pip install ruff` 被沙箱挡住（临时目录不可用，退出码 1），
-因此把**最高价值的几条检查**用 ast 自己实现，并把 ruff 的配置写进 pyproject.toml ——
-装了 ruff 之后 `ruff check .` 直接可用。
+因此把**最高价值的几条检查**用 ast 自己实现，并把 ruff 的配置写进
+packaging/pyproject.toml（`ruff check --config packaging/pyproject.toml .`）。
+源码位于 src/，tools/ 与 packaging/ 也纳入检查。
 
 检查项（都是真会咬人的）：
 1. F401 未使用的 import；
@@ -19,8 +20,8 @@ import ast
 import sys
 from pathlib import Path
 
-TARGET_DIRS = ("core", "modules", "style", "packaging")
-TARGET_FILES = ("main.py", "drtcli.py", "tools")
+TARGET_DIRS = ("src/core", "src/modules", "src/style", "packaging")
+TARGET_FILES = ("src/main.py", "src/drtcli.py", "tools")
 SKIP_PARTS = {"__pycache__", ".git", "tests"}
 
 

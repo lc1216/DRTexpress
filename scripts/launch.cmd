@@ -6,8 +6,8 @@ for %%I in ("%~dp0..") do set "ROOT=%%~fI"
 
 set "MODE=%DRTEXPRESS_APP_MODE%"
 if not defined MODE set "MODE=gui"
-if /i "%MODE%"=="cli" set "PROBE=import sys; sys.path.insert(0, r'%ROOT%'); import drtcli"
-if /i not "%MODE%"=="cli" set "PROBE=import sys; sys.path.insert(0, r'%ROOT%'); import main"
+if /i "%MODE%"=="cli" set "PROBE=import sys; sys.path.insert(0, r'%ROOT%\src'); import drtcli"
+if /i not "%MODE%"=="cli" set "PROBE=import sys; sys.path.insert(0, r'%ROOT%\src'); import main"
 
 set "PY_CMD="
 set "PY_ARGS="
@@ -60,7 +60,7 @@ if defined PY_CMD goto :run
 echo [DRTexpress] No usable Python environment found.
 echo.
 echo   Install dependencies in a Python 3.10+ environment:
-echo     python -m pip install -r "%ROOT%\requirements.txt"
+echo     python -m pip install -r "%ROOT%\packaging\requirements.txt"
 echo   or point DRTEXPRESS_PYTHON at a working interpreter, e.g.:
 echo     set DRTEXPRESS_PYTHON=D:\anaconda\envs\ml\python.exe
 echo   (conda environments are searched for name "%CENV%"; override with DRTEXPRESS_CONDA_ENV)
@@ -70,21 +70,21 @@ exit /b 1
 if not defined DRTEXPRESS_DRY_RUN goto :launch
 echo [DRTexpress] Mode: %MODE%
 echo [DRTexpress] Python: "%PY_CMD%" %PY_ARGS%
-if /i "%MODE%"=="cli" echo [DRTexpress] Entry: "%ROOT%\drtcli.py" %*
-if /i not "%MODE%"=="cli" echo [DRTexpress] Entry: "%ROOT%\main.py" %*
+if /i "%MODE%"=="cli" echo [DRTexpress] Entry: "%ROOT%\src\drtcli.py" %*
+if /i not "%MODE%"=="cli" echo [DRTexpress] Entry: "%ROOT%\src\main.py" %*
 echo [DRTexpress] Args: %*
 exit /b 0
 
 :launch
 pushd "%ROOT%"
 if /i "%MODE%"=="cli" goto :run_cli
-"%PY_CMD%" %PY_ARGS% "%ROOT%\main.py" %*
+"%PY_CMD%" %PY_ARGS% "%ROOT%\src\main.py" %*
 set "RC=%errorlevel%"
 popd
 exit /b %RC%
 
 :run_cli
-"%PY_CMD%" %PY_ARGS% "%ROOT%\drtcli.py" %*
+"%PY_CMD%" %PY_ARGS% "%ROOT%\src\drtcli.py" %*
 set "RC=%errorlevel%"
 popd
 exit /b %RC%

@@ -1,7 +1,8 @@
-"""pytest 全局配置：无头运行 Qt（offscreen），并保证仓库根目录在 sys.path 上。
+"""pytest 全局配置：无头运行 Qt（offscreen），并把 src/ 加入 sys.path。
 
-放在仓库根目录是有意的：pytest 会把 conftest.py 所在目录插入 sys.path，
-这样 tests/ 下的用例可以 import core.* / modules.* / main。
+源码现在集中在 src/（core/、modules/、style/、main.py、drtcli.py），
+因此由本 conftest 显式把 src/ 放进 sys.path，tests/ 下的用例可继续
+使用 `import core.*` / `import modules.*` / `import main` 等写法。
 """
 
 import os
@@ -10,12 +11,17 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import shutil
+import sys
 import uuid
 from pathlib import Path
 
 import pytest
 
-_ARTIFACT_ROOT = Path(__file__).resolve().parent / "tests" / "_artifacts"
+_TESTS_DIR = Path(__file__).resolve().parent
+_SRC_DIR = _TESTS_DIR.parent / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+_ARTIFACT_ROOT = _TESTS_DIR / "_artifacts"
 
 
 @pytest.fixture(scope="session")
