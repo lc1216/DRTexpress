@@ -212,6 +212,9 @@ class WorkstationPlatform(QMainWindow):
             if hasattr(self, "_splitter"):
                 store.setValue("window/splitter", self._splitter.saveState())
             for instance in getattr(self, "module_cache", {}).values():
+                shutdown = getattr(instance, "shutdown", None)
+                if callable(shutdown):
+                    shutdown()
                 save_view = getattr(instance, "save_view_settings", None)
                 if callable(save_view):
                     save_view()

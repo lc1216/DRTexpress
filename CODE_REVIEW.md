@@ -5831,3 +5831,129 @@ structure 并精修 5 个候选。
   已通过“先铺开 τ 布局再补 alpha 变体”缓解，但不能保证所有数据。
 * 真实 55 条搜索耗时较长（每条十几到三十余秒，取决于候选/优化失败重试）；尚未做并行
   批处理/缓存/取消（P4 或后续）。
+
+---
+
+# 85. P4：把自动建电路接进 EIS 拟合界面（后台线程、候选表、扩展预设）
+
+## 85.1 范围与布局
+
+上一轮只交付了 P3 核心；用户截图里仍只有 4 个模型，因为 UI 尚未接入。本轮在
+`src/modules/circuit_fit.py` 把 P3 接到界面，同时把手动下拉框扩展到 15 个可选拓扑：
+
+* **4 个命名模型**（原接口不变）：`R(RC)` 默认、`R(RQ)`、`R(RQ)(RQ)`、`R(RQ)W`。
+* **11 个扩展预设**（`default_seed_circuits()[4:]`）：`(Cdl∥Rct)+Rs+W`、2×RC、RC+RQ、
+  L+RQ、L+RC、RQ/RC+Ws/Wo、2RQ+W、2RC+W。它们通过 `QComboBox.addItem(label, userData=CircuitNode)`
+  加入同一个 `dd_model`；`_on_model_changed` 对 DSL 节点给出通用 DSL 描述，`_run_fit`
+  检测到节点时走 `fit_network(...)`，否则继续旧 `fit_circuit(...)`。原有 4 个选项
+  的 key/顺序/默认值/参数名/派生量没改，所以原回归不变。
+* 新增 **`2b. Auto Circuit Builder`** 组（在 `2. Equivalent Circuit` 与 `3. Fit Results` 之间）：
+  - 文案 `Units: R · C · L · CPE(Q) · W · Ws · Wo` 与 15 个种子/自动邻域/BIC 排名；
+  - `🧠 Auto Build Circuit && Fit`（紫色）、`Cancel`；
+  - 选项 `Auto neighbor expansion`（默认勾选，映射 `max_rounds=1/0`）和
+    `DRT τ hints`（默认不勾，映射 `use_drt_hints`）；
+  - 不确定进度条 `QProgressBar(0,0)`、状态 `lbl_auto_status`、候选表 `table_candidates`
+    5 列 `# / Circuit / BIC / R² / p`、可选中/复制的详情标签 `lbl_candidate_detail`；
+  - `💾 Export Candidate Ranking CSV...`（全部候选）与原有 `Export Fit CSV...`（当前选中候选曲线）。
+* 左栏仍 `maxWidth=470`；候选表列宽合计约 363 px，`setWordWrap(False)`+省略号、行高 22 px，
+  详情用 wordWrap。原有 `test_layout.py` 的四路由最小宽度/横向滚动/下拉宽度检查通过。
+
+## 85.2 交互与状态
+
+自动搜索：
+
+1. `_start_auto_search` 要求已加载数据；用当前 `Weighting`、`loss="linear"`、
+   `max_rounds`/`use_drt_hints` 选项构造 `CircuitSearchConfig`，创建
+   `CircuitSearchWorker(QThread)`（拷贝 freq/z 的副本，避免与界面共享可变数组）。
+2. Worker 的 `progress/search_done/failed` 是普通 Qt 信号（不覆盖 QThread.finished）；
+   run 里调用 `core.circuit_search.search_circuits(..., cancel_check=event.is_set)`，
+   `failed` 传回异常字符串，成功时 `search_done.emit(CircuitSearchResult)`。
+3. 运行中 `_set_auto_running(True)`：禁用 Load/模型下拉/Weighting/Robust/Run Circuit Fit/
+   两个自动选项/候选表；启用 Cancel 与进度条；按钮文字/状态显示典型 10~35 s。
+4. `Cancel` 设 `threading.Event`；P3 的 `cancel_check` 在种子/每个邻居/每个精修前检查，
+   返回已完成的候选、`stop_reason="cancelled"`，不丢弃 done 候选。
+5. `_on_auto_search_done` 保存 `self.search_result`、`_populate_candidates`（每格工具提示为
+   `candidate.summary_line()`）、把第 1 行选中并 `_apply_candidate(candidates[0],0)`。
+   状态显示完成/取消/候选数量/精修数量；日志打印前 5 名摘要。
+6. `_on_auto_worker_finished` 清理 worker 引用、`deleteLater()`，并 `_set_auto_running(False)`
+   恢复控件；`btn_export_candidates` 在 search_result 有候选时启用。
+
+点选候选：
+
+* `_on_candidate_clicked(row)` → `_apply_candidate(candidate,row)`：
+  - 有 result：`self.fit_result = candidate.result`，复用 `_show_result`（它按
+    `result.model.params`，通用 `CircuitFitResult.model_spec` 已支持 generic）、
+    `plot_panel.set_result`、启用 `Export Fit CSV`；日志写选中候选/ R2 / BIC。
+  - 失败候选（result=None）：清掉结果与拟合线，显示 error；不伪造。
+  - `lbl_candidate_detail` 显示完整公式、BIC/ΔBIC/AICc/R²、p、feasible、refined、origin、flags。
+* 通用候选的 `derived={}`，因此 `Fit Results` 只有拟合参数（无 f0/Q 派生行）；这是 §83 的
+  既有边界。旧四个命名模型 / 四个旧预设仍按其自身派生逻辑。
+* 手动 `Run Circuit Fit` 成功后会清除候选行的高亮并提示当前是 Manual fit；候选表本身保留，
+  再点一行即可回到自动候选预览（旧 `fit_result` 被新候选替换）。
+* `load_file` 成功：清空旧自动结果/候选表/详情（`_clear_auto_results`），重置状态并启用 Auto 按钮；
+  若搜索还在运行，拒绝加载并日志提示（避免改动 worker 持有的数据）。
+* `dd_weighting`/`cb_robust` 改变触发 `_on_options_changed`：清空自动候选（旧结果对应的
+  加权/损失不再匹配）并清空当前 fit；改 `dd_model` 清掉当前拟合但保留搜索候选表。
+* 搜索始终用 linear loss（BIC/AICc 不适用于 soft-L1 cost）；若勾选 Robust loss，会写日志
+  提示其只作用于手动拟合。
+
+导出与退出：
+
+* `export_search_candidates(result, path)`（core/circuit_search.py）写 UTF-8 CSV：
+  `Rank,Circuit,Structure,BIC,AICc,Delta_BIC,R2,RMSE_rel,N_params,N_elements,Feasible,Flags,Origin,Refined,Parameters,Error`；
+  失败候选的数值为空，`Parameters` 是 JSON。UI 用保存对话框默认 `<当前文件名>_CircuitCandidates.csv`，
+  失败以日志+弹窗报告，不静默。
+* `CircuitFitResult` 在 P3 已新增的 covariance/flags 诊断随候选结果可用于后续 UI 展示（本轮只展示 flags）；
+  没有改旧 `fit_circuit` 的结果字段语义。
+* `ModCircuitFit.shutdown()`：若 worker 仍在运行则 `cancel()` + `wait(10000)`；`main.WorkstationPlatform.closeEvent`
+  现在对缓存模块调用可选 `shutdown()`（在保存视图设置之前），降低关闭窗口时 QThread 仍运行的崩溃风险。
+  `worker.finished` 连接 `_on_auto_worker_finished`，正常完成后 deleteLater。
+
+## 85.3 测试与真实界面冒烟
+
+新增 `tests/test_circuit_fit_ui_auto.py`（3 项）：
+
+* `test_module_has_extended_circuit_presets_and_can_fit_one`：下拉共 15 项；按 itemData 找
+  `L+R(RQ)` 扩展预设并改描述为“通用 DSL”；加载合成谱、`_run_fit` 走 `fit_network`，
+  model_key=formula、R²=1、5 个参数、无旧派生量、导出按钮启用；
+* `test_auto_build_runs_in_background_shows_ranked_candidate_and_exports`：monkeypatch
+  `cf_ui.search_circuits` 成小预算（只 1 个种子，仍走真实 worker/QThread）→ 加载后
+  `_start_auto_search` → 断言运行中按钮/进度/锁定状态 → wait+processEvents → auto_worker 被清理，
+  `search_result`/候选表 1 行/formula 正确、`fit_result` 即候选结果、参数表 3 行、
+  `plot_panel.result`、导出按钮状态恢复、详情含公式、日志有完成与选择记录；monkeypatch
+  QFileDialog 导出候选 CSV 并读回；再 `load_file` 新文件，候选/选择被清空而 Auto 可用；调用 shutdown；
+* `test_weighting_change_clears_auto_candidates`：搜索后改 Weighting → 候选表、search_result、
+  fit_result、两个导出按钮都被清空/禁用，Auto 按钮恢复。
+
+`tests/test_circuit_search.py` 从 7 增到 8 项（新增取消/导出）：
+  `cancel_check` 在第 3 次询问时返回 True → `stop_reason="cancelled"`、已完成 2 个候选、
+  `n_refined=0`、`best` 仍可用；导出 CSV 行数/列/Rank 正确。同时新增 core 的 `cancel_check`
+  与 `export_search_candidates` 已在上述测试使用。
+
+真实界面冒烟（offscreen，EIS-p-1，默认配置）：
+  `_start_auto_search` 经真实 worker 完成，状态 “Done: 23 candidates evaluated (23 screened, 5 refined)”；
+  候选表 23 行、选中第 1 名，详情显示 `BIC=-1024.480 | ΔBIC=0 | AICc=-1049.865 | R²=0.999162 | p=9`
+  与 `flags: residual_structure`；Nyquist 图标题/拟合线同步切到
+  `(Q(Q1) ∥ R1) + (Q(Q2) ∥ R2) + Q(Q3) + Rs`。
+  临时截图：`C:\Users\18272\AppData\Local\Temp\dsh-VXw0LQ\circuit_fit_auto_ui.png`
+  （offscreen 缺中文字体只显示方块，非界面缺陷；实际 Windows 字体正常）。
+
+全量回归（P4 后）：`python -m pytest -c tests\pytest.ini -m "slow or not slow" -q --tb=short`
+—— **通过**：846 项（844 passed、1 xfailed、1 skipped），退出码 0。
+`tools/lint_probe.py` 0/0/0；本轮新增/修改的电路、搜索、UI 与布局相关定向测试全部通过。
+
+## 85.4 边界与后续
+
+* 界面只暴露默认搜索预算/两种开关；`beam_width`、`max_elements`、`max_parameters`、
+  `max_evaluated`、`screen_starts`、`refine_starts` 等尚未进 UI 高级设置，可在脚本里通过
+  `CircuitSearchConfig` 调。P3 的默认预算在 72 点 Cs 谱本机约 10~35 s/谱，仍较慢；批量
+  自动搜索/缓存/并行未做。
+* 不能由界面拖拽/编辑任意自定义拓扑；提供 15 个预设 + 自动 DSL 邻域（种子外候选由
+  程序生成）。可继续做“自定义电路编辑/元件拖拽”但会给 UI 复杂度和验证成本，未纳入。
+* `CircuitFitResult` 通用结果无 f0/Q 派生量；后续可按拓扑/元件自动派生。
+* 自动搜索只支持 linear loss 的 BIC/AICc；soft-L1 只用于手动拟合。排序只是工作信息准则，
+  且真实 55 条最佳候选普遍有 `residual_structure`：UI 已显示 flags，但仍需用户结合残差图
+  与物理意义确认，不可把“#1”当成绝对正确。
+* `shutdown()` 仅在主窗口 closeEvent 调用；直接销毁 ModCircuitFit 实例而不走主窗口关闭
+  或未调用 shutdown 的测试/自定义宿主，仍需自行 cancel/wait，否则 Qt 可能在 QThread 运行中
+  销毁对象并警告/崩溃。正常完成/取消有 `finished` 清理。

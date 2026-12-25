@@ -4,12 +4,14 @@ import math
 from dataclasses import replace
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from core.circuit_dsl import C, Q, R, W, parallel, series
 from core.circuit_search import (
     CircuitSearchConfig, characteristic_times, default_seed_circuits,
-    diagnose_fit, information_criteria, neighbor_circuits, search_circuits,
+    diagnose_fit, export_search_candidates, information_criteria,
+    neighbor_circuits, search_circuits,
 )
 from core.circuit_search import _count_elements
 from core.circuit_fit import fit_network
@@ -178,3 +180,37 @@ def test_search_config_and_input_validation():
         search_circuits(FREQUENCY, z, seed_circuits=["not a circuit"])
     with pytest.raises(TypeError):
         search_circuits(FREQUENCY, z, config={"max_rounds": 0})
+
+
+def test_search_cancellation_keeps_partial_results_and_can_export_ranking(tmp_workdir):
+    node, mapping = _rc()
+    z = node.evaluate(_values(node, mapping), FREQUENCY)
+    calls = {"count": 0}
+
+    def cancel_after_two_checks():
+        calls["count"] += 1
+        return calls["count"] > 2
+
+    config = CircuitSearchConfig(
+        max_rounds=0, max_evaluated=4, finalists=1,
+        screen_starts=3, refine_starts=4,
+    )
+    result = search_circuits(
+        FREQUENCY, z, config=config,
+        seed_circuits=[node, default_seed_circuits()[1]],
+        cancel_check=cancel_after_two_checks,
+    )
+    assert result.stop_reason == "cancelled"
+    assert result.n_evaluated == 2
+    assert result.n_refined == 0
+    assert len(result.candidates) == 2
+    assert result.best is not None
+
+    target = tmp_workdir / "candidates.csv"
+    written = export_search_candidates(result, target)
+    assert written == str(target)
+    frame = pd.read_csv(target)
+    assert len(frame) == 2
+    assert {"Rank", "Circuit", "BIC", "Delta_BIC", "Flags",
+            "Parameters"} <= set(frame.columns)
+    assert frame.iloc[0]["Rank"] == 1

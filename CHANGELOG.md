@@ -9,6 +9,27 @@
 
 ## Unreleased
 
+### EIS 拟合界面接入自动建电路（P4）
+
+* `🔌 EIS Equivalent Circuit Fitting` 页面新增 **`2b. Auto Circuit Builder`**：
+  - `🧠 Auto Build Circuit && Fit` 在后台线程运行 P3 `search_circuits`（15 个种子 + 可选邻域扩展）；
+    界面显示状态/进度、可 `Cancel`（协作式，保留已完成候选）；搜索期间锁定会改动数据的控件；
+  - 候选表列出 `# / Circuit / BIC / R² / p`；点击任意行，左侧参数表/指标与右侧
+    Nyquist/Bode/Residuals 切换到该候选，详情显示 AICc、ΔBIC、flags、origin、refined；
+  - `💾 Export Candidate Ranking CSV...` 导出全部候选（BIC/AICc/ΔBIC/R²/参数/flags 等）；
+    原 `💾 Export Fit CSV...` 导出当前候选的逐频点拟合；
+  - `Auto neighbor expansion` 默认开；`DRT τ hints` 可选默认关。Auto Build 使用 linear loss
+    与当前 Weighting；Robust 开关只影响手动拟合。改 Weighting/Robust 会清空自动候选。
+* 手动 `Circuit model` 下拉从 4 个命名模型扩展到 **15 个预设**：追加 11 个 DSL 扩展
+  （L+RC/RQ、2×RC、RC+RQ、R(RC)W、RC/RQ+Ws/Wo、2×RQ+W 等），选择后 `Run Circuit Fit`
+  走通用 `fit_network`；原有 4 个模型路径与参数/派生量不变。
+* `main.py` 关闭窗口时调用各模块可选 `shutdown()`；拟合页的 `shutdown()` 会请求取消并等待
+  自动搜索线程退出，避免关闭窗口时留下运行中的 QThread。
+* P3 搜索加入可选 `cancel_check` 协作取消（返回部分候选且 `stop_reason="cancelled"`）；
+  新增 `export_search_candidates()` 候选排名 CSV 导出。
+* 新增 `tests/test_circuit_fit_ui_auto.py`（3 项）：扩展预设手动拟合、后台搜索→候选→
+  参数/图/导出→换数据清理、Weighting 更改清理；`test_circuit_search.py` 增加取消/导出 1 项。
+
 ### 自动搜索等效电路与 BIC/AICc 排名（P3，核心编程接口）
 
 * 新增 `src/core/circuit_search.py`：
@@ -29,7 +50,7 @@
   的拟合（此前会被同一布局的 3 个 alpha 变体占满起点预算）。
 * `CircuitFitResult` 增加 `covariance` 字段（优化坐标下的协方差矩阵，缺失为 None），
   供相关矩阵/可辨识性诊断使用；其它字段与旧接口不变。
-* 界面仍只提供四个固定模型；自动搜索的 UI 入口/后台 worker/候选表属于 P4，尚未实现。
+* 以上为 P3 核心提交；后续 P4 已把 Auto Circuit Builder 接入界面（见本文件顶部条目）。
 * 新增 `tests/test_circuit_search.py`（7 项）：种子/邻域唯一性与边界、BIC/AICc 公式、
   诊断 flags、特征时间、精确 RC 排名、带噪 RQ+W 的束搜索找回与精修、配置/输入校验。
 * 对 `D:\experimentaldata\JYM\Cs` 的 55 条实测谱逐条搜索验证：默认搜索的最佳 BIC
@@ -53,7 +74,7 @@
 * 新增 `tests/test_circuit_dsl.py`（7 项）与 `tests/test_circuit_network_fit.py`（6 项）：
   各元件闭式公式、串并联求值、规范化/去重/重名拒绝、旧四模型等价性；
   通用拟合对 RC/CPE/两支路/电感/半无限与有限扩散合成谱的精确恢复、
-  warm start、`tau_hints`、非法输入校验。自动搜索（P3）与界面入口尚未实现。
+  warm start、`tau_hints`、非法输入校验（后续 P3/P4 已实现，见上）。
 
 ### EIS 等效电路拟合模块（新功能）
 

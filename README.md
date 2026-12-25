@@ -533,6 +533,10 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
    `R(RC)` 的拟合参数直接是 `Rs`、`Rct`、`Cdl`（单位 Ω、Ω、F），并派生 `f0 = 1/(2π·Rct·Cdl)`；
    它对应图片中的电路：Rs 串联 (R_CT ∥ C_DL)。其余模型的 R、τ、σw 用 log10 参数化并限定在物理
    上下界内，α ∈ [0.1, 1]；每个 R∥CPE 支路给出 CPE 系数 `Q = τ^α/R`（F·s^(α−1)）与 `f0 = 1/(2πτ)`。
+
+   模型下拉框后面还列出 **11 个扩展预设**（共 15 个可选拓扑），覆盖 `L+R(RQ)`、`L+R(RC)`、
+   2×RC、RC+RQ、`R(RC)W`、RC/RQ+`Ws`/`Wo`、2×RQ+W 等，由电路 DSL（元件 R/C/L/CPE(Q)/W/Ws/Wo）
+   构造，选择后点 `Run Circuit Fit` 即走通用 `fit_network()` 拟合。更自由的组合用下方 Auto Build。
 3. **选择选项**：
    * `Weighting`：`Modulus（1/|Z|）`（默认；高低频阻抗量级相差大时更均衡）、`Uniform（等权）`、
      `Proportional（1/|Z|²）`；
@@ -547,6 +551,22 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
 6. **导出**：点击 **`💾 Export Fit CSV...`** 保存逐频点数据，列为 `Freq_Hz`、`Zre_exp_Ohm`、`Zim_exp_Ohm`、
    `Zre_fit_Ohm`、`Zim_fit_Ohm`、`Residual_Re_Ohm`、`Residual_Im_Ohm`。
 
+#### 自动建电路（Auto Circuit Builder，界面）
+
+1. 加载 EIS 后，在 **`2b. Auto Circuit Builder`** 点击 **`🧠 Auto Build Circuit && Fit`**：
+   后台从 15 个种子拓扑（四旧模型 + 上述扩展）出发，用 R/C/L/CPE/W/Ws/Wo 元件自动生成邻域电路
+   （加元件、换 CPE/电容、加扩散支路等），逐候选多起点拟合并按 BIC/AICc 排名；搜索中可点 **Cancel**，
+   已完成的候选会保留。默认预算下 72 点 Cs 谱本机约 10~35 秒，界面不会卡住。
+2. 可选项：`Auto neighbor expansion`（默认开，束搜索邻域）与 `DRT τ hints`（默认关；从默认 DRT 的
+   γ 局部峰额外提供 τ 初值提示，会增加耗时）。
+3. 完成后 `Candidates` 表列出 `# / Circuit / BIC / R² / p`；**点击任意候选行**，左侧 `Fit Results`
+   与右侧 Nyquist/Bode/Residuals 切到该候选，下方详情显示完整公式、BIC、ΔBIC、AICc、feasible、
+    refined、origin 与 **flags**（warning）。表格可滚动查看前若干名。
+4. **`💾 Export Candidate Ranking CSV...`** 保存全部候选（Circuit/BIC/AICc/ΔBIC/R²/参数/Flags/Origin 等），
+   **`💾 Export Fit CSV...`** 导出当前选中的逐频点拟合曲线。
+5. Auto Build 始终用 **linear loss** 计算 BIC/AICc（`Robust loss` 只作用于手动 `Run Circuit Fit`）；
+   权重取 `Weighting` 当前选择。更改 Weighting / Robust 开关会清空自动候选，需重新搜索。
+
 #### 注意：
 
 * 修改模型、加权方式或稳健损失开关后，旧拟合会被清空，需要重新点击 `Run Circuit Fit`，避免把旧模型的结果当成新模型结果。
@@ -557,7 +577,9 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
 * 标准误差来自 Jacobian 协方差（按自由度校正；log 参数用 delta 方法换算回实际单位）；
   奇异或自由度不足时为 `—`（NaN），不会伪造数值。加权 χ² 是加权残差平方和，输入数据没有测量噪声方差时
   只能作相对比较，`R2` 也只是描述性指标。
-* 目前提供上述四种模型、一次拟合一条谱；不提供自动模型选择/拟合优度准则，请结合物理机理与残差选择模型。
+* 手动模式有 4 个命名模型 + 11 个扩展预设；Auto Build 可进一步生成种子库之外的邻域电路。
+  一次仍拟合一条谱。自动排名是 BIC/AICc 的工作准则，**不是自动物理定论**：请结合 flags（尤其
+  `residual_structure`/`high_correlation`/`near_boundary`）与残差、物理机理确认模型。
 * `R(RC)` 假设理想电容。用 55 条 Cs 实测谱（28 条 p + 27 条 n）检验时全部收敛，但 `R2` 只有
   0.493~0.910（中位 0.815）、相对 RMSE 23.0%~33.5%：数据是压扁的弧并有低频上翘，单个理想 RC 不能
   完整描述。同一批数据中 `R(RQ)(RQ)` 的 `R2` 为 0.995~1.000，`R(RQ)W` 为 0.906~0.998。因此本模块按图
@@ -600,11 +622,12 @@ warm = fit_network(freq_hz, z_complex, circuit,
 * 参数名由工厂生成且全网必须唯一：`R("Rs")→Rs`、`C("Cdl")→Cdl`、`Q("Q1")→Q1/alpha1`、
   `W("W1")→sigma_w1`、`Ws("D1")/Wo("D1")→R_D1/tau_D1`。`series()`/`parallel()` 会展开嵌套、
   按 canonical 排序去重；`node.formula` 是可读公式，`node.canonical`/`node.structure` 适合去重。
-* DSL 与 `fit_network` 目前是**核心编程接口**：界面仍只提供 4 个固定模型。
+* DSL 与 `fit_network` 同时是核心编程接口与界面拟合后端（15 个预设 + Auto Build 的后台搜索）。
 
 #### 自动建电路/自动选模（P3，核心编程接口）
 
-`src/core/circuit_search.py` 已实现候选生成、BIC/AICc 排名和诊断；仍是核心 API，界面入口（P4）尚未接上：
+`src/core/circuit_search.py` 已实现候选生成、BIC/AICc 排名和诊断；界面 `2b. Auto Circuit Builder`
+（上述）也调用它，且可以用下面的 API 在脚本里直接运行：
 
 ```python
 from core.circuit_search import CircuitSearchConfig, search_circuits

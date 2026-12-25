@@ -3,9 +3,11 @@
 
 功能：
 * 加载一条 EIS 谱（走统一读取层 `core.io.read_eis`）；
-* 选择等效电路模型（R(RC)（默认，图示电路）/ R(RQ) / R(RQ)(RQ) / R(RQ)W）、
-  加权方式与是否稳健损失；
-* 用 `core.circuit_fit.fit_circuit` 做复数非线性最小二乘拟合；
+* 手动模式：4 个命名模型 + 11 个扩展预设（由电路 DSL 构造），用
+  `core.circuit_fit.fit_circuit` / `fit_network` 做复数非线性最小二乘拟合；
+* 自动模式：后台 `CircuitSearchWorker` 调用 `core.circuit_search.search_circuits`，
+  用 R/C/L/CPE/W/Ws/Wo 等元件从 15 个种子自动邻域扩展、BIC/AICc 排名与诊断，
+  候选表点击即可叠加参数/曲线/残差；
 * 右侧显示实测 + 拟合 Nyquist、Bode（|Z| 与相位）与相对残差；
 * 左侧列出参数、标准误差、派生量（RQ 支路的 CPE Q、特征频率 f0）与拟合优度；
 * 可将逐频点拟合曲线导出为 CSV。
@@ -15,20 +17,26 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QGroupBox,
-    QHBoxLayout, QLabel, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from core.circuit_dsl import Element, Parallel, Series
 from core.circuit_fit import (
     CIRCUIT_MODELS, CIRCUIT_MODEL_CHOICES, DEFAULT_MODEL_KEY, DEFAULT_WEIGHTING, WEIGHTINGS,
-    export_fit_curve, fit_circuit,
+    export_fit_curve, fit_circuit, fit_network,
+)
+from core.circuit_search import (
+    CircuitSearchConfig, CircuitSearchResult, default_seed_circuits,
+    export_search_candidates, search_circuits,
 )
 from core.io import read_eis
 
@@ -169,6 +177,42 @@ class CircuitPlotPanel(QWidget):
         ax.legend()
 
 
+class CircuitSearchWorker(QThread):
+    """在后台运行 `search_circuits`，取消采用协作式检查点（不会粗暴终止线程）。"""
+
+    progress = pyqtSignal(str)
+    search_done = pyqtSignal(object)   # CircuitSearchResult
+    failed = pyqtSignal(str)
+
+    def __init__(self, freq, z_exp, config: CircuitSearchConfig,
+                 tau_hints=(), parent=None):
+        super().__init__(parent)
+        self.freq = np.asarray(freq, dtype=float).copy()
+        self.z_exp = np.asarray(z_exp, dtype=complex).copy()
+        self.config = config
+        self.tau_hints = tuple(tau_hints)
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        self._cancel_event.set()
+
+    def is_cancel_requested(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def run(self):
+        try:
+            self.progress.emit("Searching seeds and neighbors...")
+            result = search_circuits(
+                self.freq, self.z_exp, config=self.config,
+                tau_hints=self.tau_hints,
+                cancel_check=self._cancel_event.is_set,
+            )
+        except Exception as exc:               # noqa: BLE001 - 把后台异常送回界面线程
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+            return
+        self.search_done.emit(result)
+
+
 class ModCircuitFit(QWidget):
     """EIS 等效电路拟合页面。"""
 
@@ -180,6 +224,9 @@ class ModCircuitFit(QWidget):
         self.z_exp = None
         self.fit_result = None
         self.current_filename = ""
+        self.auto_worker = None
+        self.search_result = None
+        self._auto_running = False
         self.plot_panel = CircuitPlotPanel()
         self._init_ui()
 
@@ -224,6 +271,12 @@ class ModCircuitFit(QWidget):
         self.dd_model.setToolTip("选择等效电路模型；所有参数都带物理上下界")
         self.dd_model.currentIndexChanged.connect(self._on_model_changed)
         gm.addWidget(self.dd_model)
+        # 11 个扩展预设 = 种子库去掉与四个命名模型重复的前四项；
+        # 手动选它们走 fit_network，自动搜索还能生成这些以外的邻域候选。
+        for preset in default_seed_circuits()[4:]:
+            self.dd_model.addItem(f"扩展预设 · {preset.formula}", preset)
+        self.dd_model.setToolTip(
+            "四个命名模型 + 11 个扩展拓扑预设；也可以点击下方 Auto Build 自动扩展搜索")
         self.lbl_model_desc = QLabel("")
         self.lbl_model_desc.setWordWrap(True)
         self.lbl_model_desc.setStyleSheet("color: #4B5563;")
@@ -252,6 +305,90 @@ class ModCircuitFit(QWidget):
         self.btn_fit.clicked.connect(self._run_fit)
         gm.addWidget(self.btn_fit)
         lay.addWidget(grp_model)
+
+        # ---- 2b. 自动建立电路
+        grp_auto = QGroupBox("2b. Auto Circuit Builder")
+        ga = QVBoxLayout(grp_auto)
+        lbl_units = QLabel(
+            "Units: R · C · L · CPE(Q) · W · Ws · Wo\n"
+            "15 seed circuits → automatic neighbor expansion → BIC/AICc ranking"
+        )
+        lbl_units.setWordWrap(True)
+        lbl_units.setStyleSheet("color: #4B5563;")
+        ga.addWidget(lbl_units)
+
+        self.lbl_auto_status = QLabel("Load EIS data, then click Auto Build.")
+        self.lbl_auto_status.setWordWrap(True)
+        ga.addWidget(self.lbl_auto_status)
+        self.progress_auto = QProgressBar()
+        self.progress_auto.setRange(0, 0)
+        self.progress_auto.setTextVisible(False)
+        self.progress_auto.setFixedHeight(8)
+        self.progress_auto.setVisible(False)
+        ga.addWidget(self.progress_auto)
+
+        auto_buttons = QHBoxLayout()
+        self.btn_auto_search = QPushButton("🧠 Auto Build Circuit && Fit")
+        self.btn_auto_search.setMinimumHeight(34)
+        self.btn_auto_search.setStyleSheet(
+            "background-color: #6D28D9; color: white; font-weight: bold;")
+        self.btn_auto_search.setEnabled(False)
+        self.btn_auto_search.setToolTip(
+            "从 R/C/L/CPE/W/Ws/Wo 的 15 个种子电路出发，自动邻域扩展、"
+            "多起点拟合、BIC/AICc 排名并显示候选（后台运行，可取消）。")
+        self.btn_auto_search.clicked.connect(self._start_auto_search)
+        auto_buttons.addWidget(self.btn_auto_search, 1)
+        self.btn_auto_cancel = QPushButton("Cancel")
+        self.btn_auto_cancel.setEnabled(False)
+        self.btn_auto_cancel.clicked.connect(self._cancel_auto_search)
+        auto_buttons.addWidget(self.btn_auto_cancel)
+        ga.addLayout(auto_buttons)
+
+        auto_options = QHBoxLayout()
+        self.cb_auto_expand = QCheckBox("Auto neighbor expansion")
+        self.cb_auto_expand.setChecked(True)
+        self.cb_auto_expand.setToolTip("勾选：种子筛选后，对 BIC 前几名做自动邻域扩展（P3 束搜索）")
+        auto_options.addWidget(self.cb_auto_expand)
+        self.cb_auto_drt = QCheckBox("DRT τ hints")
+        self.cb_auto_drt.setChecked(False)
+        self.cb_auto_drt.setToolTip(
+            "可选：从默认 DRT 反演的 γ 局部峰额外提供 τ 初值提示（会增加耗时）")
+        auto_options.addWidget(self.cb_auto_drt)
+        auto_options.addStretch(1)
+        ga.addLayout(auto_options)
+
+        self.table_candidates = QTableWidget(0, 5)
+        self.table_candidates.setHorizontalHeaderLabels(["#", "Circuit", "BIC", "R²", "p"])
+        self.table_candidates.verticalHeader().setVisible(False)
+        self.table_candidates.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table_candidates.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table_candidates.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection)
+        self.table_candidates.setWordWrap(False)
+        self.table_candidates.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.table_candidates.verticalHeader().setDefaultSectionSize(22)
+        self.table_candidates.setMinimumHeight(150)
+        self.table_candidates.setMaximumHeight(230)
+        self.table_candidates.setColumnWidth(0, 28)
+        self.table_candidates.setColumnWidth(1, 175)
+        self.table_candidates.setColumnWidth(2, 70)
+        self.table_candidates.setColumnWidth(3, 65)
+        self.table_candidates.setColumnWidth(4, 25)
+        self.table_candidates.cellClicked.connect(self._on_candidate_clicked)
+        ga.addWidget(self.table_candidates)
+
+        self.lbl_candidate_detail = QLabel("No automatic candidate selected yet.")
+        self.lbl_candidate_detail.setWordWrap(True)
+        self.lbl_candidate_detail.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        ga.addWidget(self.lbl_candidate_detail)
+        self.btn_export_candidates = QPushButton("💾 Export Candidate Ranking CSV...")
+        self.btn_export_candidates.setEnabled(False)
+        self.btn_export_candidates.clicked.connect(self._handle_export_candidates)
+        ga.addWidget(self.btn_export_candidates)
+        lay.addWidget(grp_auto)
 
         # ---- 3. 结果
         grp_result = QGroupBox("3. Fit Results")
@@ -287,6 +424,9 @@ class ModCircuitFit(QWidget):
 
     def load_file(self, path) -> bool:
         """读取一条 EIS 谱并清掉旧拟合；返回是否成功。"""
+        if self._auto_running:
+            self.log_ready.emit("⚠️ 自动建电路搜索仍在运行，请先取消或等待完成。")
+            return False
         try:
             eis = read_eis(path)
         except Exception as exc:               # noqa: BLE001 - 读取错误反馈到日志
@@ -307,6 +447,8 @@ class ModCircuitFit(QWidget):
         self.btn_fit.setEnabled(True)
         self.btn_export_fit.setEnabled(False)
         self._clear_table("")
+        self._clear_auto_results("Load done. Click Auto Build to search circuits.")
+        self._set_auto_running(False)
         self.plot_panel.set_measurement(self.freq, self.z_exp)
         self.log_ready.emit(
             f"✅ 已加载 EIS 数据: {os.path.basename(str(path))} "
@@ -315,12 +457,21 @@ class ModCircuitFit(QWidget):
 
     def _on_model_changed(self, *_):
         key = self.dd_model.currentData() if hasattr(self, "dd_model") else None
-        model = CIRCUIT_MODELS.get(key)
+        if isinstance(key, (Element, Series, Parallel)):
+            description = (f"扩展预设（通用 DSL）：{key.formula}\n"
+                           f"{len(key.params)} 个拟合参数；Run Circuit Fit 用 fit_network "
+                           "自动多起点。（Auto Build 可继续自动扩展其它拓扑）")
+        else:
+            model = CIRCUIT_MODELS.get(key)
+            description = model.description if model else ""
         if hasattr(self, "lbl_model_desc"):
-            self.lbl_model_desc.setText(model.description if model else "")
+            self.lbl_model_desc.setText(description)
         self._invalidate_fit()
 
     def _on_options_changed(self, *_):
+        if hasattr(self, "table_candidates") and not self._auto_running:
+            self._clear_auto_results(
+                "Weighting / robust option changed. Re-run Auto Build to get matching candidates.")
         self._invalidate_fit()
 
     def _invalidate_fit(self):
@@ -329,6 +480,9 @@ class ModCircuitFit(QWidget):
             self._clear_table("")
             self.btn_export_fit.setEnabled(False)
             self.plot_panel.clear_result()
+            self.table_candidates.blockSignals(True)
+            self.table_candidates.clearSelection()
+            self.table_candidates.blockSignals(False)
 
     def _clear_table(self, metrics_text: str):
         self.table_params.setRowCount(0)
@@ -344,8 +498,12 @@ class ModCircuitFit(QWidget):
         self.btn_fit.setEnabled(False)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            result = fit_circuit(self.freq, self.z_exp, model_key=model_key,
-                                 weighting=weighting, loss=loss)
+            if isinstance(model_key, (Element, Series, Parallel)):
+                result = fit_network(self.freq, self.z_exp, model_key,
+                                     weighting=weighting, loss=loss)
+            else:
+                result = fit_circuit(self.freq, self.z_exp, model_key=model_key,
+                                     weighting=weighting, loss=loss)
         except Exception as exc:               # noqa: BLE001 - 把拟合错误反馈给用户
             self.log_ready.emit(f"❌ 电路拟合失败: {type(exc).__name__}: {exc}")
             QMessageBox.warning(self, "Circuit Fit",
@@ -356,6 +514,15 @@ class ModCircuitFit(QWidget):
             self.btn_fit.setEnabled(True)
 
         self.fit_result = result
+        self.table_candidates.blockSignals(True)
+        self.table_candidates.clearSelection()
+        self.table_candidates.blockSignals(False)
+        if self.search_result is not None:
+            self.lbl_candidate_detail.setText(
+                "Manual model fit selected. Click a candidate row above to preview an Auto Build result.")
+        else:
+            self.lbl_candidate_detail.setText(
+                "Manual fit selected. Click Auto Build to generate circuits automatically.")
         self._show_result(result)
         self.plot_panel.set_result(result)
         self.btn_export_fit.setEnabled(True)
@@ -383,6 +550,204 @@ class ModCircuitFit(QWidget):
         self.lbl_metrics.setText(
             f"R2 = {result.r2:.6f} | RMSE = {result.rmse:.4g} Ω | "
             f"rel. RMSE = {result.rmse_rel * 100:.3g}% | chi2/dof = {result.reduced_chi2:.4g}")
+
+    # ------------------------------------------------------------------ 自动建电路
+    def _build_auto_config(self) -> CircuitSearchConfig:
+        return CircuitSearchConfig(
+            weighting=self.dd_weighting.currentData(),
+            loss="linear",                     # BIC/AICc 只用于 linear 损失
+            max_rounds=1 if self.cb_auto_expand.isChecked() else 0,
+            use_drt_hints=self.cb_auto_drt.isChecked(),
+        )
+
+    def _set_auto_running(self, running: bool):
+        self._auto_running = bool(running)
+        self.progress_auto.setVisible(self._auto_running)
+        self.btn_auto_search.setEnabled((not self._auto_running) and self.freq is not None)
+        self.btn_auto_cancel.setEnabled(self._auto_running)
+        for widget in (self.btn_load, self.dd_model, self.dd_weighting, self.cb_robust,
+                       self.btn_fit, self.cb_auto_expand, self.cb_auto_drt,
+                       self.table_candidates):
+            widget.setEnabled(not self._auto_running)
+        self.btn_export_candidates.setEnabled(
+            (not self._auto_running) and self.search_result is not None
+            and bool(self.search_result.candidates)
+        )
+
+    def _clear_auto_results(self, message: str = "No automatic candidate selected yet."):
+        self.search_result = None
+        self.table_candidates.blockSignals(True)
+        self.table_candidates.clearContents()
+        self.table_candidates.setRowCount(0)
+        self.table_candidates.blockSignals(False)
+        self.lbl_candidate_detail.setText(message)
+        self.btn_export_candidates.setEnabled(False)
+
+    def _start_auto_search(self):
+        if self._auto_running:
+            return
+        if self.freq is None or self.z_exp is None:
+            QMessageBox.warning(self, "Auto Circuit Search", "请先加载 EIS 数据。")
+            return
+        if self.cb_robust.isChecked():
+            self.log_ready.emit(
+                "ℹ️ Auto Search 使用 linear loss 计算 BIC/AICc；Robust loss 仅作用于手动拟合。")
+        try:
+            config = self._build_auto_config()
+        except Exception as exc:               # noqa: BLE001 - 反馈错误而不启动线程
+            self.log_ready.emit(f"❌ 自动建电路配置错误: {exc}")
+            QMessageBox.warning(self, "Auto Circuit Search", f"配置错误：{exc}")
+            return
+        self._clear_auto_results("Searching automatic circuit candidates ...")
+        self._set_auto_running(True)
+        self.lbl_auto_status.setText(
+            "Searching 15 seed circuits + automatic neighbors in background ... "
+            "(typical 10–35 s; click Cancel to stop)")
+        worker = CircuitSearchWorker(self.freq, self.z_exp, config, parent=self)
+        worker.progress.connect(self._on_auto_progress)
+        worker.search_done.connect(self._on_auto_search_done)
+        worker.failed.connect(self._on_auto_search_failed)
+        worker.finished.connect(self._on_auto_worker_finished)
+        self.auto_worker = worker
+        worker.start()
+
+    def _on_auto_progress(self, message: str):
+        self.lbl_auto_status.setText(message)
+
+    def _cancel_auto_search(self):
+        worker = self.auto_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            self.btn_auto_cancel.setEnabled(False)
+            self.lbl_auto_status.setText(
+                "Cancelling after the current circuit fit ... existing candidates will be kept.")
+
+    def _populate_candidates(self, result: CircuitSearchResult):
+        table = self.table_candidates
+        table.blockSignals(True)
+        table.clearContents()
+        table.setRowCount(len(result.candidates))
+        for row, candidate in enumerate(result.candidates):
+            fit = candidate.result
+            bic_text = f"{candidate.bic:.1f}" if np.isfinite(candidate.bic) else "—"
+            r2_text = f"{fit.r2:.5f}" if fit is not None and np.isfinite(fit.r2) else "—"
+            cells = (str(row + 1), candidate.formula, bic_text, r2_text,
+                     str(candidate.n_params))
+            tooltip = candidate.summary_line()
+            for column, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(tooltip)
+                table.setItem(row, column, item)
+        table.blockSignals(False)
+        table.setColumnWidth(0, 28)
+        table.setColumnWidth(1, 175)
+        table.setColumnWidth(2, 70)
+        table.setColumnWidth(3, 65)
+        table.setColumnWidth(4, 25)
+
+    def _candidate_details(self, candidate, index: int) -> str:
+        if candidate.result is None:
+            return (f"#{index + 1} {candidate.formula}\n"
+                    f"Fit failed: {candidate.error}")
+        fit = candidate.result
+        flags = ", ".join(candidate.flags) if candidate.flags else "none"
+        return (
+            f"#{index + 1} {candidate.formula}\n"
+            f"BIC={candidate.bic:.3f} | ΔBIC={candidate.delta_bic:.3f} | "
+            f"AICc={candidate.aicc:.3f} | R²={fit.r2:.6f}\n"
+            f"p={candidate.n_params} | feasible={candidate.feasible} | "
+            f"refined={candidate.refined} | origin={candidate.origin}\n"
+            f"flags: {flags}"
+        )
+
+    def _on_auto_search_done(self, result: CircuitSearchResult):
+        self.search_result = result
+        self._populate_candidates(result)
+        count = len(result.candidates)
+        if result.stop_reason == "cancelled":
+            self.lbl_auto_status.setText(
+                f"Search cancelled — showing {count} completed candidate(s).")
+            self.log_ready.emit(
+                f"🧠 自动建电路已取消（保留已完成 {count} 个候选，精修 {result.n_refined} 个）。")
+        else:
+            self.lbl_auto_status.setText(
+                f"Done: {count} candidates evaluated ({result.n_evaluated} screened, "
+                f"{result.n_refined} refined) · click a row to preview.")
+            self.log_ready.emit(
+                f"🧠 自动建电路完成：{count} 个候选，精修 {result.n_refined} 个，"
+                f"stop={result.stop_reason}")
+        for line in result.summary_lines(5):
+            self.log_ready.emit(f"   {line}")
+        if result.candidates:
+            self.table_candidates.selectRow(0)
+            self._apply_candidate(result.candidates[0], 0)
+        else:
+            self.lbl_candidate_detail.setText(
+                "No candidate was evaluated before cancellation.")
+
+    def _on_auto_search_failed(self, message: str):
+        self.log_ready.emit(f"❌ 自动建电路搜索失败: {message}")
+        self.lbl_auto_status.setText(f"Auto search failed: {message}")
+        QMessageBox.warning(self, "Auto Circuit Search", f"搜索失败：\n{message}")
+
+    def _on_auto_worker_finished(self):
+        worker = self.auto_worker
+        self.auto_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self._set_auto_running(False)
+
+    def _on_candidate_clicked(self, row: int, _column: int):
+        result = self.search_result
+        if result is None or row < 0 or row >= len(result.candidates):
+            return
+        self._apply_candidate(result.candidates[row], row)
+
+    def _apply_candidate(self, candidate, index: int):
+        self.lbl_candidate_detail.setText(self._candidate_details(candidate, index))
+        if candidate.result is None:
+            self.fit_result = None
+            self._clear_table("Selected candidate failed to fit.")
+            self.btn_export_fit.setEnabled(False)
+            self.plot_panel.clear_result()
+            self.log_ready.emit(
+                f"⚠️ 自动候选 #{index + 1} 拟合失败: {candidate.error}")
+            return
+        self.fit_result = candidate.result
+        self._show_result(candidate.result)
+        self.plot_panel.set_result(candidate.result)
+        self.btn_export_fit.setEnabled(True)
+        self.log_ready.emit(
+            f"🧠 已选择自动候选 #{index + 1}: {candidate.formula} | "
+            f"R2={candidate.result.r2:.6f} | BIC={candidate.bic:.3f}")
+
+    def _handle_export_candidates(self):
+        if self.search_result is None or not self.search_result.candidates:
+            QMessageBox.information(self, "Export Candidates", "请先完成一次 Auto Build 搜索。")
+            return
+        default_name = os.path.join(
+            os.getcwd(), f"{self.current_filename}_CircuitCandidates.csv")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Candidate Ranking", default_name,
+            "CSV Files (*.csv);;All Files (*)")
+        if not path:
+            return
+        try:
+            export_search_candidates(self.search_result, path)
+        except Exception as exc:               # noqa: BLE001 - 落盘错误反馈到日志/弹窗
+            self.log_ready.emit(f"❌ 导出候选排名失败: {exc}")
+            QMessageBox.warning(self, "Export Candidates", f"导出失败：{exc}")
+            return
+        self.log_ready.emit(f"💾 已导出候选排名: {path}")
+
+    def shutdown(self):
+        """主窗口关闭时调用：请求协作式取消并等待后台搜索线程退出。"""
+        worker = self.auto_worker
+        if worker is not None:
+            if worker.isRunning():
+                worker.cancel()
+                worker.wait(10000)
+            self.auto_worker = None
 
     def _handle_export(self):
         if self.fit_result is None:

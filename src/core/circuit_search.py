@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import logging
 import math
+import json
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -555,7 +556,8 @@ def drt_tau_hints(freq, z, *, max_count: int = 3,
 def search_circuits(freq, z, *, config: Optional[CircuitSearchConfig] = None,
                     seed_circuits: Optional[Sequence[CircuitNode]] = None,
                     tau_hints: Sequence[float] = (),
-                    use_drt_hints: Optional[bool] = None) -> CircuitSearchResult:
+                    use_drt_hints: Optional[bool] = None,
+                    cancel_check: Optional[Callable[[], bool]] = None) -> CircuitSearchResult:
     """自动评估候选电路：种子库 → 邻域束搜索 → 精修 → BIC/AICc 排名。
 
     参数
@@ -565,6 +567,8 @@ def search_circuits(freq, z, *, config: Optional[CircuitSearchConfig] = None,
     seed_circuits : 覆盖默认 15 个种子；用于测试或用户从特定物理模型出发。
     tau_hints : 手动提供的时间常数提示（s），传给 `fit_network`。
     use_drt_hints : 是否额外从默认 DRT 反演提取 τ 提示；None 用 config.use_drt_hints。
+    cancel_check : 可选的无参回调；返回 True 时在下一个候选/精修前协作式停止，
+                   返回已完成排序的候选并把 `stop_reason="cancelled"`（不丢弃已有结果）。
 
     返回 `CircuitSearchResult`：candidates 已按（可行优先，BIC 升序，复杂度，canonical）排序，
     `best` 为第一个 feasible 候选。每轮的父候选为当前 BIC 前 `beam_width` 个可行者；
@@ -614,59 +618,89 @@ def search_circuits(freq, z, *, config: Optional[CircuitSearchConfig] = None,
         candidates.append(candidate)
         return candidate
 
+    stop_reason = "completed"
+    rounds_completed = 0
+    was_cancelled = False
+
+    def is_cancelled() -> bool:
+        return bool(cancel_check is not None and cancel_check())
+
     for seed in seeds:
+        if is_cancelled():
+            was_cancelled = True
+            stop_reason = "cancelled"
+            break
         if n_evaluated >= config.max_evaluated:
             break
         try_candidate(seed, "seed")
 
-    stop_reason = "completed"
-    rounds_completed = 0
-    for round_index in range(config.max_rounds):
-        ranked = sorted(candidates, key=_candidate_order)
-        parents = [candidate for candidate in ranked if candidate.feasible][:config.beam_width]
-        if not parents:
-            stop_reason = "no_feasible_parent"
-            break
-        before = len(candidates)
-        for parent in parents:
-            if n_evaluated >= config.max_evaluated:
+    if not was_cancelled:
+        for round_index in range(config.max_rounds):
+            if is_cancelled():
+                was_cancelled = True
+                stop_reason = "cancelled"
                 break
-            for operation, neighbor in neighbor_circuits(
-                    parent.circuit, max_elements=config.max_elements,
-                    max_parameters=config.max_parameters):
+            ranked = sorted(candidates, key=_candidate_order)
+            parents = [candidate for candidate in ranked if candidate.feasible][:config.beam_width]
+            if not parents:
+                stop_reason = "no_feasible_parent"
+                break
+            before = len(candidates)
+            for parent in parents:
+                if is_cancelled():
+                    was_cancelled = True
+                    break
                 if n_evaluated >= config.max_evaluated:
                     break
-                try_candidate(neighbor, f"r{round_index + 1}:{operation}")
-        rounds_completed = round_index + 1
-        if n_evaluated >= config.max_evaluated:
-            stop_reason = "max_evaluated"
-            break
-        if len(candidates) == before:
-            stop_reason = "no_new_candidates"
-            break
+                for operation, neighbor in neighbor_circuits(
+                        parent.circuit, max_elements=config.max_elements,
+                        max_parameters=config.max_parameters):
+                    if is_cancelled():
+                        was_cancelled = True
+                        break
+                    if n_evaluated >= config.max_evaluated:
+                        break
+                    try_candidate(neighbor, f"r{round_index + 1}:{operation}")
+                if was_cancelled:
+                    break
+            if was_cancelled:
+                stop_reason = "cancelled"
+                break
+            rounds_completed = round_index + 1
+            if n_evaluated >= config.max_evaluated:
+                stop_reason = "max_evaluated"
+                break
+            if len(candidates) == before:
+                stop_reason = "no_new_candidates"
+                break
 
     n_refined = 0
-    ranked = sorted(candidates, key=_candidate_order)
-    for candidate in ranked[:config.finalists]:
-        if candidate.result is None:
-            continue
-        refined = _evaluate_candidate(
-            candidate.circuit, candidate.origin, freq_arr, z_arr, config,
-            hint_tuple, max_starts=config.refine_starts,
-            initial_params=candidate.result.params,
-        )
-        if refined.result is None:
-            continue
-        if (refined.result.chi2
-                <= candidate.result.chi2 + 1e-12 * max(1.0, candidate.result.chi2)):
-            candidate.result = refined.result
-            candidate.bic = refined.bic
-            candidate.aicc = refined.aicc
-            candidate.feasible = refined.feasible
-            candidate.flags = refined.flags
-            candidate.error = refined.error
-            candidate.refined = True
-            n_refined += 1
+    if not was_cancelled:
+        ranked = sorted(candidates, key=_candidate_order)
+        for candidate in ranked[:config.finalists]:
+            if is_cancelled():
+                was_cancelled = True
+                stop_reason = "cancelled"
+                break
+            if candidate.result is None:
+                continue
+            refined = _evaluate_candidate(
+                candidate.circuit, candidate.origin, freq_arr, z_arr, config,
+                hint_tuple, max_starts=config.refine_starts,
+                initial_params=candidate.result.params,
+            )
+            if refined.result is None:
+                continue
+            if (refined.result.chi2
+                    <= candidate.result.chi2 + 1e-12 * max(1.0, candidate.result.chi2)):
+                candidate.result = refined.result
+                candidate.bic = refined.bic
+                candidate.aicc = refined.aicc
+                candidate.feasible = refined.feasible
+                candidate.flags = refined.flags
+                candidate.error = refined.error
+                candidate.refined = True
+                n_refined += 1
 
     feasible_bics = [candidate.bic for candidate in candidates
                      if candidate.feasible and math.isfinite(candidate.bic)]
@@ -678,7 +712,7 @@ def search_circuits(freq, z, *, config: Optional[CircuitSearchConfig] = None,
             else _INF
         )
     candidates.sort(key=_candidate_order)
-    if not candidates:
+    if not candidates and stop_reason != "cancelled":
         stop_reason = "no_candidates"
     return CircuitSearchResult(
         candidates=candidates,
@@ -689,3 +723,39 @@ def search_circuits(freq, z, *, config: Optional[CircuitSearchConfig] = None,
         rounds_completed=rounds_completed,
         stop_reason=stop_reason,
     )
+
+
+def export_search_candidates(result: CircuitSearchResult, path) -> str:
+    """把候选排名导出为 CSV（供审阅/归档；未入库的结果也可保存）。"""
+    import pandas as pd
+
+    rows = []
+    for rank, candidate in enumerate(result.candidates, start=1):
+        fit = candidate.result
+        rows.append({
+            "Rank": rank,
+            "Circuit": candidate.formula,
+            "Structure": candidate.structure,
+            "BIC": candidate.bic if math.isfinite(candidate.bic) else float("nan"),
+            "AICc": candidate.aicc if math.isfinite(candidate.aicc) else float("nan"),
+            "Delta_BIC": (candidate.delta_bic if math.isfinite(candidate.delta_bic)
+                          else float("nan")),
+            "R2": fit.r2 if fit is not None else float("nan"),
+            "RMSE_rel": fit.rmse_rel if fit is not None else float("nan"),
+            "N_params": candidate.n_params,
+            "N_elements": candidate.n_elements,
+            "Feasible": bool(candidate.feasible),
+            "Flags": "|".join(candidate.flags),
+            "Origin": candidate.origin,
+            "Refined": bool(candidate.refined),
+            "Parameters": (json.dumps(fit.params, ensure_ascii=False)
+                           if fit is not None else ""),
+            "Error": candidate.error,
+        })
+    frame = pd.DataFrame(rows, columns=[
+        "Rank", "Circuit", "Structure", "BIC", "AICc", "Delta_BIC", "R2",
+        "RMSE_rel", "N_params", "N_elements", "Feasible", "Flags", "Origin",
+        "Refined", "Parameters", "Error",
+    ])
+    frame.to_csv(str(path), index=False, float_format="%.10g")
+    return str(path)

@@ -137,6 +137,8 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
    - R(RQ): Rs + Rct / (1 + (jωτ)^α)，一个 Rct∥CPE (ZARC) 支路串 Rs；
    - R(RQ)(RQ): Rs + R1/(1+(jωτ1)^α1) + R2/(1+(jωτ2)^α2)，两个 R∥CPE 支路；
    - R(RQ)W: Rs + Rct/(1+(jωτ)^α) + σw/√(jω)，一个 ZARC 支路再串半无限 Warburg。
+   模型下拉框还提供 11 个扩展预设 (共 15 个)：L+RC/RQ、2×RC、RC+RQ、
+   R(RC)W、RC/RQ+Ws/Wo、2×RQ+W 等，元件来自 R/C/L/CPE(Q)/W/Ws/Wo。
 3. 选择加权与损失:
    - Weighting 默认 Modulus (1/|Z|)；可选 Uniform (等权) 或 Proportional (1/|Z|²)；
    - 勾选 "Robust loss (soft-L1, 抗离群点)" 可减小个别离群频点的影响。
@@ -148,9 +150,22 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
    - 右侧 View 可切换 Nyquist (measured + fit)、Bode (|Z| & phase)、Residuals
      (实部/虚部相对残差，以 |Z| 的百分比显示)。
 6. 导出: 点击 "💾 Export Fit CSV..." 导出逐频点的实测/拟合/残差数据。
+7. 自动建电路 (2b. Auto Circuit Builder):
+   - 点击 "🧠 Auto Build Circuit && Fit"：后台从 15 个种子出发，用 R/C/L/CPE Q/W/Ws/Wo
+     自动生成邻域电路 (加元件、换 CPE/电容、加扩散支路等)，逐候选多起点拟合并按 BIC/AICc 排名；
+   - 搜索中可点 Cancel，保留已完成候选；默认本机 72 点 Cs 谱约 10~35 秒，界面不卡顿；
+   - "Auto neighbor expansion" 控制是否做邻域束搜索 (默认开)；
+     "DRT τ hints" 可选，额外从 DRT γ 局部峰给 τ 初值 (默认关，会增加耗时)；
+   - 候选表列为 # / Circuit / BIC / R² / p。点击任一候选行，左侧参数表、指标与右侧
+     Nyquist/Bode/Residuals 切换到该候选；下方显示公式、BIC、ΔBIC、AICc 与 flags 警告；
+   - "💾 Export Candidate Ranking CSV..." 导出全部候选排名与参数；"💾 Export Fit CSV..."
+     导出当前选中候选的逐频点拟合曲线；
+   - Auto Build 固定用 linear loss 计算 BIC/AICc (Robust loss 只用于手动 Run Circuit Fit)；
+     更改 Weighting/Robust 会清空自动候选，需要重新搜索。
 
 注意: 修改模型、加权方式或稳健损失开关会清空旧拟合，需要重新拟合；参数标准误差不可估计时
-显示 "—"，不伪造数值；目前支持上述四种模型，一次拟合一条谱。
+显示 "—"，不伪造数值；一次拟合一条谱。BIC/AICc 第一名不是物理定论，请同时看 flags
+(residual_structure、high_correlation、near_boundary 等)、残差图与物理机理。
 R(RC) 假设理想电容：Cs 的 55 条实测 EIS-p/n 谱均能收敛，但数据含压扁弧与低频上翘，
 R2 只有 0.493~0.910 (中位 0.815)，单 RC 不能完整描述；如需更高精度可改用 R(RQ)(RQ)
 或 R(RQ)W，并结合残差图判断。
