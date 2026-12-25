@@ -9,6 +9,32 @@
 
 ## Unreleased
 
+### 自动搜索等效电路与 BIC/AICc 排名（P3，核心编程接口）
+
+* 新增 `src/core/circuit_search.py`：
+  - `default_seed_circuits()`：15 个常用种子（现有四模型、2RC、RC+RQ、L+RC/RQ、
+    RC/RQ+Ws/Wo、2RQ+W、2RC+W 等）；
+  - `neighbor_circuits()`：用 DSL 做可复现的拓扑邻域扩展（加 L/Q/C/W/Ws/Wo、
+    加 R∥Q/R∥C 支路、C↔Q、W↔Ws/Wo、支路内扩散等），按 `structure` 去重并设元件/参数上限；
+  - `information_criteria(result)`：在相同数据/加权/线性损失下给出 `(BIC, AICc)`（n_obs=2N）；
+  - `diagnose_fit(result, circuit)`：参数边界、标准误差、相关矩阵、残差频率结构、
+    重复 τ、频段外 τ 等诊断 flags；
+  - `search_circuits(freq, z, ...)`：种子筛选 → BIC 前 `beam_width` 名做束搜索邻域扩展 →
+    前 `finalists` 名带 warm start 精修 → 排序，返回 `CircuitSearchResult` 与
+    `CircuitCandidate(result/bic/aicc/delta_bic/flags/origin/refined...)`；可用
+    `CircuitSearchConfig` 调预算；支持 `seed_circuits` 与可选 DRT τ 提示（`drt_tau_hints`，
+    默认关闭；开启方式 `use_drt_hints=True`）。
+* 修复/改进了通用拟合初值排序：先让所有 τ 布局各拿到一个标准起点（alpha=0.85、均分 R），
+  再补充其它 alpha/电阻分配；`max_starts=4` 的快速筛选也能找到真实两支路 R(RQ)(RQ)
+  的拟合（此前会被同一布局的 3 个 alpha 变体占满起点预算）。
+* `CircuitFitResult` 增加 `covariance` 字段（优化坐标下的协方差矩阵，缺失为 None），
+  供相关矩阵/可辨识性诊断使用；其它字段与旧接口不变。
+* 界面仍只提供四个固定模型；自动搜索的 UI 入口/后台 worker/候选表属于 P4，尚未实现。
+* 新增 `tests/test_circuit_search.py`（7 项）：种子/邻域唯一性与边界、BIC/AICc 公式、
+  诊断 flags、特征时间、精确 RC 排名、带噪 RQ+W 的束搜索找回与精修、配置/输入校验。
+* 对 `D:\experimentaldata\JYM\Cs` 的 55 条实测谱逐条搜索验证：默认搜索的最佳 BIC
+  不差于 `R(RQ)(RQ)` 基线（详细数值见 `CODE_REVIEW.md` §84.4）。
+
 ### 电路 DSL 与任意拓扑拟合（P1/P2，核心编程接口）
 
 * 新增 `src/core/circuit_dsl.py`：Element / Series / Parallel 三种节点组成的串并联电路 DSL，

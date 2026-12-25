@@ -600,8 +600,45 @@ warm = fit_network(freq_hz, z_complex, circuit,
 * 参数名由工厂生成且全网必须唯一：`R("Rs")→Rs`、`C("Cdl")→Cdl`、`Q("Q1")→Q1/alpha1`、
   `W("W1")→sigma_w1`、`Ws("D1")/Wo("D1")→R_D1/tau_D1`。`series()`/`parallel()` 会展开嵌套、
   按 canonical 排序去重；`node.formula` 是可读公式，`node.canonical`/`node.structure` 适合去重。
-* DSL 与 `fit_network` 目前是**核心编程接口**：界面仍只提供 4 个固定模型；
-  自动生成/排序候选电路的束搜索与自动选模属于下一阶段（P3），尚未实现。
+* DSL 与 `fit_network` 目前是**核心编程接口**：界面仍只提供 4 个固定模型。
+
+#### 自动建电路/自动选模（P3，核心编程接口）
+
+`src/core/circuit_search.py` 已实现候选生成、BIC/AICc 排名和诊断；仍是核心 API，界面入口（P4）尚未接上：
+
+```python
+from core.circuit_search import CircuitSearchConfig, search_circuits
+
+result = search_circuits(freq_hz, z_complex)          # 默认预算
+print(result.best.formula)                            # 推荐候选的电路公式
+print(result.best.result.r2, result.best.bic)
+for line in result.summary_lines(5):
+    print(line)
+```
+
+* **默认种子库**（`default_seed_circuits()`，15 个）：四个现有模型、两 RC、RC+RQ、
+  L+RC/RQ、RC/RQ+Ws/Wo、2RQ+W、2RC+W 等。`search_circuits(..., seed_circuits=[...])` 可覆盖种子。
+  `neighbor_circuits()` 用 DSL 做确定性的邻域操作：顶层追加 L/Q/C/W/Ws/Wo、追加 R∥Q 或 R∥C 支路、
+  C↔Q、W↔Ws/Wo、Ws↔Wo 等；按 `structure` 去重并限制 `max_elements` / `max_parameters` / `min_dof`。
+* **流程**：种子库筛选 → 当前 BIC 前 `beam_width` 个可行候选做邻域扩展，最多 `max_rounds` 轮
+  → 前 `finalists` 名用 `refine_starts` 个起点（带上次结果 warm start）精修 → 重新排序。
+  默认预算：`max_elements=6`、`max_parameters=10`、`min_dof=10`、`beam_width=3`、`max_rounds=1`、
+  `max_evaluated=64`（不同 structure 的筛选次数，不含精修）、`screen_starts=4`、
+  `refine_starts=16`、`finalists=5`，都可经 `CircuitSearchConfig` 调整。
+* **排名**：`information_criteria(result)` 返回 `(BIC, AICc)`，`n_obs=2N`（实部+虚部残差），
+  `BIC = n ln(SSE/n) + p ln n`，`AICc = n ln(SSE/n) + 2p + 2p(p+1)/(n−p−1)`；
+  `SSE` 为同数据/同加权/线性损失下的加权残差平方和。`CircuitCandidate` 有 `bic/aicc/delta_bic/
+  feasible/flags/origin/refined/result`；`CircuitSearchResult.best` 是第一个 feasible 候选，
+  `feasible_candidates`/`summary_lines()` 便于找前几名。**只支持 `loss="linear"` 搜索**；
+  `modulus` 权重不是测量噪声方差，所以 BIC/AICc 是工作信息准则，不是严格的测量统计推断。
+* **诊断 flags**（`diagnose_fit(result, circuit)`）：`not_converged`、`near_boundary`、
+  `stderr_unavailable`、`high_stderr`（相对标准误差 >50%）、`high_correlation`（|相关|>0.98）、
+  `residual_structure`（相邻频率归一化残差的 lag-1 自相关 > max(0.5, 2.5/√N)）、
+  `duplicate_tau`（支路 τ 比值 <2）、`tau_outside_band`（τ 超出测量频段两端 10 倍）。
+  `flags` 是警告不是自动淘汰；BIC 第一仍需检查残差与物理意义。
+* **DRT 提示**：默认搜索直接由 EIS 的频段、`-Z''` 局部峰等估计初值，`use_drt_hints=False`；
+  可设置 `CircuitSearchConfig(use_drt_hints=True)` 或传 `tau_hints=drt_tau_hints(freq, z)` 使用
+  默认 DRT 反演 γ 的局部峰作为额外的 τ 提示（可选，DRT 失败时自动忽略）。
 
 ---
 

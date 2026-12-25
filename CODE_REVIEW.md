@@ -5635,7 +5635,199 @@ fit_network(freq, z, circuit, *, weighting="modulus", loss="linear",
 
 ## 83.4 尚未做（下一阶段）
 
-* P3：`src/core/circuit_search.py` 的种子/邻域/束搜索、BIC/AICc、可辨识性/残差诊断、
-  自动从 DRT 取 `tau_hints`；P4 的界面 Auto Search、后台 worker、候选表与导出。
+* P3 已于 §84 实现：`src/core/circuit_search.py` 的种子/邻域/束搜索、BIC/AICc、
+  可辨识性/残差诊断、可选 DRT `tau_hints`；仍待做 P4 的界面 Auto Search、后台 worker、
+  候选表与导出。
 * 目前界面只展示四个固定模型，不暴露 DSL 构造器；通用 `derived` 为空（后续可按拓扑派生）；
   没有 Gerischer/传输线等更多元件，也没有用户自定义拓扑解析器（DSL 直接由 Python 构造）。
+
+---
+
+# 84. P3：自动选电路核心（种子库 + 邻域束搜索 + BIC/AICc + 诊断）
+
+## 84.1 范围
+
+按上一轮方案实现 P3 的**核心**，不改 UI。P1/P2 的 `fit_network` 已经能拟合任意指定拓扑，
+但用户仍需手选电路；本阶段补上“候选从哪来、如何比较、哪些不能信”三件事。
+新增 `src/core/circuit_search.py`；P4 的 Auto Search 界面/后台 worker/候选表仍待做。
+
+## 84.2 候选库与邻域
+
+`default_seed_circuits()` 共 15 个，结构互不重复：
+
+* 现有四模型：`R(RC)`、`R(RQ)`、`R(RQ)(RQ)`、`R(RQ)W`；
+* `R(RC)W`、2×`R(RC)`、`R(RC)(RQ)`；
+* `L+R(RQ)`、`L+R(RC)`；
+* `R(RQ)+Ws`、`R(RQ)+Wo`、`R(RC)+Ws`、`R(RC)+Wo`；
+* `2×R(RQ)+W`、`2×R(RC)+W`。
+
+`neighbor_circuits(circuit, max_elements=6, max_parameters=10)` 对候选做确定性、可复现的扩展：
+
+1. 顶层串联追加 `L/Q/C/W/Ws/Wo`；
+2. 顶层串联追加一条新的 `R∥Q` 或 `R∥C` 支路；
+3. 元件替换 `C↔Q`、`W↔Ws/Wo`、`Ws↔Wo`；
+4. 在每个 Parallel 支路内部串联 `W/Ws/Wo`（当它在顶层支路链上时，串联结合律会使它和
+   “顶层加 W”结构相同，会被 `structure` 去重——这是正确去重，不是漏操作）；
+5. 新参数名由 `_fresh_element` 避开已有参数名自动分配；若替换导致重名则跳过。
+
+输出按忽略参数名的 `circuit.structure` 去重，并筛掉超过元件/参数上限的候选。
+`_count_elements` 用于限制最多 6 个元件。此生成器只“加/换一个元件”，不做任意图枚举；
+自动搜索的规模因此可控、可测试。
+
+## 84.3 评分、诊断与搜索流程
+
+### BIC / AICc
+
+`information_criteria(result)` 返回 `(BIC, AICc)`，设 `n_obs = 2N`（实部+虚部残差），
+`p=len(result.params)`，`S=result.chi2`（**同一数据、同一加权、linear loss** 下的加权残差平方和）：
+
+```
+BIC  = n_obs·ln(S/n_obs) + p·ln(n_obs)
+AICc = n_obs·ln(S/n_obs) + 2p + 2p(p+1)/(n_obs−p−1)
+```
+
+`S` 非有限或 `n_obs−p−1<=0` 时返回 inf；`S` 极小（如合成精确拟合）用浮点 tiny 作下限
+避免 log(0)。当前 `modulus` 权重不是测量噪声方差，因此这是**工作信息准则**，不是严格的
+统计显著性结论；config 也禁止 `loss="soft_l1"` 参与搜索（其 cost 不能直接用于 BIC）。
+
+### 诊断 flags
+
+`diagnose_fit(result, circuit)` 返回机器可读元组（不修改 result）：
+
+| flag | 判据 |
+|---|---|
+| `not_converged` | `result.success` 为 False |
+| `near_boundary` | 任一参数距其边界 ≤0.1%（对数参数按倍数 1.001/0.999，线性按区间 0.1%） |
+| `stderr_unavailable` | 任一参数标准误差非有限（如协方差奇异） |
+| `high_stderr` | 任一参数 `stderr/|estimate| > 0.5` |
+| `high_correlation` | `result.covariance` 派生相关矩阵的任一非对角 |corr| > 0.98 |
+| `residual_structure` | 按频率升序的归一化残差（r/|Z|）实部或虚部的 lag-1 自相关绝对值 ≥ max(0.5, 2.5/√N)；相对 RMS <1e-8 的完美拟合不判 |
+| `duplicate_tau` | 从拓扑提取的支路 τ（`R·C`、`(R·Q)^(1/α)`、Ws/Wo 的 τ_D）中，排序后相邻比值 <2 |
+| `tau_outside_band` | 有支路 τ < τ_fast/10 或 > τ_slow×10（超出频段两端 10 倍，提示外推） |
+
+为了做相关/条件诊断，`CircuitFitResult` 新增可选 `covariance`（优化坐标下的协方差矩阵，
+即原 `_fit_least_squares` 里已算出的 `inv(JᵀJ)·reduced_chi2`）；标准误差与旧接口不变。
+`flags` 是警告，不自动淘汰候选；`feasible = result.success and finite(BIC) and finite(AICc)`。
+即便排第一，也必须看 flags（真实数据上最好的模型也可能有 `residual_structure`）。
+
+### 搜索
+
+`search_circuits(freq, z, *, config=None, seed_circuits=None, tau_hints=(), use_drt_hints=None)`：
+
+1. 清洗输入（同 `_prepare_fit_data` 的掩码）；有效点至少 3 个。候选需满足
+   元件≤`max_elements`、参数≤`max_parameters`、`2N−p≥min_dof`。
+2. 评估全部种子（按 `structure` 去重，预算最多 `max_evaluated` 个不同的筛选拟合）。
+3. 每轮取当前 BIC 前 `beam_width` 个 feasible 候选，对其 `neighbor_circuits` 的每个
+   新 structure 做筛选（`screen_starts` 个起点）；最多 `max_rounds` 轮。
+4. 取当前排名前 `finalists` 名（有 result 者）用 `refine_starts` 个起点重拟合，
+   并把上次参数作为 `initial_params` warm start；接受精修当且仅当加权 chi2 不变差，
+   重算 BIC/AICc/flags；`refined=True`。
+5. 用最好的可行 BIC 计算所有候选的 `delta_bic = bic−best_bic`；按
+   `（feasible 优先，BIC 升序，p，元件数，canonical）` 排序返回 `CircuitSearchResult`。
+   结果包含 `best`（第一个 feasible）、`feasible_candidates`、`summary_lines()`、
+   `n_evaluated`/`n_refined`/`rounds_completed`/`stop_reason`。每个 `CircuitCandidate` 保存
+   circuit、origin、result、p、元件数、bic/aicc/delta、feasible、flags、error、refined。
+
+默认 `CircuitSearchConfig`：`weighting=modulus`、`loss=linear`、`max_nfev=4000`、
+`max_elements=6`、`max_parameters=10`、`min_dof=10`、`beam_width=3`、`max_rounds=1`、
+`max_evaluated=64`、`screen_starts=4`、`refine_starts=16`、`finalists=5`、`use_drt_hints=False`。
+非法 weighting、非 linear loss、非正预算、负轮数等在 config 构造时 ValueError。
+
+### 真实数据暴露并修复的问题：快速筛选时起点预算被 alpha 变体占满
+
+第一次用默认预算搜索 EIS-p-1 时，`R(RQ)(RQ)` 虽然在种子库，但 `screen_starts=4` 只覆盖了
+同一个 τ 布局的 3 个 alpha 变体（0.85/0.95/0.70）再加另一个布局的第一个，最优的两个
+支路 τ 布局没被尝试，筛选得到 R2=0.879、BIC=-622，未进入 finalists；搜索把更复杂的
+候选排第一但 BIC 仍差于 `R(RQ)(RQ)` 用 16~32 起点后的真实拟合（BIC -1000.57）。
+
+修法是改变 `_network_initial_guesses` 的起点顺序：
+
+1. 第一波：所有 τ 布局 × 第一份均匀 R 分配 × `alpha=0.85`；
+2. 第二波：所有布局/分配 × alpha 0.95/0.70；
+3. 第三波：其余分配 × alpha 0.85。
+
+这样 `max_starts=4` 时先在 4 个 τ 布局各试一次；实测同一谱 `max_starts=3/4` 即可找到
+`R(RQ)(RQ)` 的真实解（R2 0.998497、BIC −1000.57），32 起点结果再验证一致。
+第一轮默认搜索最终最佳为 `(Q1∥R1)+(Q2∥R2)+Q3+Rs`（p=9,R2=0.999162,BIC=−1024.48），
+比基线 `R(RQ)(RQ)` 的 BIC 低 23.9，证明邻域扩展能改善并非基准上限。
+
+### DRT 提示
+
+`drt_tau_hints(freq, z)` 用默认 `DRTConfig()` 调用 `invert`，对 γ(τ) 的局部极大值按幅值排序，
+取 ≥10% 最大峰的前 3 个 τ；任何 DRT 反演失败只 debug 记录并返回空元组（不阻断搜索）。
+默认 config `use_drt_hints=False`（搜索本身已有 -Z'' 局部峰/频段启发式，DRT 额外耗时且可能失败）；
+可显式开启或手动传入 `tau_hints`。在 EIS-p-1 上试跑得到约 (0.00977, 5.69, 0.111) s 三个提示，
+DRT-enabled 小规模搜索可正常完成。
+
+## 84.4 验证
+
+新增 `tests/test_circuit_search.py`（7 项）：
+
+* 种子库 15 个、结构唯一、元件≤6/参数≤10；邻域（R(RQ)）包含 L/Q/W 追加、RQ/RC 支路、C→Q，
+  全部结构唯一、参数名唯一且在边界内；追加 RQ 支路的结果结构等于两支路种子；
+  低预算邻域受 max_elements/max_parameters 约束；
+* BIC/AICc 与公式逐项相符（1e-12）；
+* 正常 RC 诊断无 flags；人为边界参数→near_boundary、巨大 stderr→high_stderr、NaN→
+  stderr_unavailable、全 1 协方差→high_correlation、线性趋势残差→residual_structure；
+* `characteristic_times` 对 R∥C 给 R·C（并联 R 等效）、对 R∥Q 给 (R·Q)^(1/α)；
+* 两个精确种子 RC/RQ 搜索：max_rounds=0 不扩展，RC 按 BIC 排第一、delta_bic=0、refined=True、
+  n_evaluated=2/n_refined=1；
+* 带 0.5% 固定噪声的 RQ+W 合成谱，仅给 RQ 种子时 1 轮邻域能找回 RQ+W（origin 为
+  r1:add_W_series，p=5）并精修；验证了加 W 邻域、束搜索、warm start 精修和排名；
+* 配置/输入校验：soft_l1、beam_width=0、非法 weighting 拒绝；有效点不足失败；
+  seed 类型错 TypeError；config 类型错 TypeError。
+
+`tests/test_circuit_fit.py`（14 项）、`test_circuit_dsl.py`（7 项）、
+`test_circuit_network_fit.py`（6 项）与 `tests/test_layout.py` 一起定向 38 项全部通过；
+`tools/lint_probe.py` 0/0/0。
+
+### Cs 55 条实测谱验证
+
+用默认 `CircuitSearchConfig`（未开 DRT hints）逐条搜索 `D:\experimentaldata\JYM\Cs` 的全部
+55 条 `EIS-*.csv`（28 p + 27 n），4 个进程并行，总墙钟 225.0 s；单条耗时中位 12.82 s、
+最大 34.81 s。所有条目成功：**55/55 有 feasible 最佳候选**，每条筛选评估 23~30 个不同
+structure 并精修 5 个候选。
+
+* 以当前 `fit_circuit(..., "R(RQ)(RQ)")` 的 5 起点结果为基线（`information_criteria` 同一套
+  工作 BIC）：**55/55 的搜索最佳 BIC 都低于基线**（即改善 `baseline_bic − best_bic` 全为正）；
+  改善最小 15.71（EIS-n-52）、中位 183.86、最大 246.90（EIS-p-9）。
+* 搜索最佳 `R2`：0.995886~0.999626（中位 0.999162）；基线 `R2`：0.994654~0.999643
+  （中位 0.996791）。注意 BIC 用的是加权 SSE，个别文件（如 EIS-n-55）的 BIC 明显改善
+  （30.12）而未经加权的 R2 略低于基线，这是 1/|Z| 加权目标不同，不是计算错误。
+* 最佳候选的参数个数：p=7 有 8 条，p=8 有 9 条，p=9 有 38 条（基线 `R(RQ)(RQ)` p=7）。
+* 被选中的公式按拓扑类型分布（自动生成的 tag 可能因 fresh 命名而不同）：
+  - 35 条：`Rs + 两支路 RQ + 串联 CPE Q3`；
+  - 6 条：`L + Rs + 两支路 RQ`；
+  - 4 条：`L + Rs + RC 支路 + RQ 支路`；
+  - 4 条：`Rs + RC 支路 + RQ 支路 + 半无限 W`；
+  - 3 条：`Rs + 两支路 RQ + 半无限 W`；
+  - 3 条：`Rs + 两支路 RQ + Ws`。
+  完整文件结果在临时 CSV：
+    `C:\Users\18272\AppData\Local\Temp\dsh-VXw0LQ\cs_search_all55.csv`（一次性验证产物，不入库）。
+* **诊断不能忽略**：55 条最佳候选全部带 `residual_structure`；其中 40 条还有
+  `high_correlation`、4 条 `tau_outside_band`、3 条 `near_boundary`、3 条 `high_stderr`。
+  这说明即使 BIC 比基线低很多、R2 接近 0.999，残差仍有系统性频率结构（多数是高频/低频小偏置），
+  不能把“搜索第一名”当成物理上完备的模型；这正是 flags 与残差图必须和 BIC 一起看的原因。
+* 该结果同时验证了 P3 邻域确实能发现种子库之外的更优候选（如两支路 RQ 后串联 CPE、L 与
+  RC+RQ 混合），而不是只会在 15 个种子里挑一个。
+
+全量回归：`python -m pytest -c tests\pytest.ini -m "slow or not slow" -q --tb=short` —— **通过**：
+842 项（840 passed、1 xfailed、1 skipped），退出码 0。新增 7 项测试全部包含在内；
+定向 38 项（14 旧 circuit_fit + 7 DSL + 6 通用拟合 + 7 搜索 + 4 layout）通过；
+`tools/lint_probe.py` 0/0/0。
+
+## 84.5 边界与未做
+
+* 这是**核心搜索**，没有修改界面；P4 才能点击 Auto Search、后台线程/取消/候选表/叠加图。
+* 搜索只做最多 1 轮“加/换一个元件”的邻域，未做任意嵌套/图枚举、没有 Gerischer/传输线；
+  种子库是经验性的 15 个。`max_elements=6`、`max_parameters=10`、`min_dof=10` 是工程上限，
+  不是物理定论；`max_evaluated=64` 的默认预算下极复杂真实体系可能漏掉更优拓扑。
+* BIC/AICc 是工作信息准则；modulus 权重不是测量方差；噪声大/模型误设时不宜把 ΔBIC 当
+  显著性检验。残差 lag-1 阈值只提示系统性结构，不等于正式的白噪声检验。
+* `feasible` 只表示优化收敛且 BIC/AICc 有限，不表示物理上正确或可辨识；
+  flags 是警告而非自动淘汰。最终应由用户确认模型并检查残差/参数意义。
+* 默认关闭 DRT 提示（可选开启）；`tau_hints` 与 `initial_params` 在搜索中只有前
+  `screen_starts`/`refine_starts` 次预算被尝试，初值不好可能让好拓扑在筛选时表现差。
+  已通过“先铺开 τ 布局再补 alpha 变体”缓解，但不能保证所有数据。
+* 真实 55 条搜索耗时较长（每条十几到三十余秒，取决于候选/优化失败重试）；尚未做并行
+  批处理/缓存/取消（P4 或后续）。

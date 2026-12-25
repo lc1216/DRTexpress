@@ -184,6 +184,7 @@ class CircuitFitResult:
     n_starts: int
     initial_params: Dict[str, float] = field(default_factory=dict)
     model_spec: Optional[CircuitModel] = None
+    covariance: Optional[np.ndarray] = None
 
     @property
     def model(self) -> CircuitModel:
@@ -674,10 +675,18 @@ def _network_initial_guesses(circuit: CircuitNode, freq: np.ndarray, z: np.ndarr
             seen.add(key)
             guesses.append(guess)
 
+    # 先让所有 τ 布局各拿到一个标准起点（alpha=0.85、均分 R）；这样即使
+    # max_starts=4 的快速筛选也能覆盖到真正的两支路 τ 组合。随后再补充
+    # 其它 alpha/电阻分配，避免有限起点预算被同布局的 alpha 变体占满。
+    for layout in layouts:
+        add(_build_network_guess(circuit, features, layout, alphas[0], allocations[0]))
     for layout in layouts:
         for allocation in allocations:
-            for alpha in alphas:
+            for alpha in alphas[1:]:
                 add(_build_network_guess(circuit, features, layout, alpha, allocation))
+    for allocation in allocations[1:]:
+        for layout in layouts:
+            add(_build_network_guess(circuit, features, layout, alphas[0], allocation))
 
     if explicit:
         if guesses:
@@ -713,6 +722,7 @@ class _FitSolution:
     nfev: int
     n_starts: int
     initial_params: Dict[str, float]
+    covariance: Optional[np.ndarray]
 
 
 def _prepare_fit_data(freq, z, n_params: int, label: str):
@@ -854,6 +864,7 @@ def _fit_least_squares(freq_arr: np.ndarray, z_arr: np.ndarray,
         nfev=int(best.nfev),
         n_starts=len(guesses),
         initial_params=initial_params,
+        covariance=covariance,
     )
 
 
@@ -929,6 +940,7 @@ def fit_circuit(freq, z, model_key: str = DEFAULT_MODEL_KEY, weighting: str = DE
         n_starts=solution.n_starts,
         initial_params=solution.initial_params,
         model_spec=model,
+        covariance=solution.covariance,
     )
 
 
@@ -998,6 +1010,7 @@ def fit_network(freq, z, circuit: CircuitNode, *, weighting: str = DEFAULT_WEIGH
         n_starts=solution.n_starts,
         initial_params=solution.initial_params,
         model_spec=model_spec,
+        covariance=solution.covariance,
     )
 
 
