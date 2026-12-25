@@ -486,6 +486,19 @@ class BatchViewMixin:
             else:
                 ax.set_box_aspect(h_val / w_val)
 
+    def _show_empty_preview(self, message: str):
+        """无数据可预览时的干净占位：不画标题/坐标轴/刻度。
+
+        早先空目录也会走 `_apply_scientific_grid`，于是初始界面出现带 0~100 刻度的
+        "DRT Result Preview"/"EIS Data Preview" 假图，用户会误以为已有数据或刻度坏了。
+        """
+        self.ax = self.fig.add_subplot(111)
+        self.ax.set_axis_off()
+        self.ax.text(0.5, 0.5, message, ha='center', va='center',
+                     transform=self.ax.transAxes, color='#6B7280', fontsize=12,
+                     wrap=True)
+        self.canvas.draw()
+
     def _load_overlay_curves(self, files):
         """用统一读取层加载叠加视图曲线；返回 (曲线列表, 跳过清单)。
 
@@ -585,9 +598,9 @@ class BatchViewMixin:
         pre_dir = self.edit_pre_dir.text()
         files = get_valid_input_eis_files(pre_dir, prefix=self.edit_pre_prefix.text())
         if not files:
-            self.ax = self.fig.add_subplot(111)
-            self._apply_scientific_grid(self.ax, "EIS Data Preview", "Z' ($\\Omega$)", "-Z'' ($\\Omega$)")
-            self.canvas.draw()
+            self._show_empty_preview(
+                "No EIS data to preview\nSelect a folder with EIS-prefixed files "
+                "(or run Preprocessing), then click Preview EIS.")
             return
 
         x_idx = self.dd_eis_x.currentIndex()
@@ -710,9 +723,9 @@ class BatchViewMixin:
         drt_dir = self.edit_drt_dir.text()
         files = get_valid_output_drt_files(drt_dir)
         if not files:
-            self.ax = self.fig.add_subplot(111)
-            self._apply_scientific_grid(self.ax, "DRT Result Preview", "$\\tau$ (s)", "$\\gamma$ ($\\Omega$)")
-            self.canvas.draw()
+            self._show_empty_preview(
+                "No DRT results to preview\nRun the batch pipeline first, "
+                "then click Preview DRT.")
             return
 
         x_col = self.dd_drt_x.currentText()
@@ -751,9 +764,9 @@ class BatchViewMixin:
 
         valid_files_count = len(all_data)
         if valid_files_count == 0:
-            self.ax = self.fig.add_subplot(111)
-            self._apply_scientific_grid(self.ax, "DRT Result Preview", x_col, y_col)
-            self.canvas.draw()
+            self._show_empty_preview(
+                "No usable DRT curves\nNone of the DRT files contain the selected "
+                f"X/Y columns ({x_col} / {y_col}).")
             return
 
         self.ax = self.fig.add_subplot(111)

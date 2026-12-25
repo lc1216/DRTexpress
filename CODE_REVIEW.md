@@ -5177,3 +5177,181 @@ X-Y-Frame+标签）全部挤在一个方法里。现在拆为：
 
 `python -m pytest -c tests\pytest.ini -m "slow or not slow"` 全量通过；`tools/lint_probe.py`
 0/0/0。
+
+---
+
+# 80. 批量模块空预览不再显示假标题/坐标轴/刻度
+
+## 80.1 问题与根因
+
+用户截图：刚打开批量流水线模块，**尚未导入数据、也未点击 Preview**，右侧已经显示
+"DRT Result Preview" 标题、坐标轴和刻度；同一页面切到 EIS 预览也有类似的
+"EIS Data Preview"。这会让人误以为已经加载了数据或界面坏了。
+
+根因在 `src/modules/batch_view.py` 的三个"无数据"分支：它们新建一个空 Axes 后仍调用
+`_apply_scientific_grid(...)`。该函数本是给有数据的图设置标题、坐标轴标签、网格、刻度、
+字体与等比例的；套在没有任何 artists 的空 Axes 上，就得到一张带默认自动刻度（截图显示
+0~100 量级）的"假图"。`fig.clear()` 只是清掉旧内容，并不会让上面的调用变得合理。
+
+三个分支分别是：
+
+1. `_render_eis_overlay`：目录里没有可用的 EIS 文件；
+2. `_render_drt_overlay`：目录里没有任何 DRT 结果文件；
+3. `_render_drt_overlay`：DRT 文件存在，但没有一个包含当前选择的 X/Y 列。
+
+## 80.2 修法
+
+新增 `ModDrtBatch._show_empty_preview(message)`：创建 Axes、`set_axis_off()`、在轴中心写一段
+灰色换行提示文字、`canvas.draw()`。它**不**调用
+`_apply_scientific_grid`，因此没有任何标题、轴标签、刻度、网格、曲线、图例或颜色条。
+以上三个分支改为调用该辅助方法，提示文字说明下一步该做什么：
+
+* `No EIS data to preview` + 选择含 EIS 前缀文件的目录再 Preview；
+* `No DRT results to preview` + 先跑批量流水线再 Preview DRT；
+* `No usable DRT curves` + 指出当前 X/Y 列在 DRT 文件中不存在。
+
+有数据但画不出来的提示分支（例如 Nyquist 实际未画出任何曲线、2D Map 只有一条谱）保持原样，
+它们本来就是在数据/选项存在后给出的诊断，不在本次"初始空状态"范围内。
+
+## 80.3 验证
+
+新增 `tests/test_empty_preview.py`（2 项）：
+
+* 空 EIS 与空 DRT 两种初始状态：`ax.axison is False`；标题/xlabel/ylabel 为空；无 lines、
+  collections；`_colorbar is None`；存在对应提示文本；
+* 目录有 DRT 文件但缺所选 X/Y 列：同样是干净占位并提示 `No usable DRT curves`。
+
+并回归原有 `tests/test_batch_render.py`、`tests/test_review_fixes.py`，确认正常绘图路径未受影响。
+首版辅助方法还会调用 `_refresh_plot_settings_button()`；全量回归发现
+`test_batch_plot_settings_dialog.py::test_button_summarises_non_default_settings` 依赖
+"初始按钮文字为 ⚙️ Plot Settings"（按钮虽已隐藏，摘要仍是这样刷新），于是去掉了这次不必要的刷新。
+全量结果见 §81.5。
+
+---
+
+# 81. 新增 EIS 等效电路拟合模块
+
+## 81.1 目标与分层
+
+用户在修复空预览之外，要求"增加 EIS 电路拟合功能"。设计为与 DRT 并列的独立页面：
+DRT 给出无模型分布，等效电路给出带物理参数的紧凑模型，两者互相印证。
+
+* `src/core/circuit_fit.py`：纯数值核心，不依赖 Qt/界面。包含三个电路模型、加权、
+  多起点复数非线性最小二乘、标准误差、派生量与 CSV 导出；可被脚本或未来的批量拟合直接复用。
+* `src/modules/circuit_fit.py`：`ModCircuitFit` 页面与 `CircuitPlotPanel` 右侧画布；
+  只负责加载、选项、调用核心、展示与导出。
+* `src/main.py`：路由在批量流水线之后插入
+  `("🔌 EIS Equivalent Circuit Fitting", ModCircuitFit)`；其余模块顺序不变。
+
+## 81.2 电路模型与参数化
+
+三个模型（`CIRCUIT_MODELS`，键即 `fit_circuit(model_key=...)` 的取值）：
+
+| key | 复阻抗 | 参数 |
+|---|---|---|
+| `R(RQ)` | Rs + Rct / (1 + (jωτ)^α) | Rs, Rct, tau, alpha |
+| `R(RQ)(RQ)` | Rs + R1/(1+(jωτ1)^α1) + R2/(1+(jωτ2)^α2) | Rs, R1, tau1, alpha1, R2, tau2, alpha2 |
+| `R(RQ)W` | Rs + Rct/(1+(jωτ)^α) + σw/√(jω) | Rs, Rct, tau, alpha, sigma_w |
+
+R∥CPE 支路写成 ZARC 形式 `R/(1+(jωτ)^α)`，`τ` 有直接的时间量纲（s），比直接拟合 CPE 系数 Q
+更适合设边界与取初值。拟合参数边界：R ∈ [1e-6, 1e7] Ω，τ ∈ [1e-9, 1e6] s，
+α ∈ [0.1, 1]（线性），σw ∈ [1e-8, 1e7] Ω·s^(-1/2)。正参数在优化中用 log10 缩放，
+α 保持线性；`least_squares` 的边界保证不会出现负 R/τ 或 α>1 的非物理值。
+
+派生量不参与拟合：`Q = τ^α / R`（R∥CPE 的 CPE 系数，按 `Y_CPE = Q (jω)^α`）、
+`f0 = 1/(2πτ)`（支路特征频率）。两支路模型分别给 Q1/f0_1 与 Q2/f0_2。
+
+## 81.3 拟合算法
+
+`fit_circuit(freq, z, model_key="R(RQ)", weighting="modulus", loss="linear", max_nfev=4000)`：
+
+1. 校验模型名与加权名；展平输入，丢弃非正/非有限频率以及实部或虚部非有限的阻抗点。
+   有效点少于 3 个，或 `dof = 2N − p ≤ 0` 时抛 `ValueError`（不静默给一个"结果"）。
+2. 残差向量把实部与虚部残差堆叠：`[Re(w(Zcalc−Zexp)), Im(w(Zcalc−Zexp))]`。
+   加权 `w`（`WEIGHTINGS`）：
+   * `uniform`：1（等权）；
+   * `modulus`：1/|Z|（默认，对应相对量级的均衡，避免高频小阻抗被低频大阻抗掩盖）；
+   * `proportional`：1/|Z|²。
+   |Z| 下限用浮点最小正数保护，防止零阻抗导致除零。
+3. 每个模型由 `_initial_guesses` 给出一组数据启发式初值并用多起点搜索：
+   R(RQ) 4 个起点，R(RQ)(RQ) 5 个，R(RQ)W 3 个（高/低频特征、不同 τ 与 R 分配、
+   从低频虚部估计 σw）。τ 与 R 的值由测量频段与阻抗范围估计后夹到参数边界内。
+4. 每个起点调用 `scipy.optimize.least_squares(..., method="trf", x_scale="jac",
+   loss=loss, max_nfev=max(120, max_nfev))`；`loss="linear"` 为普通最小二乘，
+   `loss="soft_l1"` 为稳健损失（界面勾选框），降低个别离群点的影响。
+   单个起点出现异常或非有限代价时记录并尝试下一个；全部失败抛 `RuntimeError`；
+   否则取代价最小者。`CircuitFitResult` 保存 `success/status/message/nfev/n_starts/
+   initial_params` 便于追溯。
+5. 拟合指标（用原始、未加权残差 **r = Zfit − Zexp**）：
+   * `rmse = sqrt(mean(|r|²))`（Ω，复数模）；
+   * `rmse_rel = sqrt(mean((|r|/|Zexp|)²))`（无量纲，界面显示为 %）；
+   * `r2 = 1 − Σ|r|² / Σ|Zexp − mean(Zexp)|²`（复数总平方和，SS_tot=0 时为 NaN）；
+   * `chi2 = Σ‖w·r‖²`（加权残差平方和）、`dof = 2N−p`、`reduced_chi2 = chi2/dof`。
+   输入没有测量噪声方差时 `chi2` 只是相对比较量，`R2` 也只是描述性拟合优度。
+6. 标准误差：对最优解在**优化坐标**（log10 正参数 + 线性 α）取 Jacobian J，
+   `Cov = inv(JᵀJ) · reduced_chi2`；奇异/非有限时相应 stderr 保持 NaN。α 直接取
+   `sqrt(Cov_ii)`，log10 参数用 delta 方法 `stderr = value · ln(10) · sqrt(Cov_ii)`
+   换算回实际单位（Ω、s、Ω·s^(-1/2)）。导数/协方差是局部线性近似。
+
+`CircuitFitResult` 包含模型与参数、stderr、derived、逐点 freq/z_exp/z_fit/residuals、
+weighting、所有指标与优化状态，以及 `derived_rows()`/`summary_lines()` 展示辅助。
+`export_fit_curve(result, path)` 导出逐频点 CSV：
+`Freq_Hz, Zre_exp_Ohm, Zim_exp_Ohm, Zre_fit_Ohm, Zim_fit_Ohm, Residual_Re_Ohm, Residual_Im_Ohm`。
+
+## 81.4 界面行为
+
+* `1. EIS Data`：`📂 Load EIS Data...` → `read_eis`（复用统一读取层，保留 notes 写日志）；
+  显示文件名、点数、频率范围。加载即清掉旧拟合并启用 `Run Circuit Fit`，右侧显示实测 Nyquist。
+* `2. Equivalent Circuit`：模型下拉（标签 + 右侧说明）、Weighting（默认 Modulus）、
+  `Robust loss (soft-L1, 抗离群点)`、`🔌 Run Circuit Fit`（加载前禁用）。
+  改模型/加权/稳健开关会 `_invalidate_fit()`：清空旧结果表、禁用导出、去掉拟合线，
+  防止把旧模型的曲线或数字误当新模型的结果。
+* `3. Fit Results`：只读 4 列表（Parameter / Value / Unit / Std. Error）；参数来自模型定义，
+  再追加 `CPE Q (branch N)` 与 `f0 (branch N)` 派生行（标准误差列显示 `—`，因为未推导其误差）。
+  指标标签显示 `R2 | RMSE | rel. RMSE | chi2/dof`。任何加载/拟合/读取错误通过日志 +
+  `QMessageBox.warning` 告知；加载读取层异常只记日志并返回 False。
+* 右侧 `View`：Nyquist（实测散点 + 拟合线、等比例、高亮轴）、Bode（|Z| log-log 与相位
+  semilogx 两个子图）、Residuals（相对 |Z| 的实/虚部百分比）。空状态用居中文字提示、
+  坐标轴关闭（与 §80 一致的空预览规范）。
+* `💾 Export Fit CSV...`：成功后启用，默认文件名 `<当前文件名>_CircuitFit.csv`，
+  保存到用户在文件对话框中选择的位置。
+
+## 81.5 验证
+
+新增 `tests/test_circuit_fit.py`（12 项）：
+
+* 核心：三个模型用已知参数的精确合成谱拟合，参数相对误差在单支路 ≤1e-4、两支路/Warburg ≤2e-3
+  内恢复，R2≈1，dof 正确且标准误差有限；
+  `CIRCUIT_MODELS`/`WEIGHTINGS`/`CIRCUIT_MODEL_CHOICES` 集合与默认加权；三种加权与
+  soft-L1 均可运行并恢复参数；非法模型/加权/长度不匹配/有效点过少/自由度不足均报错；
+  非正/非有限频点与坏阻抗被丢弃；CSV 导出列名、行数、数值与结果一致；派生量 Q/f0 正确。
+* 界面：加载样例 CSV、Run Circuit Fit 后表格行数为参数数+派生量、指标含 R2、导出按钮启用；
+  Nyquist/Bode/Residuals 三视图均能渲染出 artists 且无异常；改模型/加权/稳健损失会清掉旧拟合；
+  坏文件、未加载数据时走非阻塞提示（monkeypatch 对话框）；导出 CSV（monkeypatch QFileDialog）
+  文件存在、行数与列正确。
+* 既有 `tests/test_layout.py` 遍历全部路由，新的宽面板（左栏 ≤470 px）符合侧栏/下拉最小宽度约定；
+  与 `tests/test_empty_preview.py`、`tests/test_repo_layout.py`、`tests/test_cmd_launchers.py`
+  一起定向运行通过。
+* `tools/lint_probe.py`：0/0/0（新增代码无未使用 import、无静默吞异常、库内无 print；
+  唯一一处非关键等比例设置失败以 debug 日志记录）。
+
+全量回归：`python -m pytest -c tests\pytest.ini -m "slow or not slow" -q` —— **通过**：
+820 项（818 passed、1 xfailed、1 skipped），退出码 0。首轮全量曾发现 §80.3 所述的
+按钮摘要回归，修正后再次全量通过。
+
+## 81.6 边界与局限
+
+* 只实现三个固定模型，不提供自动模型选择/AIC/BIC，也不支持用户自定义电路拓扑；
+  每次只拟合一条谱，尚未接入批量流水线。
+* 非线性最小二乘可能落入局部极小；多起点只是缓解，不能保证全局最优。合成无噪声数据能
+  精确恢复不等于真实有噪声/含感抗/多时间常数谱一定能找到物理上正确的模型。
+  `least_squares` 若在评估预算内返回有限的非收敛解，仍会作为候选参与比较并返回，
+  界面以“拟合完成”展示并通过 `CircuitFitResult.success` 暴露收敛标志；使用时应检查残差图。
+* 输入先按"频率>0、阻抗有限"过滤，不自动剔除感抗段或做频率裁剪；用户应保证所选频段
+  符合模型假设。加权和 soft-L1 不会产生统计意义上的置信区间。
+* 标准误差基于局部 Jacobian 协方差和自由度校正（不是 bootstrap），在参数接近边界、
+  强相关或噪声模型不匹配时不可靠；奇异时为 NaN，界面显示 `—`。派生量 Q/f0 未计算标准误差。
+* `chi2/dof` 使用加权残差平方和，在缺少测量噪声方差时不是严格的约化卡方检验统计量；
+  R2 可能因数据范围/权重形式显得很高，应结合残差图与物理意义判断。
+* 拟合在 GUI 主线程同步执行（与当前单谱反演等的简单路径一致），对常规几十个点的谱足够快；
+  超大数据/批量拟合若有需求再迁到后台 worker。

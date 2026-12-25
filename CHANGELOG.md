@@ -9,6 +9,35 @@
 
 ## Unreleased
 
+### EIS 等效电路拟合模块（新功能）
+
+* 左侧 `MODULE NAVIGATION ROUTER` 新增 **`🔌 EIS Equivalent Circuit Fitting`**：
+  加载一条 EIS 谱（与单谱相同的 `core.io.read_eis` 读取层）→ 选择等效电路 → `🔌 Run Circuit Fit`
+  → 在 `3. Fit Results` 查看参数、标准误差、CPE Q、特征频率与拟合优度。
+* 提供三个电路模型：
+  - `R(RQ)`：Rs + Rct/(1+(jωτ)^α)；
+  - `R(RQ)(RQ)`：Rs + 两个 R∥CPE 支路；
+  - `R(RQ)W`：Rs + Rct/(1+(jωτ)^α) + σw/√(jω)。
+* 支持 `Uniform（等权）`、`Modulus（1/|Z|，默认）`、`Proportional（1/|Z|²）` 三种加权，
+  以及可选的 soft-L1 稳健损失（抗离群点）。正参数 log10 缩放并带物理上下界，
+  数据启发式初值 + 多起点取最优，使用 `scipy.optimize.least_squares`（TRF）。
+* 结果给出参数标准误差（Jacobian 协方差、自由度校正、log 参数 delta 方法）、派生量
+  `Q = τ^α/R`、`f0 = 1/(2πτ)`，以及 `R2`、`RMSE`、相对 RMSE 与加权 `chi2/dof`；
+  数据不足或不可辨识时不伪造数值（标准误差显示 `—`）。
+* 右侧可切换 **Nyquist (measured + fit)**、**Bode (|Z| & phase)** 与 **Residuals** 三个视图，
+  空状态只显示居中提示、不画坐标轴/刻度；**`💾 Export Fit CSV...`** 导出逐频点的实测/拟合/残差。
+* 核心 `src/core/circuit_fit.py`（不依赖 Qt）与界面 `src/modules/circuit_fit.py` 分层；
+  新增 `tests/test_circuit_fit.py`（12 项：三模型合成恢复、所有加权/稳健损失、非法输入、
+  CSV 导出、界面加载/拟合/三视图/失效重算/导出）。
+
+### 批量预览空状态修复
+
+* 批量流水线右侧在未导入 EIS、尚无 DRT 结果或目录中没有可用的 DRT X/Y 列时，
+  原先会调用 `_apply_scientific_grid` 画出 "EIS Data Preview" / "DRT Result Preview" 的标题、
+  坐标轴与 0~100 假刻度，看起来像已有数据。现在只显示居中的空状态提示文字，
+  不绘制坐标轴、刻度、图例或颜色条。
+* 新增 `tests/test_empty_preview.py`（2 项）锁定空的 EIS、空的 DRT 与无可解析列三种情况。
+
 ### 仓库布局重构（根目录只保留 git / md / cmd）
 
 * 根目录不再保留 Python 源码与配置文件：`main.py`、`drtcli.py`、`core/`、`modules/`、

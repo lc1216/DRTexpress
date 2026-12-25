@@ -10,6 +10,7 @@ from PyQt6.QtGui import QFont
 
 from modules.drt_single import ModDrtSingle
 from modules.drt_batch import ModDrtBatch
+from modules.circuit_fit import ModCircuitFit
 from modules.chi_macro import ModChiMacro
 from modules.insitu_gcd import ModInSituGcd  # 导入原位 GCD 重构新模块
 from modules.settings import ModSettings, load_ui_preferences
@@ -140,6 +141,7 @@ class WorkstationPlatform(QMainWindow):
         self.routes = [
             ("🔍 Advanced Single DRT Analysis", ModDrtSingle),
             ("⚡ EIS-DRT Batch Pipeline", ModDrtBatch),
+            ("🔌 EIS Equivalent Circuit Fitting", ModCircuitFit),
             ("📄 CHI Smart Macro Generator", ModChiMacro),
             ("🔋 In-Situ EIS-GCD Curve Reconstructor", ModInSituGcd),
             ("⚙️ Global UI Settings", ModSettings)

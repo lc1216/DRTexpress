@@ -11,6 +11,7 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
 1. 单谱参数定标、频段裁剪与交互式伪 Voigt 分峰解卷积；
 2. 批量流水线自动化反演与分峰阻抗动态追踪；
 3. 原位 GCD-EIS 充放电闭环动力学演变连续重构。
+4. EIS 等效电路拟合 (参数/标准误差、Nyquist/Bode/残差视图与 CSV 导出)。
 
 
 二、 核心物理框架与元件配置准则 (极其重要)
@@ -121,6 +122,32 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
      展现电荷转移阻抗占总极化阻抗比例 (R_ct / R_pol %) 在全过程中的动态主导地位。
    - 若汇总表不含分峰结果，动力学曲线显示"不可用"提示并留空 (不画 0 或占位数值)。
 7. 导出报告: 点击 "💾 Export Batch Evolution Report (.xlsx)" 导出全套联合数据。
+
+
+【模块 4: EIS 等效电路拟合 (EIS Equivalent Circuit Fitting)】
+在模块导航下拉选择 "🔌 EIS Equivalent Circuit Fitting"。
+
+步骤说明:
+1. 加载数据: 点击 "📂 Load EIS Data..." 载入一条 EIS 谱 (.txt/.csv，需含 Freq, Z', Z'')；
+   左侧显示点数与频率范围，右侧显示 Nyquist 实测点。
+2. 选择等效电路:
+   - R(RQ): Rs + Rct / (1 + (jωτ)^α)，一个 Rct∥CPE (ZARC) 支路串 Rs；
+   - R(RQ)(RQ): Rs + R1/(1+(jωτ1)^α1) + R2/(1+(jωτ2)^α2)，两个 R∥CPE 支路；
+   - R(RQ)W: Rs + Rct/(1+(jωτ)^α) + σw/√(jω)，一个 ZARC 支路再串半无限 Warburg。
+3. 选择加权与损失:
+   - Weighting 默认 Modulus (1/|Z|)；可选 Uniform (等权) 或 Proportional (1/|Z|²)；
+   - 勾选 "Robust loss (soft-L1, 抗离群点)" 可减小个别离群频点的影响。
+4. 点击 "🔌 Run Circuit Fit" 执行拟合；同步计算期间界面显示等待光标。
+5. 查看结果:
+   - "3. Fit Results" 表格列出参数值、单位、标准误差，以及派生量 CPE Q = τ^α/R 与
+     特征频率 f0 = 1/(2πτ)；
+   - 指标显示 R2、RMSE、相对 RMSE 与加权 chi2/dof；
+   - 右侧 View 可切换 Nyquist (measured + fit)、Bode (|Z| & phase)、Residuals
+     (实部/虚部相对残差，以 |Z| 的百分比显示)。
+6. 导出: 点击 "💾 Export Fit CSV..." 导出逐频点的实测/拟合/残差数据。
+
+注意: 修改模型、加权方式或稳健损失开关会清空旧拟合，需要重新拟合；参数标准误差不可估计时
+显示 "—"，不伪造数值；目前仅支持上述三种模型，一次拟合一条谱。
 
 
 四、 输入数据格式规范

@@ -504,12 +504,61 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
 
 
 * 支持自由切换学术配色（Coolwarm, Viridis, Plasma, Rainbow 等）并微调高宽比（`Ratio H:W`）。
+* 未导入数据或尚无预览结果时，右侧只显示居中的空状态提示，不绘制标题、坐标轴和刻度；
+  目录存在但没有任何可用的 DRT 列时同样只显示提示。
 
 
 
 ---
 
-### 3. 原位充放电-阻抗重构模块 (In-Situ EIS-GCD Curve Reconstructor)
+### 3. EIS 等效电路拟合模块 (EIS Equivalent Circuit Fitting)
+
+在左侧 `MODULE NAVIGATION ROUTER` 选择 **`🔌 EIS Equivalent Circuit Fitting`**。DRT 给出无模型的弛豫时间分布，
+本模块则用明确的等效电路给出参数化估计，两者可互相印证。
+
+#### 操作步骤：
+
+1. **加载一条 EIS 谱**：点击 **`📂 Load EIS Data...`**，走与单谱相同的统一读取层（`src/core/io.py`），
+   支持带表头的 txt/csv。加载后左侧显示点数与频率范围，右侧立即显示 Nyquist 实测点。
+2. **选择等效电路模型**：
+
+   | 模型 | 串联电路与复阻抗 |
+   |---|---|
+   | `R(RQ)` | Rs + Rct / (1 + (jωτ)^α) —— 一个 Rct∥CPE（ZARC）支路串 Rs |
+   | `R(RQ)(RQ)` | Rs + R1/(1+(jωτ1)^α1) + R2/(1+(jωτ2)^α2) —— 两个 R∥CPE 支路 |
+   | `R(RQ)W` | Rs + Rct/(1+(jωτ)^α) + σw/√(jω) —— 一个 ZARC 支路再串半无限 Warburg |
+
+   R、τ、σw 用 log10 参数化并限定在物理上下界内，α ∈ [0.1, 1]。每个 R∥CPE 支路同时给出派生的
+   CPE 系数 `Q = τ^α/R`（单位 F·s^(α−1)）与特征频率 `f0 = 1/(2πτ)`。
+3. **选择选项**：
+   * `Weighting`：`Modulus（1/|Z|）`（默认；高低频阻抗量级相差大时更均衡）、`Uniform（等权）`、
+     `Proportional（1/|Z|²）`；
+   * `Robust loss (soft-L1, 抗离群点)`：勾选后改用 soft-L1 损失，降低个别离群频点的影响。
+4. **拟合**：点击 **`🔌 Run Circuit Fit`**。平台用复数非线性最小二乘（实部与虚部残差堆叠、TRF 信赖域），
+   以数据启发式初值配合多起点取最优，降低落入局部极小的风险；同步计算时界面显示等待光标。
+5. **查看结果**：
+   * `3. Fit Results` 表列出每个参数的数值、单位与标准误差，并追加派生的 `CPE Q`、`f0`；
+   * 指标为 `R2`、`RMSE (Ω)`、相对 RMSE（对 |Z|）与加权 `chi2/dof`；
+   * 右侧 `View` 可切换 **Nyquist (measured + fit)**、**Bode (|Z| & phase)**、
+     **Residuals**（实部/虚部相对残差，以 |Z| 的百分比显示）。
+6. **导出**：点击 **`💾 Export Fit CSV...`** 保存逐频点数据，列为 `Freq_Hz`、`Zre_exp_Ohm`、`Zim_exp_Ohm`、
+   `Zre_fit_Ohm`、`Zim_fit_Ohm`、`Residual_Re_Ohm`、`Residual_Im_Ohm`。
+
+#### 注意：
+
+* 修改模型、加权方式或稳健损失开关后，旧拟合会被清空，需要重新点击 `Run Circuit Fit`，避免把旧模型的结果当成新模型结果。
+* 尚未加载数据时右侧只显示居中提示，不绘制坐标轴/刻度或假曲线。
+* 拟合前会丢弃非正/非有限频点与非有限阻抗；有效频点少于 3 个或自由度 `2N − p ≤ 0` 时明确报错。
+  某个起点出现异常或给出非有限代价时会被跳过并尝试下一个，全部失败才报错；否则取代价最小的结果，
+  其 `success/status/message` 保存在拟合结果中。
+* 标准误差来自 Jacobian 协方差（按自由度校正；log 参数用 delta 方法换算回实际单位）；
+  奇异或自由度不足时为 `—`（NaN），不会伪造数值。加权 χ² 是加权残差平方和，输入数据没有测量噪声方差时
+  只能作相对比较，`R2` 也只是描述性指标。
+* 目前提供上述三种模型、一次拟合一条谱；不提供自动模型选择/拟合优度准则，请结合物理机理选择模型。
+
+---
+
+### 4. 原位充放电-阻抗重构模块 (In-Situ EIS-GCD Curve Reconstructor)
 
 将恒流充放电（GCD）的电位/容量轨迹与批量 EIS-DRT 动力学反演参数沿时间坐标融合对齐。
 
