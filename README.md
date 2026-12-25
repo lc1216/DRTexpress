@@ -563,6 +563,46 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
   完整描述。同一批数据中 `R(RQ)(RQ)` 的 `R2` 为 0.995~1.000，`R(RQ)W` 为 0.906~0.998。因此本模块按图
   保留并默认 `R(RC)`，但若要求高精度拟合，请改用更符合谱形的模型（详见 `CODE_REVIEW.md` §82）。
 
+#### 开发者接口：电路 DSL 与任意拓扑拟合（P1/P2）
+
+除界面里的 4 个预设模型外，核心层已提供可组合的电路 DSL（`src/core/circuit_dsl.py`）。任意电路由
+`Element`、`Series`、`Parallel` 组成：Series 阻抗相加，Parallel 导纳相加。首版元件为
+`R`、`C`、`L`、`Q`（CPE）、`W`（半无限 Warburg）、`Ws`（有限长度扩散）、`Wo`（有限空间/阻塞扩散）。
+在仓库根目录先设 `PYTHONPATH=src`，即可用 `core.circuit_fit.fit_network()` 拟合任意 DSL 拓扑：
+
+```python
+import numpy as np
+from core.circuit_dsl import R, L, Q, W, parallel, series
+from core.circuit_fit import fit_network
+
+circuit = series(
+    R("Rs"),                     # 参数 Rs
+    L("L0"),                     # 参数 L0
+    parallel(R("Rct"), Q("Q1")), # 参数 Rct、Q1、alpha1
+    W("W1"),                     # 参数 sigma_w1
+)
+result = fit_network(freq_hz, z_complex, circuit)   # 自动多起点 + 标准误差
+print(result.params, result.stderr, result.r2)
+
+# 从上次/父模型结果 warm start（放在自动初值之前，可限制只跑这个起点）
+warm = fit_network(freq_hz, z_complex, circuit,
+                   initial_params=result.params, max_starts=1)
+```
+
+* `fit_network(freq, z, circuit, *, weighting=..., loss=..., max_nfev=4000,
+  initial_params=None, tau_hints=(), max_starts=32)` 复用 `fit_circuit` 的加权、TRF 多起点、
+  Jacobian 标准误差、`R2`/RMSE/χ² 等全部指标，返回同一个 `CircuitFitResult`；
+  `result.model.params` 给出本拓扑的参数规格，`result.model_key == circuit.formula`。
+  通用拓扑的 `derived` 为空。
+* 自动初值从数据估计：高/低频截距、`-Z''` 峰、最低频虚部估 σw、高频虚部估电感；同一个电路最多
+  32 个起点（可用 `max_starts` 调整）。`tau_hints` 可传入 DRT 峰的时间常数列表；
+  `initial_params` 是 `{参数名: 数值}` 或按 `circuit.params` 顺序的序列，支持父模型 warm start。
+* 参数名由工厂生成且全网必须唯一：`R("Rs")→Rs`、`C("Cdl")→Cdl`、`Q("Q1")→Q1/alpha1`、
+  `W("W1")→sigma_w1`、`Ws("D1")/Wo("D1")→R_D1/tau_D1`。`series()`/`parallel()` 会展开嵌套、
+  按 canonical 排序去重；`node.formula` 是可读公式，`node.canonical`/`node.structure` 适合去重。
+* DSL 与 `fit_network` 目前是**核心编程接口**：界面仍只提供 4 个固定模型；
+  自动生成/排序候选电路的束搜索与自动选模属于下一阶段（P3），尚未实现。
+
 ---
 
 ### 4. 原位充放电-阻抗重构模块 (In-Situ EIS-GCD Curve Reconstructor)

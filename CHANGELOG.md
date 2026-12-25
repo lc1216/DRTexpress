@@ -9,6 +9,26 @@
 
 ## Unreleased
 
+### 电路 DSL 与任意拓扑拟合（P1/P2，核心编程接口）
+
+* 新增 `src/core/circuit_dsl.py`：Element / Series / Parallel 三种节点组成的串并联电路 DSL，
+  支持 `R`、`C`、`L`、`Q`（CPE）、`W`（半无限 Warburg）、`Ws`（有限长度扩散）、
+  `Wo`（有限空间/阻塞扩散）；全部带参数定义、物理边界与复阻抗求值。
+  `series()/parallel()` 自动展开嵌套并按 canonical 排序，`structure` 可忽略参数名做拓扑去重；
+  参数名重复会在构造时报错。现有四个固定模型与 DSL 对应拓扑的公式已逐点（1e-12）核对。
+* `core/circuit_fit.py` 新增 `fit_network(freq, z, circuit, ...) -> CircuitFitResult`：
+  可拟合任意 DSL 拓扑，支持 `uniform/modulus/proportional` 加权、linear/soft-L1 损失；
+  自动从高频/低频、`-Z''` 局部峰、Warburg 低频虚部与高频感抗估初值，
+  默认多起点（最多 32 个，可调）；`initial_params` 支持父模型 warm start，
+  `tau_hints` 可传 DRT 峰时间常数（留给 P3 自动搜索接入）。
+* 拟合核心抽出共享引擎，命名模型与通用网络共用参数边界、TRF 多起点、Jacobian 协方差
+  标准误差、`R2`/RMSE/相对 RMSE/加权 `chi2/dof`；旧 `fit_circuit` 四模型接口与 UI 保持不变。
+  `CircuitFitResult.model` 现在也能返回通用 DSL 拓扑的模型规格（`model_key=circuit.formula`）。
+* 新增 `tests/test_circuit_dsl.py`（7 项）与 `tests/test_circuit_network_fit.py`（6 项）：
+  各元件闭式公式、串并联求值、规范化/去重/重名拒绝、旧四模型等价性；
+  通用拟合对 RC/CPE/两支路/电感/半无限与有限扩散合成谱的精确恢复、
+  warm start、`tau_hints`、非法输入校验。自动搜索（P3）与界面入口尚未实现。
+
 ### EIS 等效电路拟合模块（新功能）
 
 * 左侧 `MODULE NAVIGATION ROUTER` 新增 **`🔌 EIS Equivalent Circuit Fitting`**：

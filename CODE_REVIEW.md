@@ -5474,3 +5474,168 @@ Z(jω) = Rs + 1 / (1/Rct + jω Cdl) = Rs + Rct / (1 + jω Rct Cdl)
   自动化测试用同格式合成谱锁定解析与默认模型，并用给定真实路径完成本次全量验证。
 * 拟合的统计/局部极小边界同 §81.6；`success=True` 只表示优化器收敛，不代表模型正确或残差无结构。
 * 这批数据只有 p/n 两类、没有表头；本次没有修改原始数据文件，也没有把 D:\ 路径硬编码进代码。
+
+---
+
+# 83. P1 电路 DSL + P2 通用拟合引擎
+
+按上一轮方案实施前两步（P1/P2），**不改界面**：现有四模型页面/接口保持，新增核心编程 API。
+自动候选生成、束搜索、BIC/AICc 选模与 UI 的 "Auto Search" 属 P3/P4，尚未实现。
+
+## 83.1 P1：`src/core/circuit_dsl.py`
+
+### 节点与求值
+
+* `Element(kind, tag, params)`：单元件，`kind` 为 `R/C/L/Q/W/Ws/Wo`。
+* `Series(*children)`、`Parallel(*children)`（及 `series()/parallel()`）任意组合，统一满足
+  `Z_series = Σ Z_i`、`Z_parallel = 1/Σ(1/Z_i)`。
+* 所有节点 `.evaluate(values, freq)`：`freq` 为 Hz，`values` 按 `.params` 顺序给物理单位值。
+  内部 `_evaluate_omega(values, omega)` 供拟合核心复用，不重复做 2π 转换。
+* 元件公式（ω=2πf，`Q` 即 CPE）：
+
+  | kind | Z(ω) | 参数 |
+  |---|---|---|
+  | `R` | R | R |
+  | `C` | 1/(jωC) | C |
+  | `L` | jωL | L |
+  | `Q` | 1/(Q(jω)^α) | Q, alpha |
+  | `W` | σw/√(jω) | σw |
+  | `Ws` | Rw·tanh(√(jωτ))/√(jωτ) | Rw, τ |
+  | `Wo` | Rw·coth(√(jωτ))/√(jωτ) | Rw, τ |
+
+* 参数规格：复用原 `ParamSpec`（移入 circuit_dsl，`circuit_fit` 仍导入而同名可见）。
+  正值参数 log10 缩放并设物理边界：R∈[1e-6,1e7] Ω，C∈[1e-15,1e3] F，L∈[1e-15,1e3] H，
+  Q∈[1e-15,1e3] F·s^(α−1)，α∈[0.1,1]（线性），σw∈[1e-8,1e7] Ω·s^(-1/2)，
+  有限扩散 Rw∈[1e-6,1e7] Ω、τ_D∈[1e-9,1e6] s。
+
+### 工厂与参数命名
+
+`R("Rs") → Rs`，`C("Cdl") → Cdl`，`L("L0") → L0`，
+`Q("Q1") → Q1 + alpha1`（非 Q<数字> 名字用 `alpha_<name>`，也可显式 `alpha_name=`），
+`W("W1") → sigma_w1`（否则 `sigma_<name>`），
+`Ws("D1")/Wo("D1") → R_D1 + tau_D1`。`Element.tag` 只用于显示（formula：`Q(Q1)` 等），
+`params` 才是全局唯一参数名。
+
+### 规范化与去重
+
+* `Series`/`Parallel` 构造时展开同类嵌套（结合律）、按 `(structure, canonical)` 排序（交换律），
+  因而 `series(a, series(b, c)) == series(c, b, a)`。
+* `canonical` 含参数名，适合作为唯一电路键；`structure` 忽略参数名只折叠元件种类，
+  为 P3 的“不同命名但同一拓扑”去重预留。
+* 组合时检查整个子树参数名唯一，重复直接 `ValueError`（防止拟合时字典覆盖/错配）。
+  单子节点辅助 `series(a)/parallel(a)` 直接返回 a；`Series(single)` 类构造报错。
+* `formula` 可读（如 `Rs + (Cdl ∥ Q(Q1))`；canonical 排序可能改变书写顺序）；`canonical`
+  可作稳定排序键，`structure` 可做拓扑去重。
+* `evaluate()` 拒绝非有限/非正频率；参数个数不符 `ValueError`；元件闭式公式在测试中逐点核对。
+
+### 与旧四模型关系
+
+官方四模型 `CIRCUIT_MODELS` 的旧参数化/派生量保持不动（`R(RQ)` 用 `tau/alpha`，`R(RC)` 用 `Cdl`，
+`R(RQ)W` 等）。测试用 DSL 逐点复现四者公式：
+
+* `R(RC)`：`series(Rs, parallel(Rct, Cdl))` 直接同参；
+* `R(RQ)`：`Q = tau^alpha / Rct`，`series(Rs, parallel(Rct, Q("Q1")))` 与旧 ZARC 逐点一致；
+* `R(RQ)(RQ)` 与 `R(RQ)W` 同样（两条支路/加 `W("W1")` 的 sigma_w1）。
+
+旧模型仍走各自经过验证的 `_initial_guesses`；DSL 通用拟合是新增 `fit_network`，
+不会影响 `fit_circuit` 的默认值、参数名、派生量与界面。
+
+## 83.2 P2：通用拟合 `fit_network`
+
+### API
+
+```python
+fit_network(freq, z, circuit, *, weighting="modulus", loss="linear",
+            max_nfev=4000, initial_params=None, tau_hints=(), max_starts=32)
+    -> CircuitFitResult
+```
+
+* `circuit` 必须是 DSL 的 `Element/Series/Parallel`；`TypeError` 拒绝其他对象。
+* 复用 `weighting`（uniform/modulus/proportional）、`loss`（linear/soft_l1）、`max_nfev`。
+* `initial_params`：参数名→物理单位值的 mapping（键必须全部存在；未知键报错），
+  或按 `circuit.params` 顺序的等长序列；它与第一份自动初值合并后放在最前参与多起点，
+  当 `max_starts=1` 时即纯 warm start。
+* `tau_hints`：可选时间常数（s）提示（来自 DRT 峰）；优先进入 τ 布局；不是必需。
+* `max_starts`：最多尝试起点数（含显式 warm start），必须正整数。默认 32。
+* 返回与 `fit_circuit` 相同的 `CircuitFitResult`；`model_key=model_label=circuit.formula`，
+  `model_spec` 的 params/evaluator 对应通用拓扑；`CircuitFitResult.model` 现在优先返回该
+  `model_spec`，否则回落到 `CIRCUIT_MODELS[model_key]`。所以现有 UI 的
+  `result.model.params` 用法不变，通用结果也可用 `.model.params`。通用拓扑 `derived={}`。
+
+### 共享拟合内核
+
+把 `fit_circuit` 原来的单函数主体拆成：
+
+* `_prepare_fit_data(freq, z, n_params, label)`：形状检查、清洗非正/非有限频点与非有限阻抗、
+  有效点≥3、`dof=2N−p>0`；命名模型与通用共用。
+* `_fit_least_squares(freq_arr, z_arr, specs, evaluator, guesses, weighting, loss, max_nfev)
+  -> _FitSolution`：权重、log10/线性参数打包与边界、TRF 多起点、`least_squares` 异常起点跳过、
+  取 cost 最小者、最终 z_fit/残差、R2/RMSE/相对 RMSE/加权 chi2/dof、
+  Jacobian 协方差（自由度校正）与 log 参数 delta 标准误。
+  在残差评估与最终评估处用 `np.errstate(all="ignore")` 防止扩散元件的优化中间溢出刷警告
+  （残差仍检查有限性，非有限给 1e12 罚值，不改逻辑）。
+* `fit_circuit` 只保留命名模型校验/取初值/派生量（RC f0；RQ Q/f0；两支路 Q1/Q2/f0），
+  然后调用 `_fit_least_squares`；四模型的测试、UI 全链路保持通过。
+* `fit_network` 取 `circuit.params`，调用 `_network_initial_guesses`，evaluator 用
+  `circuit._evaluate_omega`（同一公式、无重复实现），构造 `CircuitModel`/结果。
+
+### 通用自动初值（参数打包之外的关键）
+
+新增 `_DataFeatures`：高频实部估 Rs；`max(Re)−Rs` 作极化电阻总量；全频 `-Z''` 最大值估
+中心 τ；频段两端估 τ_fast/τ_slow；低频 1/4 点 `−Im·√(2ω)` 的中位正数估 σw；
+高频 1/5 点的 `Im/ω` 估 L。
+
+任意拓扑的初值由 `_build_network_guess` 生成（不依赖模型名）：
+
+* 顶层串联 Rs 按直接串联 R 均分；直接 L/W 用估计值均分；顶层 C/Q/Ws/Wo 用 τ 布局。
+* 顶层每个 Parallel 分支配一部分 `r_span`：`_allocation_variants` 对 1 分支给全量，
+  2 分支试 0.5/0.5、0.7/0.3、0.3/0.7，≥3 分支用等分/几何渐变/反向。
+* 在 Parallel 中，R 取 `budget*n_R`（n 个相等并联合成 budget）；CPE 取 `Q=τ^α/R`，
+  C 取 `C=τ/R`，有限扩散取 `Rw=R, τ=τ`。这对应 ZARC 支路 `R/(1+(jωτ)^α)` 的 τ 参数化，
+  但通用 DSL 结果中的参数名是标准 CPE 的 `Q1`/`alpha1`（与旧命名模型的 `tau` 不同）。
+* τ 布局由 `_tau_layouts`：优先 `tau_hints`、`-Z''` 局部极大峰，随后按测量频段给
+  单个 τ 的峰值/几何中值/网格，或两个 τ 的 4 个网格配对，或 ≥3 个的网格窗口。
+  `alpha` 初值在 (0.85, 0.95, 0.70) 中轮换；按布局×分配×alpha 生成后按参数值去重截断。
+* 若显式 `initial_params` 给定了部分值，与第一份自动初值合并后放最前；`max_starts` 为总起点数。
+  缺失/异常值由 `_positive_guess` 夹到合法范围内。未知参数名、序列长度不符、非正起点数报错。
+
+### 通用初值的边界
+
+这是**通用初值启发式**而非保证：嵌套串联在并联内等非常规拓扑的预算分配较粗，
+极端拓扑/弱可辨识数据可能需要显式 `initial_params`、`tau_hints` 或更多 `max_starts`；
+所有起点都失败仍按旧行为抛 RuntimeError。`fit_network` 不自动生成/比较拓扑、不调用 DRT，
+`tau_hints` 只是可选接口；P3 的搜索器会从 DRT 自动填它。
+
+## 83.3 验证
+
+新增两个测试文件（13 项）：
+
+* `tests/test_circuit_dsl.py`（7 项）：
+  7 种元件的闭式阻抗逐点核对（1e-12）；Series/Parallel 求和/倒数求和；
+  嵌套展开、交换排序去重、structure 忽略参数名、单子节点辅助；参数重名拒绝；
+  工厂参数名与 α 线性/其余 log 边界；非法频率/参数个数报错；
+  用 DSL 四模型对照（RC 直接，RQ/2RQ/RQW 用 `Q=τ^α/R` 等价换算），全频点 1e-12 一致。
+* `tests/test_circuit_network_fit.py`（6 项）：
+  * 自动初值拟合理想 RC：success、R2≈1、dof、stderr 有限、通用 model/model.params/
+    summary_lines/derived 为空、`result.model.evaluate` 与 z_fit 一致；
+  * CPE 单支路、两个 RQ 支路精确恢复（相对 1e-3）；
+  * L+CPE 与 CPE+半无限 W 精确恢复；
+  * CPE+Ws、CPE+Wo 有限扩散精确恢复；
+  * `initial_params` 字典和序列的 warm start（`max_starts=1` 只用该点成功）；
+    `tau_hints` + `max_starts=1` 成功；结果 `initial_params` 记录显式点；
+  * 清洗坏频点/NaN；有效点不足、非法 weighting、错误 circuit 类型、未知 initial 参数、
+    长度不符、max_starts≤0 均报错。
+* 原有 `tests/test_circuit_fit.py`（14 项，含四固定模型与 UI）在共享内核重构后全部通过；
+  随后再跑全量回归。
+* `tools/lint_probe.py` 0/0/0。
+
+全量回归：`python -m pytest -c tests\pytest.ini -m "slow or not slow" -q --tb=short` —— **通过**：
+835 项（833 passed、1 xfailed、1 skipped），退出码 0。新增代码 13 项测试均被包含；
+定向回归 44 项（新 DSL/通用拟合 + 旧电路测试 + 布局/仓库/启动器/空预览）也通过。
+
+## 83.4 尚未做（下一阶段）
+
+* P3：`src/core/circuit_search.py` 的种子/邻域/束搜索、BIC/AICc、可辨识性/残差诊断、
+  自动从 DRT 取 `tau_hints`；P4 的界面 Auto Search、后台 worker、候选表与导出。
+* 目前界面只展示四个固定模型，不暴露 DSL 构造器；通用 `derived` 为空（后续可按拓扑派生）；
+  没有 Gerischer/传输线等更多元件，也没有用户自定义拓扑解析器（DSL 直接由 Python 构造）。

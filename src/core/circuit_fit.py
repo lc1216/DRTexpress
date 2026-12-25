@@ -35,15 +35,24 @@
 * 拟合优度：RMSE（|Z| 量纲）、相对 RMSE、R² 与加权 χ²。参数标准误差由
   Jacobian 协方差（按自由度校正）给出；log 参数用 delta 方法换算回实际单位。
   当奇异/自由度不足时标准误差为 NaN（不伪造数值）。
+* 通用拓扑：`fit_network(freq, z, circuit)` 接受 `core.circuit_dsl` 的任意串并联电路
+  （R/C/L/Q/W/Ws/Wo），与命名模型共享同一 TRF 多起点内核、参数边界与标准误差算法；
+  `initial_params` 提供 warm start，`tau_hints` 可传 DRT 峰时间常数。
 """
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.optimize import least_squares
+
+from core.circuit_dsl import (
+    CircuitNode, Element, ParamSpec, Parallel, Series,
+)
 
 # ------------------------------------------------------------------ 加权方式
 WEIGHTINGS: Dict[str, str] = {
@@ -53,18 +62,6 @@ WEIGHTINGS: Dict[str, str] = {
 }
 DEFAULT_WEIGHTING = "modulus"
 DEFAULT_MODEL_KEY = "R(RC)"
-
-
-@dataclass(frozen=True)
-class ParamSpec:
-    """一个拟合参数的定义与物理边界。"""
-
-    name: str
-    unit: str
-    lower: float
-    upper: float
-    log_scale: bool = True
-    description: str = ""
 
 
 @dataclass(frozen=True)
@@ -186,9 +183,12 @@ class CircuitFitResult:
     nfev: int
     n_starts: int
     initial_params: Dict[str, float] = field(default_factory=dict)
+    model_spec: Optional[CircuitModel] = None
 
     @property
     def model(self) -> CircuitModel:
+        if self.model_spec is not None:
+            return self.model_spec
         return CIRCUIT_MODELS[self.model_key]
 
     def derived_rows(self) -> List[Tuple[str, float, str]]:
@@ -348,28 +348,375 @@ def _initial_guesses(freq: np.ndarray, z: np.ndarray, model_key: str) -> List[Di
     ]
 
 
-# ------------------------------------------------------------------ 拟合核心
-def fit_circuit(freq, z, model_key: str = DEFAULT_MODEL_KEY, weighting: str = DEFAULT_WEIGHTING,
-                loss: str = "linear", max_nfev: int = 4000) -> CircuitFitResult:
-    """用复数非线性最小二乘拟合 EIS 等效电路。
+# ------------------------------------------------------------------ 通用 DSL 拟合初值
+@dataclass
+class _DataFeatures:
+    """从频谱提取的少量尺度估计，用于任意拓扑的初值构造。"""
 
-    参数
-    ----
-    freq, z : 频率 (Hz) 与复阻抗 Z' + jZ''。非正/非有限频点或非有限阻抗会被丢弃；
-              有效点数不足或自由度不够时抛 ValueError。
-    model_key : `CIRCUIT_MODELS` 的键（见 `CIRCUIT_MODEL_CHOICES`）。
-    weighting : `WEIGHTINGS` 的键（uniform / modulus / proportional）。
-    loss : 传给 `scipy.optimize.least_squares` 的 loss（默认 linear；可设 soft_l1 提高抗离群点能力）。
-    max_nfev : 每个起点的最大函数评估次数。
+    rs: float
+    r_span: float
+    tau_peak: float
+    tau_fast: float
+    tau_slow: float
+    sigma: float
+    inductance: float
 
-    返回 `CircuitFitResult`；所有起点都失败时抛 RuntimeError。
-    """
-    if model_key not in CIRCUIT_MODELS:
-        raise ValueError(f"未知电路模型 {model_key!r}；可选: {', '.join(CIRCUIT_MODELS)}")
-    if weighting not in WEIGHTINGS:
-        raise ValueError(f"未知加权方式 {weighting!r}；可选: {', '.join(WEIGHTINGS)}")
-    model = CIRCUIT_MODELS[model_key]
 
+def _data_features(freq: np.ndarray, z: np.ndarray) -> _DataFeatures:
+    re = np.real(z)
+    neg_im = -np.imag(z)
+    mags = np.abs(z)
+    omega = 2.0 * np.pi * freq
+    f_max = float(np.max(freq))
+    f_min = float(np.min(freq))
+    high_idx = int(np.argmax(freq))
+    rs = float(re[high_idx])
+    if not np.isfinite(rs) or rs <= 0:
+        rs = max(1e-4, 0.05 * float(np.max(mags)))
+    r_span = float(np.max(re) - rs)
+    if not np.isfinite(r_span) or r_span <= 0:
+        r_span = max(1e-3, 0.5 * float(np.max(mags)))
+
+    if np.any(neg_im > 0):
+        f_peak = float(freq[int(np.argmax(neg_im))])
+    else:
+        f_peak = float(np.sqrt(f_max * f_min))
+    if not np.isfinite(f_peak) or f_peak <= 0:
+        f_peak = float(np.sqrt(f_max * f_min))
+    tau_peak = 1.0 / (2.0 * np.pi * max(f_peak, 1e-12))
+    tau_fast = 1.0 / (2.0 * np.pi * max(f_max, 1e-12))
+    tau_slow = 1.0 / (2.0 * np.pi * max(f_min, 1e-12))
+
+    low_cut = np.argsort(freq)[: max(3, len(freq) // 4)]
+    sigma_samples = neg_im[low_cut] * np.sqrt(2.0 * omega[low_cut])
+    sigma_valid = sigma_samples[np.isfinite(sigma_samples) & (sigma_samples > 0)]
+    sigma = (float(np.median(sigma_valid)) if sigma_valid.size
+             else 0.1 * r_span / np.sqrt(max(2.0 * omega.min(), 1e-30)))
+
+    high_cut = np.argsort(freq)[-max(3, len(freq) // 5):]
+    l_samples = np.imag(z[high_cut]) / omega[high_cut]
+    l_valid = l_samples[np.isfinite(l_samples) & (l_samples > 0)]
+    inductance = (float(np.median(l_valid)) if l_valid.size
+                  else max(1e-12, 0.05 * max(rs, 1e-3) / float(np.max(omega))))
+    return _DataFeatures(rs, r_span, tau_peak, tau_fast, tau_slow, sigma, inductance)
+
+
+def _local_peak_taus(freq: np.ndarray, z: np.ndarray) -> List[float]:
+    """按 -Z'' 的局部极大值给出候选特征频率对应的时间常数。"""
+    order = np.argsort(freq)
+    f_order = np.asarray(freq, dtype=float)[order]
+    y = (-np.asarray(z, dtype=complex).imag)[order]
+    peaks: List[Tuple[float, float]] = []
+    for index in range(1, len(y) - 1):
+        if y[index] > 0 and y[index] >= y[index - 1] and y[index] > y[index + 1]:
+            peaks.append((float(y[index]), float(1.0 / (2.0 * np.pi * f_order[index]))))
+    peaks.sort(key=lambda item: item[0], reverse=True)
+    return [tau for _amplitude, tau in peaks]
+
+
+def _tau_layouts(freq: np.ndarray, z: np.ndarray, count: int,
+                 tau_hints: Sequence[float] = (), limit: int = 5) -> List[Tuple[float, ...]]:
+    """给 `count` 个含时间的元件分配候选时间常数，返回多套起点。"""
+    if count <= 0:
+        return [()]
+    f_max = float(np.max(freq))
+    f_min = float(np.min(freq))
+    tau_fast = 1.0 / (2.0 * np.pi * max(f_max, 1e-12))
+    tau_slow = 1.0 / (2.0 * np.pi * max(f_min, 1e-12))
+    lo = max(1e-9, min(tau_fast, tau_slow) * 0.5)
+    hi = min(1e6, max(tau_fast, tau_slow) * 2.0)
+    if hi <= lo:
+        hi = min(1e6, lo * 10.0)
+    if hi <= lo:
+        lo = max(1e-9, hi / 10.0)
+    grid = np.geomspace(lo, hi, max(4, count + 2))
+
+    if np.any(-np.imag(z) > 0):
+        f_peak = float(freq[int(np.argmax(-np.imag(z)))])
+        if not np.isfinite(f_peak) or f_peak <= 0:
+            f_peak = float(np.sqrt(f_max * f_min))
+    else:
+        f_peak = float(np.sqrt(f_max * f_min))
+    tau_peak = 1.0 / (2.0 * np.pi * max(f_peak, 1e-12))
+
+    layouts: List[Tuple[float, ...]] = []
+
+    def add(sequence: Sequence[float]) -> None:
+        if len(sequence) != count:
+            return
+        values: List[float] = []
+        for value in sequence:
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return
+            if not np.isfinite(number) or number <= 0:
+                return
+            values.append(min(max(number, 1e-9), 1e6))
+        for old in layouts:
+            if all(math.isclose(a, b, rel_tol=1e-9, abs_tol=0.0)
+                   for a, b in zip(values, old)):
+                return
+        layouts.append(tuple(values))
+
+    hints: List[float] = []
+    for hint in tau_hints or ():
+        try:
+            number = float(hint)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(number) and number > 0:
+            hints.append(number)
+    if hints:
+        add(hints[:count])
+        if count > 1:
+            add(list(reversed(hints[:count])))
+
+    peaks = _local_peak_taus(freq, z)
+    if len(peaks) >= count:
+        add(peaks[:count])
+        if count > 1:
+            add(list(reversed(peaks[:count])))
+
+    if count == 1:
+        add([tau_peak])
+        add([math.sqrt(tau_fast * tau_slow)])
+        add([grid[1]])
+        add([grid[2]])
+    elif count == 2:
+        add((grid[0], grid[2]))
+        add((grid[1], grid[3]))
+        add((grid[0], grid[3]))
+        add((grid[1], grid[2]))
+    else:
+        add(grid[:count])
+        add(grid[-count:])
+        add(list(reversed(grid[-count:])))
+        add(np.geomspace(lo, hi, count))
+    if not layouts:
+        add([tau_peak] * count)
+    return layouts[:limit]
+
+
+def _allocation_variants(branch_count: int) -> List[Tuple[float, ...]]:
+    if branch_count <= 1:
+        return [(1.0,)]
+    if branch_count == 2:
+        return [(0.5, 0.5), (0.7, 0.3), (0.3, 0.7)]
+    equal = tuple(1.0 / branch_count for _ in range(branch_count))
+    weights = np.geomspace(0.5, 1.5, branch_count)
+    weights = weights / weights.sum()
+    return [equal, tuple(float(w) for w in weights),
+            tuple(float(w) for w in weights[::-1])]
+
+
+def _count_tau_elements(circuit: CircuitNode) -> int:
+    if isinstance(circuit, Element):
+        return 1 if circuit.kind in ("C", "Q", "Ws", "Wo") else 0
+    return sum(_count_tau_elements(child) for child in circuit.children)
+
+
+def _top_level_branch_count(circuit: CircuitNode) -> int:
+    if isinstance(circuit, Series):
+        return sum(1 for child in circuit.children if isinstance(child, Parallel))
+    if isinstance(circuit, Parallel):
+        return 1
+    return 0
+
+
+def _build_network_guess(circuit: CircuitNode, features: _DataFeatures,
+                         tau_layout: Tuple[float, ...], alpha: float,
+                         allocation: Tuple[float, ...]) -> Dict[str, float]:
+    """把元件级启发式（Rs/τ/Q/R 等）组装成该拓扑的一份完整初值。"""
+    out: Dict[str, float] = {}
+    tau_iter = iter(tau_layout)
+
+    def take_tau() -> float:
+        try:
+            return float(next(tau_iter))
+        except StopIteration:
+            return float(features.tau_peak)
+
+    def put(element: Element, values: Sequence[float]) -> None:
+        for spec, value in zip(element.params, values):
+            out[spec.name] = float(value)
+
+    def fill_leaf(element: Element, r_scale: float) -> None:
+        r_scale = float(r_scale) if np.isfinite(r_scale) and r_scale > 0 else features.r_span
+        if element.kind == "R":
+            put(element, [r_scale])
+        elif element.kind == "C":
+            tau = take_tau()
+            put(element, [tau / max(r_scale, 1e-30)])
+        elif element.kind == "Q":
+            tau = take_tau()
+            put(element, [(tau ** alpha) / max(r_scale, 1e-30), alpha])
+        elif element.kind == "L":
+            put(element, [features.inductance])
+        elif element.kind == "W":
+            put(element, [features.sigma])
+        elif element.kind in ("Ws", "Wo"):
+            tau = take_tau()
+            put(element, [r_scale, tau])
+        else:  # pragma: no cover - 工厂函数已阻止未知 kind
+            raise ValueError(f"未知元件类型: {element.kind!r}")
+
+    def fill_parallel(node: Parallel, budget: float) -> None:
+        r_children = [child for child in node.children
+                      if isinstance(child, Element) and child.kind == "R"]
+        n_r = max(1, len(r_children))
+        for child in node.children:
+            if isinstance(child, Element):
+                if child.kind == "R":
+                    # 并联的 n 个等值电阻各取 budget*n，合成约 budget。
+                    put(child, [budget * n_r])
+                else:
+                    fill_leaf(child, budget)
+            else:
+                fill_series(child, budget, max(budget * 0.1, 1e-6), None)
+
+    def fill_series(node: Series, budget: float, series_r_total: float,
+                    weights: Optional[Tuple[float, ...]]) -> None:
+        branch_children = [child for child in node.children
+                           if isinstance(child, Parallel)]
+        n_branch = len(branch_children)
+        if n_branch and (weights is None or len(weights) != n_branch):
+            weights = tuple(1.0 / n_branch for _ in range(n_branch))
+        n_resistors = sum(1 for child in node.children
+                          if isinstance(child, Element) and child.kind == "R")
+        n_inductors = sum(1 for child in node.children
+                          if isinstance(child, Element) and child.kind == "L")
+        n_warburgs = sum(1 for child in node.children
+                         if isinstance(child, Element) and child.kind == "W")
+        branch_index = 0
+        for child in node.children:
+            if isinstance(child, Parallel):
+                weight = weights[branch_index] if weights else 1.0
+                branch_index += 1
+                fill_parallel(child, budget * weight)
+            elif isinstance(child, Element):
+                if child.kind == "R":
+                    put(child, [series_r_total / max(1, n_resistors)])
+                elif child.kind == "L":
+                    put(child, [features.inductance / max(1, n_inductors)])
+                elif child.kind == "W":
+                    put(child, [features.sigma / max(1, n_warburgs)])
+                else:
+                    fill_leaf(child, budget)
+            else:
+                fill_series(child, budget, max(budget * 0.1, 1e-6), None)
+
+    if isinstance(circuit, Series):
+        n_branches = _top_level_branch_count(circuit)
+        weights = allocation if len(allocation) == n_branches else None
+        fill_series(circuit, features.r_span, features.rs, weights)
+    elif isinstance(circuit, Parallel):
+        fill_parallel(circuit, features.r_span)
+    elif isinstance(circuit, Element):
+        if circuit.kind == "R":
+            put(circuit, [features.rs])
+        else:
+            fill_leaf(circuit, features.r_span)
+
+    for spec in circuit.params:
+        if spec.name not in out:
+            if spec.log_scale:
+                out[spec.name] = math.sqrt(spec.lower * spec.upper)
+            else:
+                out[spec.name] = 0.5 * (spec.lower + spec.upper)
+    return out
+
+
+def _network_initial_guesses(circuit: CircuitNode, freq: np.ndarray, z: np.ndarray, *,
+                             initial_params=None, tau_hints: Sequence[float] = (),
+                             max_starts: int = 32) -> List[Dict[str, float]]:
+    """任意 DSL 电路的通用多起点初值（可叠加显式 warm start）。"""
+    try:
+        max_starts = int(max_starts)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"max_starts 必须是正整数: {max_starts!r}") from exc
+    if max_starts < 1:
+        raise ValueError(f"max_starts 必须是正整数: {max_starts!r}")
+
+    features = _data_features(freq, z)
+    specs = circuit.params
+    by_name = {spec.name: spec for spec in specs}
+    explicit: Dict[str, float] = {}
+    if initial_params is not None:
+        if isinstance(initial_params, Mapping):
+            unknown = sorted(set(initial_params) - set(by_name))
+            if unknown:
+                raise ValueError(f"initial_params 中有未知参数: {', '.join(map(str, unknown))}")
+            explicit = {name: _positive_guess(value, by_name[name])
+                        for name, value in initial_params.items()}
+        else:
+            values = list(initial_params)
+            if len(values) != len(specs):
+                raise ValueError(
+                    f"initial_params 需要 {len(specs)} 个值，收到 {len(values)} 个")
+            explicit = {spec.name: _positive_guess(value, spec)
+                        for spec, value in zip(specs, values)}
+
+    n_tau = _count_tau_elements(circuit)
+    layouts = _tau_layouts(freq, z, n_tau, tau_hints=tau_hints)
+    allocations = _allocation_variants(_top_level_branch_count(circuit))
+    alphas = (0.85, 0.95, 0.70)
+    guesses: List[Dict[str, float]] = []
+    seen = set()
+
+    def guess_key(guess: Dict[str, float]):
+        return tuple(round(math.log10(_positive_guess(guess[spec.name], spec)), 6)
+                     for spec in specs)
+
+    def add(guess: Dict[str, float]) -> None:
+        key = guess_key(guess)
+        if key not in seen:
+            seen.add(key)
+            guesses.append(guess)
+
+    for layout in layouts:
+        for allocation in allocations:
+            for alpha in alphas:
+                add(_build_network_guess(circuit, features, layout, alpha, allocation))
+
+    if explicit:
+        if guesses:
+            merged = dict(guesses[0])
+            merged.update(explicit)
+        else:
+            merged = {spec.name: _positive_guess(1.0, spec) for spec in specs}
+            merged.update(explicit)
+        merged_key = guess_key(merged)
+        guesses = [merged] + [g for g in guesses if guess_key(g) != merged_key]
+    if not guesses:
+        guesses = [{spec.name: _positive_guess(1.0, spec) for spec in specs}]
+    return guesses[:max_starts]
+
+
+@dataclass
+class _FitSolution:
+    """`_fit_least_squares` 的内部结果（不依赖具体模型/DSL）。"""
+
+    params: Dict[str, float]
+    stderr: Dict[str, float]
+    z_fit: np.ndarray
+    residuals: np.ndarray
+    rmse: float
+    rmse_rel: float
+    r2: float
+    chi2: float
+    dof: int
+    reduced_chi2: float
+    success: bool
+    status: int
+    message: str
+    nfev: int
+    n_starts: int
+    initial_params: Dict[str, float]
+
+
+def _prepare_fit_data(freq, z, n_params: int, label: str):
+    """统一清洗频点/阻抗并检查点数与自由度；模型与 DSL 共用。"""
     freq_arr = np.asarray(freq, dtype=float).ravel()
     z_arr = np.asarray(z, dtype=complex).ravel()
     if freq_arr.shape != z_arr.shape:
@@ -379,32 +726,45 @@ def fit_circuit(freq, z, model_key: str = DEFAULT_MODEL_KEY, weighting: str = DE
     freq_arr = freq_arr[mask]
     z_arr = z_arr[mask]
     n_points = int(freq_arr.size)
-    n_params = len(model.params)
-    dof = 2 * n_points - n_params
     if n_points < 3:
-        raise ValueError(f"有效频点不足（{n_points} 个），至少需要 3 个点才能拟合 {model_key}")
+        raise ValueError(f"有效频点不足（{n_points} 个），至少需要 3 个点才能拟合 {label}")
+    dof = 2 * n_points - n_params
     if dof <= 0:
-        raise ValueError(f"{model_key} 有 {n_params} 个参数，但只有 {n_points} 个频点，"
+        raise ValueError(f"{label} 有 {n_params} 个参数，但只有 {n_points} 个频点，"
                          "自由度不足，无法可靠拟合")
+    return freq_arr, z_arr, dof
 
+
+def _fit_least_squares(freq_arr: np.ndarray, z_arr: np.ndarray,
+                        specs: Sequence[ParamSpec], evaluator: Callable,
+                        guesses: Sequence[Dict[str, float]], *, weighting: str,
+                        loss: str, max_nfev: int) -> _FitSolution:
+    """对已清洗的数据做多起点加权复数非线性最小二乘（模型/DSL 共用引擎）。
+
+    `evaluator(values, omega)` 按 `specs` 顺序接受物理单位参数，返回复阻抗。
+    """
+    n_points = int(freq_arr.size)
+    n_params = len(specs)
+    dof = 2 * n_points - n_params
+    if not guesses:
+        raise ValueError("没有可用的拟合初值")
     omega = 2.0 * np.pi * freq_arr
     weights = _weight_array(z_arr, weighting)
     lower_x = np.array([
-        np.log10(spec.lower) if spec.log_scale else spec.lower for spec in model.params])
+        np.log10(spec.lower) if spec.log_scale else spec.lower for spec in specs])
     upper_x = np.array([
-        np.log10(spec.upper) if spec.log_scale else spec.upper for spec in model.params])
+        np.log10(spec.upper) if spec.log_scale else spec.upper for spec in specs])
     span_x = upper_x - lower_x
     margin_x = np.maximum(span_x * 1e-9, 1e-12)
 
     def to_physical(x: np.ndarray) -> List[float]:
-        values = []
-        for index, spec in enumerate(model.params):
-            values.append(float(10.0 ** x[index] if spec.log_scale else x[index]))
-        return values
+        return [float(10.0 ** x[index] if spec.log_scale else x[index])
+                for index, spec in enumerate(specs)]
 
     def residual(x: np.ndarray) -> np.ndarray:
         try:
-            z_calc = model.evaluate(to_physical(x), omega)
+            with np.errstate(all="ignore"):
+                z_calc = evaluator(to_physical(x), omega)
             diff = (z_calc - z_arr) * weights
             if not np.all(np.isfinite(diff)):
                 return np.full(2 * n_points, 1e12)
@@ -414,7 +774,7 @@ def fit_circuit(freq, z, model_key: str = DEFAULT_MODEL_KEY, weighting: str = DE
 
     def to_x_start(guess: Dict[str, float]) -> np.ndarray:
         x = np.empty(n_params)
-        for index, spec in enumerate(model.params):
+        for index, spec in enumerate(specs):
             value = _positive_guess(guess.get(spec.name, spec.lower), spec)
             x[index] = np.log10(value) if spec.log_scale else value
         return np.clip(x, lower_x + margin_x, upper_x - margin_x)
@@ -422,7 +782,6 @@ def fit_circuit(freq, z, model_key: str = DEFAULT_MODEL_KEY, weighting: str = DE
     best = None
     best_start = None
     failures: List[str] = []
-    guesses = _initial_guesses(freq_arr, z_arr, model_key)
     for guess in guesses:
         x0 = to_x_start(guess)
         try:
@@ -445,8 +804,9 @@ def fit_circuit(freq, z, model_key: str = DEFAULT_MODEL_KEY, weighting: str = DE
 
     x_best = best.x
     values = to_physical(x_best)
-    params = {spec.name: values[index] for index, spec in enumerate(model.params)}
-    z_fit = model.evaluate(values, omega)
+    params = {spec.name: values[index] for index, spec in enumerate(specs)}
+    with np.errstate(all="ignore"):
+        z_fit = np.asarray(evaluator(values, omega), dtype=complex)
     residuals = z_fit - z_arr
     res_mag = np.abs(residuals)
     rmse = float(np.sqrt(np.mean(res_mag ** 2)))
@@ -457,14 +817,14 @@ def fit_circuit(freq, z, model_key: str = DEFAULT_MODEL_KEY, weighting: str = DE
     chi2 = float(np.sum(residual(x_best) ** 2))
     reduced_chi2 = float(chi2 / dof)
 
-    stderr: Dict[str, float] = {spec.name: float("nan") for spec in model.params}
+    stderr: Dict[str, float] = {spec.name: float("nan") for spec in specs}
     try:
         jac = np.asarray(best.jac, dtype=float)
         covariance = np.linalg.inv(jac.T @ jac) * reduced_chi2
     except (np.linalg.LinAlgError, ValueError):
         covariance = None
     if covariance is not None and np.all(np.isfinite(covariance)):
-        for index, spec in enumerate(model.params):
+        for index, spec in enumerate(specs):
             variance = float(covariance[index, index])
             if variance < 0 or not np.isfinite(variance):
                 continue
@@ -473,38 +833,15 @@ def fit_circuit(freq, z, model_key: str = DEFAULT_MODEL_KEY, weighting: str = DE
             else:
                 stderr[spec.name] = float(np.sqrt(variance))
 
-    # 派生量（不参与拟合）：RC 的 f0 = 1/(2πRctCdl)；RQ 另有 CPE Q = τ^α/R 与 f0 = 1/(2πτ)
-    derived: Dict[str, float] = {}
-    if model_key == "R(RC)":
-        derived["f0_1_Hz"] = float(1.0 / (2.0 * np.pi * params["Rct"] * params["Cdl"]))
-    elif model_key in ("R(RQ)", "R(RQ)W"):
-        r_value, tau, alpha = params["Rct"], params["tau"], params["alpha"]
-        derived["f0_1_Hz"] = float(1.0 / (2.0 * np.pi * tau))
-        derived["Q1"] = float(tau ** alpha / r_value)
-    else:
-        for branch, (r_name, tau_name, alpha_name) in enumerate(
-                (("R1", "tau1", "alpha1"), ("R2", "tau2", "alpha2")), start=1):
-            r_value = params[r_name]
-            tau = params[tau_name]
-            alpha = params[alpha_name]
-            derived[f"f0_{branch}_Hz"] = float(1.0 / (2.0 * np.pi * tau))
-            derived[f"Q{branch}"] = float(tau ** alpha / r_value)
-
     initial_params = {
         spec.name: _positive_guess(best_start.get(spec.name, spec.lower), spec)
-        for spec in model.params
+        for spec in specs
     } if best_start is not None else {}
-    return CircuitFitResult(
-        model_key=model_key,
-        model_label=model.label,
+    return _FitSolution(
         params=params,
         stderr=stderr,
-        derived=derived,
-        freq=freq_arr,
-        z_exp=z_arr,
         z_fit=z_fit,
         residuals=residuals,
-        weighting=weighting,
         rmse=rmse,
         rmse_rel=rmse_rel,
         r2=r2,
@@ -517,6 +854,150 @@ def fit_circuit(freq, z, model_key: str = DEFAULT_MODEL_KEY, weighting: str = DE
         nfev=int(best.nfev),
         n_starts=len(guesses),
         initial_params=initial_params,
+    )
+
+
+def fit_circuit(freq, z, model_key: str = DEFAULT_MODEL_KEY, weighting: str = DEFAULT_WEIGHTING,
+                loss: str = "linear", max_nfev: int = 4000) -> CircuitFitResult:
+    """用复数非线性最小二乘拟合内置的四个命名电路模型。
+
+    参数
+    ----
+    freq, z : 频率 (Hz) 与复阻抗 Z' + jZ''。非正/非有限频点或非有限阻抗会被丢弃；
+              有效点数不足或自由度不够时抛 ValueError。
+    model_key : `CIRCUIT_MODELS` 的键（见 `CIRCUIT_MODEL_CHOICES`）。
+    weighting : `WEIGHTINGS` 的键（uniform / modulus / proportional）。
+    loss : 传给 `scipy.optimize.least_squares` 的 loss（默认 linear；可设 soft_l1 提高抗离群点能力）。
+    max_nfev : 每个起点的最大函数评估次数。
+
+    返回 `CircuitFitResult`；所有起点都失败时抛 RuntimeError。
+    任意 DSL 拓扑请用 `fit_network`。
+    """
+    if model_key not in CIRCUIT_MODELS:
+        raise ValueError(f"未知电路模型 {model_key!r}；可选: {', '.join(CIRCUIT_MODELS)}")
+    if weighting not in WEIGHTINGS:
+        raise ValueError(f"未知加权方式 {weighting!r}；可选: {', '.join(WEIGHTINGS)}")
+    model = CIRCUIT_MODELS[model_key]
+    freq_arr, z_arr, _dof = _prepare_fit_data(freq, z, len(model.params), model_key)
+    guesses = _initial_guesses(freq_arr, z_arr, model_key)
+    solution = _fit_least_squares(
+        freq_arr, z_arr, model.params, model.evaluate, guesses,
+        weighting=weighting, loss=loss, max_nfev=max_nfev,
+    )
+
+    # 派生量（不参与拟合）：RC 的 f0 = 1/(2πRctCdl)；RQ 另有 CPE Q = τ^α/R 与 f0 = 1/(2πτ)
+    derived: Dict[str, float] = {}
+    if model_key == "R(RC)":
+        derived["f0_1_Hz"] = float(
+            1.0 / (2.0 * np.pi * solution.params["Rct"] * solution.params["Cdl"]))
+    elif model_key in ("R(RQ)", "R(RQ)W"):
+        r_value = solution.params["Rct"]
+        tau = solution.params["tau"]
+        alpha = solution.params["alpha"]
+        derived["f0_1_Hz"] = float(1.0 / (2.0 * np.pi * tau))
+        derived["Q1"] = float(tau ** alpha / r_value)
+    else:
+        for branch, (r_name, tau_name, alpha_name) in enumerate(
+                (("R1", "tau1", "alpha1"), ("R2", "tau2", "alpha2")), start=1):
+            r_value = solution.params[r_name]
+            tau = solution.params[tau_name]
+            alpha = solution.params[alpha_name]
+            derived[f"f0_{branch}_Hz"] = float(1.0 / (2.0 * np.pi * tau))
+            derived[f"Q{branch}"] = float(tau ** alpha / r_value)
+
+    return CircuitFitResult(
+        model_key=model_key,
+        model_label=model.label,
+        params=solution.params,
+        stderr=solution.stderr,
+        derived=derived,
+        freq=freq_arr,
+        z_exp=z_arr,
+        z_fit=solution.z_fit,
+        residuals=solution.residuals,
+        weighting=weighting,
+        rmse=solution.rmse,
+        rmse_rel=solution.rmse_rel,
+        r2=solution.r2,
+        chi2=solution.chi2,
+        dof=solution.dof,
+        reduced_chi2=solution.reduced_chi2,
+        success=solution.success,
+        status=solution.status,
+        message=solution.message,
+        nfev=solution.nfev,
+        n_starts=solution.n_starts,
+        initial_params=solution.initial_params,
+        model_spec=model,
+    )
+
+
+def fit_network(freq, z, circuit: CircuitNode, *, weighting: str = DEFAULT_WEIGHTING,
+                loss: str = "linear", max_nfev: int = 4000, initial_params=None,
+                tau_hints: Sequence[float] = (),
+                max_starts: int = 32) -> CircuitFitResult:
+    """拟合任意由 `core.circuit_dsl` 构造的串并联电路。
+
+    参数
+    ----
+    circuit : Element / Series / Parallel。参数名由元件工厂生成，必须全网唯一。
+    weighting, loss, max_nfev : 与 `fit_circuit` 相同。
+    initial_params : 可选的 warm start：``{参数名: 物理单位数值}``，或与
+                     ``circuit.params`` 顺序一致的序列；给定时放在自动初值之前参与多起点。
+    tau_hints : 可选的若干时间常数（s）提示（例如来自 DRT 峰），用于含 C/Q/Ws/Wo 的元件；
+                不是必需输入，缺省由数据频段和 -Z'' 局部峰自动估计。
+    max_starts : 最多尝试的起点数（含显式 warm start），默认 32。
+
+    返回与 `fit_circuit` 相同的 `CircuitFitResult`；通用拓扑的 ``derived`` 为空，
+    ``model_key``/``model_label`` 使用 `circuit.formula`，``model.params`` 与
+    ``result.model.params`` 中的参数规格和 ``result.params`` 的键一致。
+    """
+    if not isinstance(circuit, (Element, Series, Parallel)):
+        raise TypeError("circuit 必须是 core.circuit_dsl 的 Element/Series/Parallel")
+    if weighting not in WEIGHTINGS:
+        raise ValueError(f"未知加权方式 {weighting!r}；可选: {', '.join(WEIGHTINGS)}")
+    specs = circuit.params
+    label = circuit.formula
+    freq_arr, z_arr, _dof = _prepare_fit_data(freq, z, len(specs), label)
+    guesses = _network_initial_guesses(
+        circuit, freq_arr, z_arr, initial_params=initial_params,
+        tau_hints=tau_hints, max_starts=max_starts,
+    )
+    solution = _fit_least_squares(
+        freq_arr, z_arr, specs, circuit._evaluate_omega, guesses,
+        weighting=weighting, loss=loss, max_nfev=max_nfev,
+    )
+    model_spec = CircuitModel(
+        key=label,
+        label=label,
+        description=f"自定义 DSL 电路：{circuit.canonical}",
+        params=specs,
+        evaluator=circuit._evaluate_omega,
+    )
+    return CircuitFitResult(
+        model_key=label,
+        model_label=label,
+        params=solution.params,
+        stderr=solution.stderr,
+        derived={},
+        freq=freq_arr,
+        z_exp=z_arr,
+        z_fit=solution.z_fit,
+        residuals=solution.residuals,
+        weighting=weighting,
+        rmse=solution.rmse,
+        rmse_rel=solution.rmse_rel,
+        r2=solution.r2,
+        chi2=solution.chi2,
+        dof=solution.dof,
+        reduced_chi2=solution.reduced_chi2,
+        success=solution.success,
+        status=solution.status,
+        message=solution.message,
+        nfev=solution.nfev,
+        n_starts=solution.n_starts,
+        initial_params=solution.initial_params,
+        model_spec=model_spec,
     )
 
 
