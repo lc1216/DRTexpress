@@ -9,6 +9,27 @@
 
 ## Unreleased
 
+### EIS 拟合贴合度诊断与 Thorough 搜索
+
+* 新增诊断 flag `high_relative_error`（`rmse_rel >10%`，即对 |Z| 的 RMSE 归一化）：
+  提醒 R² 可能被低频大阻抗点抬高、而高频小阻抗点相对贴合不足。HTML 报告补充该 flag 的
+  中文解释。
+* 界面：
+  - Weighting 选 Uniform / Proportional 时显示橙色提醒：R² 会被低频大阻抗点主导，建议看
+    rel. RMSE/残差图并通常使用 Modulus (1/|Z|)；切回 Modulus 自动隐藏；
+  - Candidate 详情新增 `rel. RMSE=...%`；
+  - Auto Build 完成后按最佳候选 flags/相对误差追加可操作建议（如相对 RMSE 偏高、参数
+    不可辨识 → 建议改 Modulus；residual_structure → 建议试 Thorough search）；
+  - 新增 `Thorough topology search` 复选框（默认关）：max_elements=8、max_parameters=12、
+    2 轮邻域、beam_width=4、最多 100 候选、finalists=8；标准模式仍为 6/10/1/3/64/5。
+* 真实 EIS-p-1 验证：Uniform+DRT hints 的自动第一 R²=0.999786 但 rel. RMSE=25.45%，
+  Rs=0.18±2.52 Ω，高频 Re 实测 4.99 vs 拟合 1.42 Ω（flags: high_stderr、high_correlation、
+  residual_structure）；切换 Modulus 后 R²=0.999162、rel. RMSE=3.45%、Rs=4.34 Ω（仅
+  residual_structure）；Modulus+Thorough 找到 8 元件/10 参数模型，rel. RMSE=2.11%、
+  BIC -1024.48 → -1161.17，残差仍非完美。说明应看 rel. RMSE/flags 而非单看 R²。
+* 更新 README/使用手册的 Weighting 与 Thorough 说明、CODE_REVIEW §87；测试补充
+  high_relative_error 与 UI hint/Thorough 配置断言。
+
 ### 自动拟合后生成分析报告（HTML）
 
 * 新增 `src/core/circuit_report.py`：把 Auto Build 当前选中的候选生成自包含 HTML 报告，含

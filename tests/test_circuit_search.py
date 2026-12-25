@@ -82,6 +82,7 @@ def test_diagnose_fit_flags_boundary_uncertainty_correlation_and_structure():
     huge_error = {name: max(abs(value), 1.0) * 10.0
                   for name, value in result.params.items()}
     assert "high_stderr" in diagnose_fit(replace(result, stderr=huge_error), node)
+    assert "high_relative_error" in diagnose_fit(replace(result, rmse_rel=0.2), node)
     missing_error = dict(result.stderr)
     missing_error[next(iter(missing_error))] = float("nan")
     assert "stderr_unavailable" in diagnose_fit(

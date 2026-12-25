@@ -238,9 +238,9 @@ def diagnose_fit(result: CircuitFitResult,
     """基于已拟合结果做可解释诊断，返回机器可读的 flag 元组（不修改结果）。
 
     flags: not_converged / near_boundary / stderr_unavailable / high_stderr /
-    high_correlation（|corr|>0.98）/ residual_structure（相邻频率归一化残差
-    lag-1 自相关绝对值 > max(0.5, 2.5/√N)）/ duplicate_tau（两支路 τ 比 <2）/
-    tau_outside_band（超出频段两端 10 倍之外，提示外推）。
+    high_relative_error（相对 |Z| 的 RMSE >10%）/ high_correlation（|corr|>0.98）/
+    residual_structure（相邻频率归一化残差 lag-1 自相关绝对值 > max(0.5, 2.5/√N)）/
+    duplicate_tau（两支路 τ 比 <2）/ tau_outside_band（超出频段两端 10 倍之外，提示外推）。
     """
     flags: List[str] = []
 
@@ -277,6 +277,8 @@ def diagnose_fit(result: CircuitFitResult,
         add("stderr_unavailable")
     if high_stderr:
         add("high_stderr")
+    if math.isfinite(result.rmse_rel) and result.rmse_rel > 0.10:
+        add("high_relative_error")
 
     covariance = getattr(result, "covariance", None)
     if covariance is not None:

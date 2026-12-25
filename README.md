@@ -557,11 +557,13 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
    后台从 15 个种子拓扑（四旧模型 + 上述扩展）出发，用 R/C/L/CPE/W/Ws/Wo 元件自动生成邻域电路
    （加元件、换 CPE/电容、加扩散支路等），逐候选多起点拟合并按 BIC/AICc 排名；搜索中可点 **Cancel**，
    已完成的候选会保留。默认预算下 72 点 Cs 谱本机约 10~35 秒，界面不会卡住。
-2. 可选项：`Auto neighbor expansion`（默认开，束搜索邻域）与 `DRT τ hints`（默认关；从默认 DRT 的
-   γ 局部峰额外提供 τ 初值提示，会增加耗时）。
+2. 可选项：`Auto neighbor expansion`（默认开，束搜索邻域）、`DRT τ hints`（默认关；从默认 DRT 的
+   γ 局部峰额外提供 τ 初值提示，会增加耗时）与 `Thorough topology search`（默认关；允许更多
+   元件 `max_elements=8`、更多参数 `max_parameters=12`、2 轮扩展、最多 100 个候选、finalists=8；
+   本机 72 点 Cs 谱常见 30~90 秒，后台运行，可取消）。标准模式为 6 / 10 / 1 轮 / 64 个候选。
 3. 完成后 `Candidates` 表列出 `# / Circuit / BIC / R² / p`；**点击任意候选行**，左侧 `Fit Results`
-   与右侧 Nyquist/Bode/Residuals 切到该候选，下方详情显示完整公式、BIC、ΔBIC、AICc、feasible、
-   refined、origin 与 **flags**（warning）。表格可滚动查看前若干名。
+   与右侧 Nyquist/Bode/Residuals 切到该候选，下方详情显示完整公式、BIC、ΔBIC、AICc、**rel. RMSE**、
+   feasible、refined、origin 与 **flags**（warning）。表格可滚动查看前若干名。
 4. **自动生成分析报告**：搜索完成并选中候选后，自动在源文件同目录写出
    `<源文件名>_EIS_Analysis_Report.html`（切换候选会按当前候选用同名文件更新）；状态行显示
    `Analysis report: ... (auto-saved)`。报告是自包含 HTML（无外链资源），包含：数据与搜索概况、
@@ -573,6 +575,16 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
    **`💾 Export Fit CSV...`** 导出当前选中的逐频点拟合曲线。
 6. Auto Build 始终用 **linear loss** 计算 BIC/AICc（`Robust loss` 只作用于手动 `Run Circuit Fit`）；
    权重取 `Weighting` 当前选择。更改 Weighting / Robust 开关会清空自动候选，需重新搜索。
+
+**Weighting 非常重要：** 默认的 `Modulus (1/|Z|)` 按相对阻抗误差加权，通常更均衡。选
+`Uniform（等权）` 或 `Proportional` 时，低频大阻抗点会主导未加权 `R²`；即使 `R²≈0.9998`，
+高频小阻抗点也可能偏差很大（`rel. RMSE` 会升高，且可能出现 `high_stderr`/`high_correlation`/
+`high_relative_error`）。界面会自动显示橙色提示，并在 Auto Build 状态给出建议。举例
+EIS-p-1（DRT hints 开）：Uniform 的自动第一 `R²=0.999786` 但 `rel. RMSE=25.45%`，
+`Rs=0.18±2.52 Ω`、实测高频 Re=4.99 Ω 而拟合 1.42 Ω；切回 Modulus 后同数据
+`R²=0.999162`、`rel. RMSE=3.45%`、`Rs=4.34 Ω`，高频点正常。再开 Thorough + Modulus
+可找到 8 元件/10 参数模型，`rel. RMSE=2.11%`、BIC 从 -1024.48 降到 -1161.17，
+但残差仍有 `residual_structure`，并非完美。
 
 #### 注意：
 
@@ -662,7 +674,8 @@ for line in result.summary_lines(5):
   `feasible_candidates`/`summary_lines()` 便于找前几名。**只支持 `loss="linear"` 搜索**；
   `modulus` 权重不是测量噪声方差，所以 BIC/AICc 是工作信息准则，不是严格的测量统计推断。
 * **诊断 flags**（`diagnose_fit(result, circuit)`）：`not_converged`、`near_boundary`、
-  `stderr_unavailable`、`high_stderr`（相对标准误差 >50%）、`high_correlation`（|相关|>0.98）、
+  `stderr_unavailable`、`high_stderr`（相对标准误差 >50%）、`high_relative_error`
+  （相对 |Z| 的 RMSE >10%）、`high_correlation`（|相关|>0.98）、
   `residual_structure`（相邻频率归一化残差的 lag-1 自相关 > max(0.5, 2.5/√N)）、
   `duplicate_tau`（支路 τ 比值 <2）、`tau_outside_band`（τ 超出测量频段两端 10 倍）。
   `flags` 是警告不是自动淘汰；BIC 第一仍需检查残差与物理意义。

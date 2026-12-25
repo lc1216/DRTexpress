@@ -51,13 +51,15 @@ def test_report_has_summary_parameters_metrics_and_embedded_figures():
 def test_report_renders_diagnostics_and_rejects_invalid_selection():
     result = _rc_case()
     best = result.best
-    flagged = replace(best, flags=("residual_structure", "high_correlation"))
+    flagged = replace(
+        best, flags=("residual_structure", "high_correlation", "high_relative_error"))
     flagged_result = replace(result, candidates=[flagged])
     report = build_fit_report_html(flagged_result, 0, source_name="EIS-p-1.csv")
     assert "residual_structure" in report
     assert "强 lag-1 自相关" in report
     assert "high_correlation" in report
     assert "参数强相关" in report
+    assert "按 |Z| 归一化" in report
 
     with pytest.raises(IndexError):
         build_fit_report_html(result, 99)

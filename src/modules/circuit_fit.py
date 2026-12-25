@@ -297,6 +297,12 @@ class ModCircuitFit(QWidget):
         self.dd_weighting.setToolTip("残差权重：uniform 等权；modulus 1/|Z|；proportional 1/|Z|²")
         self.dd_weighting.currentIndexChanged.connect(self._on_options_changed)
         gm.addWidget(self.dd_weighting)
+        self.lbl_weighting_hint = QLabel("")
+        self.lbl_weighting_hint.setWordWrap(True)
+        self.lbl_weighting_hint.setStyleSheet("color: #B45309;")
+        self.lbl_weighting_hint.setVisible(False)
+        gm.addWidget(self.lbl_weighting_hint)
+        self.dd_weighting.currentIndexChanged.connect(self._update_weighting_hint)
 
         self.cb_robust = QCheckBox("Robust loss (soft-L1, 抗离群点)")
         self.cb_robust.setToolTip("用 soft-L1 损失降低个别坏频点的影响")
@@ -361,6 +367,12 @@ class ModCircuitFit(QWidget):
         auto_options.addWidget(self.cb_auto_drt)
         auto_options.addStretch(1)
         ga.addLayout(auto_options)
+        self.cb_auto_thorough = QCheckBox("Thorough topology search (more elements, slower)")
+        self.cb_auto_thorough.setChecked(False)
+        self.cb_auto_thorough.setToolTip(
+            "更充分的搜索：max_elements=8、max_parameters=12、2 轮邻域扩展、"
+            "最多评估 100 个拓扑（标准为 6/10/1 轮/64）。后台运行，通常更慢但可能找到更贴合的模型。")
+        ga.addWidget(self.cb_auto_thorough)
 
         self.table_candidates = QTableWidget(0, 5)
         self.table_candidates.setHorizontalHeaderLabels(["#", "Circuit", "BIC", "R²", "p"])
@@ -434,6 +446,7 @@ class ModCircuitFit(QWidget):
         lay.addWidget(grp_result, 1)
 
         self._on_model_changed()
+        self._update_weighting_hint()
 
     # ------------------------------------------------------------------ 事件
     def _handle_load(self):
@@ -582,11 +595,35 @@ class ModCircuitFit(QWidget):
             f"rel. RMSE = {result.rmse_rel * 100:.3g}% | chi2/dof = {result.reduced_chi2:.4g}")
 
     # ------------------------------------------------------------------ 自动建电路
+    def _update_weighting_hint(self, *_):
+        """Uniform/Proportional 下单看 R² 易被低频大阻抗支配，给用户明确提醒。"""
+        if not hasattr(self, "lbl_weighting_hint"):
+            return
+        key = self.dd_weighting.currentData() if hasattr(self, "dd_weighting") else None
+        if key in ("uniform", "proportional"):
+            label = WEIGHTINGS.get(key, str(key))
+            self.lbl_weighting_hint.setText(
+                f"⚠ 当前是 {label} 加权：R² 主要由低频大阻抗点决定，高频小阻抗点的相对误差"
+                "可能被掩盖。请同时看 rel. RMSE 与残差图；EIS 通常建议 Modulus (1/|Z|)。"
+                "Thorough search 也要在同一 Weighting 下比较。"
+            )
+            self.lbl_weighting_hint.setVisible(True)
+        else:
+            self.lbl_weighting_hint.setText("")
+            self.lbl_weighting_hint.setVisible(False)
+
     def _build_auto_config(self) -> CircuitSearchConfig:
+        expand = self.cb_auto_expand.isChecked()
+        thorough = self.cb_auto_thorough.isChecked()
         return CircuitSearchConfig(
             weighting=self.dd_weighting.currentData(),
             loss="linear",                     # BIC/AICc 只用于 linear 损失
-            max_rounds=1 if self.cb_auto_expand.isChecked() else 0,
+            max_rounds=(2 if thorough else 1) if expand else 0,
+            max_elements=8 if thorough else 6,
+            max_parameters=12 if thorough else 10,
+            beam_width=4 if thorough else 3,
+            max_evaluated=100 if thorough else 64,
+            finalists=8 if thorough else 5,
             use_drt_hints=self.cb_auto_drt.isChecked(),
         )
 
@@ -597,7 +634,7 @@ class ModCircuitFit(QWidget):
         self.btn_auto_cancel.setEnabled(self._auto_running)
         for widget in (self.btn_load, self.dd_model, self.dd_weighting, self.cb_robust,
                        self.btn_fit, self.cb_auto_expand, self.cb_auto_drt,
-                       self.table_candidates):
+                       self.cb_auto_thorough, self.table_candidates):
             widget.setEnabled(not self._auto_running)
         self.btn_export_candidates.setEnabled(
             (not self._auto_running) and self.search_result is not None
@@ -653,9 +690,14 @@ class ModCircuitFit(QWidget):
             return
         self._clear_auto_results("Searching automatic circuit candidates ...")
         self._set_auto_running(True)
-        self.lbl_auto_status.setText(
-            "Searching 15 seed circuits + automatic neighbors in background ... "
-            "(typical 10–35 s; click Cancel to stop)")
+        if self.cb_auto_thorough.isChecked():
+            self.lbl_auto_status.setText(
+                "Thorough search: more elements / 2 expansion rounds in background ... "
+                "(typical 30–90 s; click Cancel to stop)")
+        else:
+            self.lbl_auto_status.setText(
+                "Searching 15 seed circuits + automatic neighbors in background ... "
+                "(typical 10–35 s; click Cancel to stop)")
         worker = CircuitSearchWorker(self.freq, self.z_exp, config, parent=self)
         worker.progress.connect(self._on_auto_progress)
         worker.search_done.connect(self._on_auto_search_done)
@@ -707,11 +749,33 @@ class ModCircuitFit(QWidget):
         return (
             f"#{index + 1} {candidate.formula}\n"
             f"BIC={candidate.bic:.3f} | ΔBIC={candidate.delta_bic:.3f} | "
-            f"AICc={candidate.aicc:.3f} | R²={fit.r2:.6f}\n"
+            f"AICc={candidate.aicc:.3f} | R²={fit.r2:.6f} | "
+            f"rel. RMSE={fit.rmse_rel * 100:.3g}%\n"
             f"p={candidate.n_params} | feasible={candidate.feasible} | "
             f"refined={candidate.refined} | origin={candidate.origin}\n"
             f"flags: {flags}"
         )
+
+    def _quality_advice(self, candidate) -> str:
+        """把最影响“曲线是否贴合/参数是否可信”的 flags 转成可操作建议。"""
+        if candidate.result is None:
+            return ""
+        fit = candidate.result
+        flags = set(candidate.flags)
+        notes = []
+        if "high_relative_error" in flags or fit.rmse_rel > 0.10:
+            notes.append(
+                f"相对 RMSE={fit.rmse_rel * 100:.1f}% 偏高：R² 可能被低频大阻抗点抬高，"
+                "请同时看相对残差图并比较其它候选")
+        if "high_stderr" in flags or "high_correlation" in flags:
+            notes.append("参数标准误差/相关性偏高，模型可能过参数化，部分参数不可靠")
+        if self.dd_weighting.currentData() != "modulus" and (
+                fit.rmse_rel > 0.10 or "high_stderr" in flags or "high_correlation" in flags):
+            notes.append("建议 Weighting 改为 Modulus (1/|Z|) 后重新 Auto Build，"
+                         "让拟合兼顾高频低阻抗点的相对误差")
+        if "residual_structure" in flags:
+            notes.append("残差仍有系统结构；可勾选 Thorough topology search 比较更多元件拓扑")
+        return "⚠ " + "；".join(notes) if notes else ""
 
     def _on_auto_search_done(self, result: CircuitSearchResult):
         self.search_result = result
@@ -729,6 +793,10 @@ class ModCircuitFit(QWidget):
             self.log_ready.emit(
                 f"🧠 自动建电路完成：{count} 个候选，精修 {result.n_refined} 个，"
                 f"stop={result.stop_reason}")
+        advice = self._quality_advice(result.best) if result.best is not None else ""
+        if advice:
+            self.lbl_auto_status.setText(self.lbl_auto_status.text() + "\n" + advice)
+            self.log_ready.emit(advice)
         for line in result.summary_lines(5):
             self.log_ready.emit(f"   {line}")
         if result.candidates:

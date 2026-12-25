@@ -31,6 +31,8 @@ FLAG_EXPLANATIONS: Dict[str, str] = {
     "near_boundary": "至少一个参数贴近物理边界，可能受限或不可辨识。",
     "stderr_unavailable": "协方差奇异或自由度不足，部分参数标准误差无法估计。",
     "high_stderr": "部分参数相对标准误差 >50%，参数估值不稳定。",
+    "high_relative_error": "按 |Z| 归一化的 RMSE >10%，曲线对高/低频小阻抗点的相对贴合不足；"
+                           "R² 可能仍被大阻抗点抬高，请查看相对残差图并考虑 Weighting=Modulus。",
     "high_correlation": "参数强相关（|相关系数|>0.98），不宜脱离其它参数单独解释。",
     "residual_structure": "按频率排序的归一化残差仍有强 lag-1 自相关，提示模型缺项或系统误差；请结合残差图并比较其它候选。",
     "duplicate_tau": "两个支路的时间常数比值 <2，可能过度参数化或不可区分。",

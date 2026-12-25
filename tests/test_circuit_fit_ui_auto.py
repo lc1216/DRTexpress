@@ -43,6 +43,16 @@ def test_module_has_extended_circuit_presets_and_can_fit_one(qapp, tmp_workdir):
     module = ModCircuitFit()
     seeds = default_seed_circuits()
     assert module.dd_model.count() == 4 + len(seeds[4:]) == 15
+    assert module.lbl_weighting_hint.isHidden() is True
+
+    module.cb_auto_thorough.setChecked(True)
+    thorough = module._build_auto_config()
+    assert (thorough.max_elements, thorough.max_parameters, thorough.max_rounds,
+            thorough.beam_width, thorough.max_evaluated, thorough.finalists) == (8, 12, 2, 4, 100, 8)
+    module.cb_auto_thorough.setChecked(False)
+    standard = module._build_auto_config()
+    assert (standard.max_elements, standard.max_parameters, standard.max_rounds,
+            standard.max_evaluated) == (6, 10, 1, 64)
 
     # L + R(RQ)：通用 DSL 预设，走 fit_network 而不是旧的命名模型
     preset = seeds[7]
@@ -122,6 +132,7 @@ def test_auto_build_runs_in_background_shows_ranked_candidate_and_exports(
     assert module.btn_load.isEnabled() is True
     assert "Done:" in module.lbl_auto_status.text()
     assert rc.formula in module.lbl_candidate_detail.text()
+    assert "rel. RMSE=" in module.lbl_candidate_detail.text()
     assert any("自动建电路完成" in line for line in logs)
     assert any("已选择自动候选" in line for line in logs)
     report_path = tmp_workdir / "EIS-p-1_EIS_Analysis_Report.html"
@@ -187,6 +198,7 @@ def test_weighting_change_clears_auto_candidates(qapp, tmp_workdir, monkeypatch)
 
     monkeypatch.setattr(cf_ui, "search_circuits", fast_search)
     module = ModCircuitFit()
+    assert module.lbl_weighting_hint.isHidden() is True
     assert module.load_file(str(path)) is True
     module._start_auto_search()
     _wait_for_worker(qapp, module, 30000)
@@ -195,6 +207,8 @@ def test_weighting_change_clears_auto_candidates(qapp, tmp_workdir, monkeypatch)
     assert module.last_report_path is not None
 
     module.dd_weighting.setCurrentIndex(module.dd_weighting.findData("uniform"))
+    assert module.lbl_weighting_hint.isHidden() is False
+    assert "Modulus" in module.lbl_weighting_hint.text()
     assert module.search_result is None
     assert module.table_candidates.rowCount() == 0
     assert module.fit_result is None

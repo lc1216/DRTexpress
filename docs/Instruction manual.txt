@@ -156,6 +156,8 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
    - 搜索中可点 Cancel，保留已完成候选；默认本机 72 点 Cs 谱约 10~35 秒，界面不卡顿；
    - "Auto neighbor expansion" 控制是否做邻域束搜索 (默认开)；
      "DRT τ hints" 可选，额外从 DRT γ 局部峰给 τ 初值 (默认关，会增加耗时)；
+   - "Thorough topology search" 可选 (默认关)：允许 max_elements=8、max_parameters=12、
+     2 轮扩展、最多 100 个候选/finalists=8；更慢但可能找到更贴合的模型；
    - 候选表列为 # / Circuit / BIC / R² / p。点击任一候选行，左侧参数表、指标与右侧
      Nyquist/Bode/Residuals 切换到该候选；下方显示公式、BIC、ΔBIC、AICc 与 flags 警告；
    - "💾 Export Candidate Ranking CSV..." 导出全部候选排名与参数；"💾 Export Fit CSV..."
@@ -175,6 +177,9 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
 注意: 修改模型、加权方式或稳健损失开关会清空旧拟合，需要重新拟合；参数标准误差不可估计时
 显示 "—"，不伪造数值；一次拟合一条谱。BIC/AICc 第一名不是物理定论，请同时看 flags
 (residual_structure、high_correlation、near_boundary 等)、残差图与物理机理。
+Weighting 提醒: EIS 通常建议 Modulus (1/|Z|)。Uniform/Proportional 下未加权 R2 可能被
+低频大阻抗点抬高，而高频小阻抗点实际偏离很大；请同时看 rel. RMSE 与相对残差图，并注意
+high_relative_error/high_stderr/high_correlation 等 flags。软件在非 Modulus 时显示橙色提示。
 R(RC) 假设理想电容：Cs 的 55 条实测 EIS-p/n 谱均能收敛，但数据含压扁弧与低频上翘，
 R2 只有 0.493~0.910 (中位 0.815)，单 RC 不能完整描述；如需更高精度可改用 R(RQ)(RQ)
 或 R(RQ)W，并结合残差图判断。

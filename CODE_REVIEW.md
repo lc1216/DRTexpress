@@ -6073,3 +6073,88 @@ auto-saved 且有日志；`Save Analysis Report As...` 另存成功并更新状�
   真实 55 条最佳候选普遍 residual_structure 的边界仍然成立。报告不会把自动第一名
   写成绝对正确。
 * 报告生成同步于 GUI 主线程（约 1~2 s），超大数据/更多图或未来 DOCX 转换应移后台线程。
+
+---
+
+# 87. 拟合“还差一点贴合”的根因：Weighting 与 R² 误读 + Thorough 搜索
+
+## 87.1 复现截图：Uniform + DRT hints
+
+用户截图配置：EIS-p-1.csv，Weighting=`Uniform (等权)`，DRT τ hints 勾选，Auto Build 完成。
+自动第一为 `(Q1∥R1)+(Q2∥R2)+Rs+Ws(D1)`（p=9，BIC=777.071，ΔBIC=0，R²=0.999786，
+flags=high_stderr, high_correlation, residual_structure）。看起来 R² 极高，但定量检查：
+
+* `rmse_rel = 25.45%`（对 |Z| 的 RMS），相对残差 \|r\|/|Z| 最大 74.2%、中位 4.44%；
+* 最高频 1e5 Hz：实测 `Re=4.99 Ω`，拟合 `Re=1.42 Ω`（-70.9%）；实测 `Im=-0.70`，
+  拟合 `Im=-1.80`（-21.7%）；
+* `Rs=0.1808 Ω`，但标准误差 `±2.522 Ω`（相对 1395%）；
+* `high_stderr`、`high_correlation`、`residual_structure` 三个 flags 同时出现。
+
+### 根因不是“优化没收敛”，而是 Uniform 权重 + R² 的尺度支配
+
+数据阻抗跨约 3 个数量级（4.99 Ω → 3650 Ω）。**Uniform 等权**把每个复残差按同一绝对尺度
+平方相加：低频高阻抗点的绝对误差（即使相对很小）平方后完全主导目标；高频小阻抗点即便
+相对差 70%，绝对误差只有 ~3.6 Ω，对总成本影响很小。同时，报告里展示的 **未加权 R²**
+也是用 \|Z−mean(Z)\|² 作分母；均值/方差被 3000 Ω 级低频点决定，所以高频点大量相对偏差
+仍可得到 R²=0.9998。这不是错误公式，而是把“绝对尺度拟合”的指标误当成“曲线各段都贴合”。
+
+另外，Uniform 的 BIC/ SSE 与 Modulus 的 BIC/ SSE 尺度不同，**跨 Weighting 的 BIC 数值不可直接比较**；
+只在同一数据、同一 Weighting、同一 loss 内比较候选。改 Weighting 后必须重搜，UI
+已有清空旧候选的逻辑。
+
+## 87.2 同一数据的对照（EIS-p-1，DRT hints 开）
+
+| 设置 | 自动第一 | R² | rel. RMSE | 最高频 Re 实测→拟合 | Rs ± stderr | flags |
+|---|---|---:|---:|---:|---|---|
+| Uniform（标准） | `2RQ + Ws` | 0.999786 | 25.45% | 4.99 → 1.42 Ω（-71%） | 0.181 ± 2.522 Ω | high_stderr, high_correlation, residual_structure |
+| Modulus（标准） | `2RQ + Q3` | 0.999162 | 3.45% | 4.99 → 5.20 Ω（+4.1%） | 4.342 Ω | residual_structure |
+| Modulus + Thorough（2 轮） | `C2 + (C1∥R3) + 2RQ + Rs` | 0.999132 | 2.11% | 4.99 → 5.18 Ω 左右 | 4.989 Ω | residual_structure |
+
+* **推荐先切回 Modulus (1/|Z|)**：相对残差从 25.45% 降到 3.45%，Rs 从近乎 0 的非物理解
+  回到 4.34 Ω，最高频点不再差 70%。R² 稍低只是因为它改用了未加权复方差分母——相对贴合
+  明显更好；这也说明 R² 更高不等于曲线整体更贴合。
+* **再开 Thorough topology search + Modulus**：默认预算的 6 元件/10 参数上限提升到
+  8/12、2 轮扩展；找到 `C2 + (C1∥R3) + (Q1∥R1) + (Q2∥R2) + Rs`（p=10），
+  rel. RMSE=2.11%、最大相对残差 9.14%、BIC −1161.167（同一 Modulus 下的配对比较：
+  相对标准 −1024.480 再有实质改善），R²=0.999132。代价是本机该谱 58.1 s（标准约 6 s）。
+* Thorough + Uniform 也能把 rel. RMSE 从 25.45% 降到 5.47%，但 flags 仍有
+  high_stderr + residual_structure，且不如 Modulus 标准/Thorough；再次说明优先修正权重。
+
+## 87.3 本轮代码改动（把问题显式化 + 给更贴合的按钮）
+
+不改变拟合数值算法/权重定义，只增加诊断与使用路径：
+
+1. `diagnose_fit` 新增 `high_relative_error`：`rmse_rel > 0.10`。这是对“绝对 R² 高但相对
+   贴合差”的额外警告；不自动淘汰候选。HTML 报告 `FLAG_EXPLANATIONS` 增加对应中文说明。
+2. `ModCircuitFit` 的候选详情新增 `rel. RMSE=...%`；Auto Build 完成后 `_quality_advice(best)`
+   按最佳候选的 `high_relative_error`/`high_stderr`/`high_correlation`/`residual_structure`
+   追加可操作建议（例如“建议 Weighting 改为 Modulus 后重新 Auto Build”）；日志同步输出。
+3. Weighting 下拉下方新增橙色动态提示：选 `Uniform/Proportional` 时显示
+   “R² 由低频大阻抗点主导，注意 rel. RMSE 和残差图，通常建议 Modulus”；切回 Modulus
+   隐藏。`currentIndexChanged` 同时触发现有清空旧候选逻辑和提示更新。
+4. 新增 `Thorough topology search` 复选框（默认关）→ `_build_auto_config()`：
+   `max_elements=8`、`max_parameters=12`、`max_rounds=2`、`beam_width=4`、
+   `max_evaluated=100`、`finalists=8`；标准模式保持 6/10/1/3/64/5。运行中该复选框也锁定，
+   状态栏区分 Thorough 的耗时提示，仍为后台线程、可 Cancel。
+5. 测试：`test_circuit_search` 的诊断测试新增 `rmse_rel=0.2 → high_relative_error`；
+   `test_circuit_report` 验证该 flag 的中文说明；UI 测试验证 Modulus 初始无橙色提示、
+   Uniform 时提示出现并含 Modulus、Thorough 的配置组合（8/12/2/4/100/8）与标准模式不同、
+   候选详情含 `rel. RMSE=`。
+
+全量回归：`python -m pytest -c tests\pytest.ini -m "slow or not slow" -q --tb=short`
+—— **通过**：850 项（848 passed、1 xfailed、1 skipped），退出码 0。
+`tools/lint_probe.py` 0/0/0；本轮电路/搜索/报告/UI/布局定向测试全部通过。
+
+## 87.4 边界与建议
+
+* Uniform 不是永远错误：如果测量噪声确实是绝对噪声恒定（不随 |Z| 缩放），Uniform 是合理
+  统计假设。但本数据高阻低频→低阻高频相差 3 个数量级，Uniform 拟合让高频区相对失配严重，
+  物理上不建议作为首选。软件已提示优先 Modulus。
+* R² 是描述性量，不是拟合优度唯一标准；对宽动态范围 EIS 应看 rel. RMSE、相对残差图、
+  flags、物理参数（Rs、Rct 等）合理性和重复性。Modulus 的结果 R² 稍低但更贴合所有频段。
+* Modulus+Thorough 的 p=10 模型仍带 `residual_structure`（最大相对残差 9.14%，高频仍有偏差）；
+  不能宣称数据被完美拟合，也不能排除更多/不同物理过程（如额外时间常数/扩散/接触阻抗）。
+  再增参数会改善残差但有过拟合与不可辨识风险；report flags 与物理检查仍是最终门槛。
+* `high_relative_error` 的 10% 阈值是工程提示，不是统计检验；不同实验应用可调整/忽略。
+* Thorough 会将搜索空间和运行时间显著增大（本机 EIS-p-1 约 58 s），且增加候选的 flags
+  需要仔细检查；它只做更多元件/轮次搜索，不是任意拓扑全局枚举。
