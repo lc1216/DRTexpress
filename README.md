@@ -6,6 +6,34 @@
 
 ---
 
+## Windows 双击 / cmd 启动（无需打包 exe）
+
+项目自带两个 `.cmd` 启动器，直接运行源码，不依赖 PyInstaller 打包产物：
+
+* **`Start-DRTexpress.cmd`**：双击或在 cmd 中运行，启动图形界面；后面的参数会原样传给 `main.py`。
+* **`drtcli.cmd`**：无头命令行包装（等价于 `python drtcli.py ...`），例如：
+
+  ```cmd
+  drtcli.cmd presets
+  drtcli.cmd invert --config Template_Parameters.txt --input <EIS 文件或目录> --output out --jobs 4
+  drtcli.cmd project verify out
+  ```
+
+两者共用 `scripts\launch.cmd` 查找可用的 Python 环境，按以下顺序逐个探测（每个候选都会先导入一次真实入口，缺依赖的会被跳过）：
+
+1. 环境变量 `DRTEXPRESS_PYTHON`（显式指定的 `python.exe` 路径）；
+2. 项目内 `.venv\Scripts\python.exe`、`venv\Scripts\python.exe`、`runtime\python.exe`；
+3. conda 环境（默认名字 `ml`，可用 `DRTEXPRESS_CONDA_ENV` 改；搜索 `D:\anaconda`、
+   `%USERPROFILE%\anaconda3|miniconda3`、`%LOCALAPPDATA%\anaconda3|miniconda3`、
+   `C:\ProgramData\anaconda3|miniconda3`、`C:\anaconda3`）；
+4. 当前激活的 conda 环境（`CONDA_PREFIX`）；
+5. `py -3` 启动器或 PATH 上的 `python`。
+
+全部失败时会提示如何安装依赖或设置 `DRTEXPRESS_PYTHON`。出错时窗口会暂停以便查看错误；脚本/CI 可设
+`set DRTEXPRESS_NO_PAUSE=1` 关闭暂停。排障时 `set DRTEXPRESS_DRY_RUN=1` 只打印最终选用的 Python 与入口命令、不实际启动。
+
+---
+
 ## 安装、运行与测试
 
 ```powershell

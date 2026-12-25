@@ -5086,3 +5086,38 @@ X-Y-Frame+标签）全部挤在一个方法里。现在拆为：
   Ridge Plot / 3D Relief）视图用鸢系列渲染后，线条颜色或 colormap 首尾与配色卡一致。
 
 全量回归 `pytest -m "slow or not slow"` 通过；`lint_probe` 0/0/0。
+
+---
+
+# 78. Windows cmd 启动器（不移动源码、不生成 exe）
+
+## 78.1 需求与取舍
+
+用户希望像另一个项目（`VMD_GUI/Start-VMS.cmd`）那样用 `.cmd` 启动，但选择**不重构目录**
+（不迁 `src/`、不加 `runtime/`）：因此只新增启动器，现有入口与测试导入路径保持不变。
+
+* `Start-DRTexpress.cmd`：设置 `DRTEXPRESS_APP_MODE=gui` 后调用 `scripts\launch.cmd`；
+  失败时打印退出码并 `pause`（`DRTEXPRESS_NO_PAUSE=1` 可关闭），非零退出码返回给调用方。
+* `drtcli.cmd`：设置 `cli` 模式调用同一 `launch.cmd`，把 `drtcli.py` 的退出码原样返回。
+* `scripts\launch.cmd`：
+  - 用 `for %%I in ("%~dp0..")` 解析仓库根，启动前 `pushd` 到根目录，因此在任意目录运行都可以；
+  - 解释器探测顺序：`DRTEXPRESS_PYTHON` → `.venv`/`venv`/`runtime` → conda 环境 `ml`
+    （`DRTEXPRESS_CONDA_ENV` 可改名；常见 Anaconda/Miniconda 安装位置）→ `CONDA_PREFIX`
+    → `py -3` / PATH 上的 `python`；
+  - 每个候选先执行真实入口的导入检查（GUI：`import main`；CLI：`import drtcli`），
+    缺依赖的系统 Python 会被跳过；`DRTEXPRESS_PYTHON` 指定失败时打印警告再回退；
+  - 全部失败时输出 `pip install -r requirements.txt` 与设置 `DRTEXPRESS_PYTHON` 的指引；
+  - `DRTEXPRESS_DRY_RUN=1` 只打印模式、选中的 Python/入口/参数，不实际启动（测试与排障用）；
+  - 脚本与包装器均为纯 ASCII + CRLF，避免 GBK 控制台乱码和 cmd 解析 LF 的问题。
+
+## 78.2 验证
+
+`tests/test_cmd_launchers.py`（8 项，Windows 专属，非 Windows 自动跳过）：
+
+* 三个脚本存在、ASCII、全程 CRLF；
+* GUI dry-run：从任意工作目录解析到可用 Python、入口为 `main.py`、含空格参数完整透传；
+* `DRTEXPRESS_PYTHON` 生效；指向不存在的解释器时给出 Warning 并回退到可用解释器；
+* `drtcli.cmd presets` 真实运行成功（退出码 0）；对不存在的输入 `inspect` 返回 1（退出码传递）。
+
+实测本机：PATH 上的 `C:\Python314\python.exe` 缺 PyQt6，探测自动跳过并选中
+`D:\anaconda\envs\ml\python.exe`。全量回归通过、`lint_probe` 0/0/0。

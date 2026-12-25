@@ -9,6 +9,19 @@
 
 ## Unreleased
 
+### Windows cmd 启动器（无需 exe）
+
+* 新增 `Start-DRTexpress.cmd`（双击启动 GUI，参数原样传给 `main.py`）与
+  `drtcli.cmd`（无头命令行包装，退出码原样返回），两者共用 `scripts\launch.cmd`。
+* 自动定位可用 Python：`DRTEXPRESS_PYTHON` → 项目内 `.venv`/`venv`/`runtime` →
+  conda 环境 `ml`（可用 `DRTEXPRESS_CONDA_ENV` 改名，搜索常见安装位置）→
+  当前激活的 conda 环境 → `py -3`/PATH 上的 `python`；每个候选都先用真实入口做导入检查，
+  不会误用缺 PyQt6 的系统 Python；全部失败时给出安装指引。
+* 出错时窗口暂停显示错误（`DRTEXPRESS_NO_PAUSE=1` 可关闭），
+  `DRTEXPRESS_DRY_RUN=1` 只打印最终选用的解释器与入口命令便于排障。
+* 新增 `tests/test_cmd_launchers.py`（8 项）覆盖 ASCII/CRLF、跨目录启动、参数透传、
+  解释器覆盖与回退、CLI 真实运行和退出码传递。
+
 ### 鸢系列配色（Plot Settings → Colormap）
 
 * Colormap 下拉新增一个 **鸢系列（代号鸢角色配色）…** 入口（不直接展开 16 张配色卡）；
