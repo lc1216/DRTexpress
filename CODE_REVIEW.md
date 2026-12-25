@@ -5236,7 +5236,8 @@ X-Y-Frame+标签）全部挤在一个方法里。现在拆为：
 用户在修复空预览之外，要求"增加 EIS 电路拟合功能"。设计为与 DRT 并列的独立页面：
 DRT 给出无模型分布，等效电路给出带物理参数的紧凑模型，两者互相印证。
 
-* `src/core/circuit_fit.py`：纯数值核心，不依赖 Qt/界面。包含三个电路模型、加权、
+* `src/core/circuit_fit.py`：纯数值核心，不依赖 Qt/界面。当前包含四个电路模型
+  （§82 按用户图示补入并默认 `R(RC)`）、加权、
   多起点复数非线性最小二乘、标准误差、派生量与 CSV 导出；可被脚本或未来的批量拟合直接复用。
 * `src/modules/circuit_fit.py`：`ModCircuitFit` 页面与 `CircuitPlotPanel` 右侧画布；
   只负责加载、选项、调用核心、展示与导出。
@@ -5245,25 +5246,29 @@ DRT 给出无模型分布，等效电路给出带物理参数的紧凑模型，�
 
 ## 81.2 电路模型与参数化
 
-三个模型（`CIRCUIT_MODELS`，键即 `fit_circuit(model_key=...)` 的取值）：
+模型（`CIRCUIT_MODELS`，键即 `fit_circuit(model_key=...)` 的取值；初版三个，§82 补入 `R(RC)`）：
 
 | key | 复阻抗 | 参数 |
 |---|---|---|
+| `R(RC)`（默认） | Rs + Rct / (1 + jω·Rct·Cdl) | Rs, Rct, Cdl |
 | `R(RQ)` | Rs + Rct / (1 + (jωτ)^α) | Rs, Rct, tau, alpha |
 | `R(RQ)(RQ)` | Rs + R1/(1+(jωτ1)^α1) + R2/(1+(jωτ2)^α2) | Rs, R1, tau1, alpha1, R2, tau2, alpha2 |
 | `R(RQ)W` | Rs + Rct/(1+(jωτ)^α) + σw/√(jω) | Rs, Rct, tau, alpha, sigma_w |
 
-R∥CPE 支路写成 ZARC 形式 `R/(1+(jωτ)^α)`，`τ` 有直接的时间量纲（s），比直接拟合 CPE 系数 Q
+`R(RC)` 为理想电容 `Cdl` 与 `Rct` 并联（参数直接可读，见 §82）；其余 R∥CPE 支路写成 ZARC 形式
+`R/(1+(jωτ)^α)`，`τ` 有直接的时间量纲（s），比直接拟合 CPE 系数 Q
 更适合设边界与取初值。拟合参数边界：R ∈ [1e-6, 1e7] Ω，τ ∈ [1e-9, 1e6] s，
-α ∈ [0.1, 1]（线性），σw ∈ [1e-8, 1e7] Ω·s^(-1/2)。正参数在优化中用 log10 缩放，
+α ∈ [0.1, 1]（线性），Cdl ∈ [1e-15, 1e3] F，σw ∈ [1e-8, 1e7] Ω·s^(-1/2)。
+正参数（R、τ、Cdl、σw）在优化中用 log10 缩放，
 α 保持线性；`least_squares` 的边界保证不会出现负 R/τ 或 α>1 的非物理值。
 
-派生量不参与拟合：`Q = τ^α / R`（R∥CPE 的 CPE 系数，按 `Y_CPE = Q (jω)^α`）、
-`f0 = 1/(2πτ)`（支路特征频率）。两支路模型分别给 Q1/f0_1 与 Q2/f0_2。
+派生量不参与拟合：`R(RC)` 只给 `f0 = 1/(2π·Rct·Cdl)`；其余模型给
+`Q = τ^α / R`（R∥CPE 的 CPE 系数，按 `Y_CPE = Q (jω)^α`）与 `f0 = 1/(2πτ)`（支路特征频率）。
+两支路模型分别给 Q1/f0_1 与 Q2/f0_2。
 
 ## 81.3 拟合算法
 
-`fit_circuit(freq, z, model_key="R(RQ)", weighting="modulus", loss="linear", max_nfev=4000)`：
+`fit_circuit(freq, z, model_key="R(RC)", weighting="modulus", loss="linear", max_nfev=4000)`：
 
 1. 校验模型名与加权名；展平输入，丢弃非正/非有限频率以及实部或虚部非有限的阻抗点。
    有效点少于 3 个，或 `dof = 2N − p ≤ 0` 时抛 `ValueError`（不静默给一个"结果"）。
@@ -5274,6 +5279,7 @@ R∥CPE 支路写成 ZARC 形式 `R/(1+(jωτ)^α)`，`τ` 有直接的时间量
    * `proportional`：1/|Z|²。
    |Z| 下限用浮点最小正数保护，防止零阻抗导致除零。
 3. 每个模型由 `_initial_guesses` 给出一组数据启发式初值并用多起点搜索：
+   R(RC) 10 个（见 §82.1），
    R(RQ) 4 个起点，R(RQ)(RQ) 5 个，R(RQ)W 3 个（高/低频特征、不同 τ 与 R 分配、
    从低频虚部估计 σw）。τ 与 R 的值由测量频段与阻抗范围估计后夹到参数边界内。
 4. 每个起点调用 `scipy.optimize.least_squares(..., method="trf", x_scale="jac",
@@ -5291,7 +5297,7 @@ R∥CPE 支路写成 ZARC 形式 `R/(1+(jωτ)^α)`，`τ` 有直接的时间量
 6. 标准误差：对最优解在**优化坐标**（log10 正参数 + 线性 α）取 Jacobian J，
    `Cov = inv(JᵀJ) · reduced_chi2`；奇异/非有限时相应 stderr 保持 NaN。α 直接取
    `sqrt(Cov_ii)`，log10 参数用 delta 方法 `stderr = value · ln(10) · sqrt(Cov_ii)`
-   换算回实际单位（Ω、s、Ω·s^(-1/2)）。导数/协方差是局部线性近似。
+   换算回实际单位（Ω、s、F、Ω·s^(-1/2)）。导数/协方差是局部线性近似。
 
 `CircuitFitResult` 包含模型与参数、stderr、derived、逐点 freq/z_exp/z_fit/residuals、
 weighting、所有指标与优化状态，以及 `derived_rows()`/`summary_lines()` 展示辅助。
@@ -5307,7 +5313,8 @@ weighting、所有指标与优化状态，以及 `derived_rows()`/`summary_lines
   改模型/加权/稳健开关会 `_invalidate_fit()`：清空旧结果表、禁用导出、去掉拟合线，
   防止把旧模型的曲线或数字误当新模型的结果。
 * `3. Fit Results`：只读 4 列表（Parameter / Value / Unit / Std. Error）；参数来自模型定义，
-  再追加 `CPE Q (branch N)` 与 `f0 (branch N)` 派生行（标准误差列显示 `—`，因为未推导其误差）。
+  再追加 `f0 (branch N)`（RQ 模型还有 `CPE Q (branch N)`）派生行（标准误差列显示 `—`，
+  因为未推导其误差）。模型下拉显式选中 `DEFAULT_MODEL_KEY = "R(RC)"`。
   指标标签显示 `R2 | RMSE | rel. RMSE | chi2/dof`。任何加载/拟合/读取错误通过日志 +
   `QMessageBox.warning` 告知；加载读取层异常只记日志并返回 False。
 * 右侧 `View`：Nyquist（实测散点 + 拟合线、等比例、高亮轴）、Bode（|Z| log-log 与相位
@@ -5318,9 +5325,9 @@ weighting、所有指标与优化状态，以及 `derived_rows()`/`summary_lines
 
 ## 81.5 验证
 
-新增 `tests/test_circuit_fit.py`（12 项）：
+初版提交新增 `tests/test_circuit_fit.py`（12 项；§82 加入 `R(RC)` 后扩到 14 项）：
 
-* 核心：三个模型用已知参数的精确合成谱拟合，参数相对误差在单支路 ≤1e-4、两支路/Warburg ≤2e-3
+* 初版核心：三个 RQ 系列模型用已知参数的精确合成谱拟合，参数相对误差在单支路 ≤1e-4、两支路/Warburg ≤2e-3
   内恢复，R2≈1，dof 正确且标准误差有限；
   `CIRCUIT_MODELS`/`WEIGHTINGS`/`CIRCUIT_MODEL_CHOICES` 集合与默认加权；三种加权与
   soft-L1 均可运行并恢复参数；非法模型/加权/长度不匹配/有效点过少/自由度不足均报错；
@@ -5335,13 +5342,15 @@ weighting、所有指标与优化状态，以及 `derived_rows()`/`summary_lines
 * `tools/lint_probe.py`：0/0/0（新增代码无未使用 import、无静默吞异常、库内无 print；
   唯一一处非关键等比例设置失败以 debug 日志记录）。
 
-全量回归：`python -m pytest -c tests\pytest.ini -m "slow or not slow" -q` —— **通过**：
+初版全量回归：`python -m pytest -c tests\pytest.ini -m "slow or not slow" -q` —— **通过**：
 820 项（818 passed、1 xfailed、1 skipped），退出码 0。首轮全量曾发现 §80.3 所述的
 按钮摘要回归，修正后再次全量通过。
 
+§82 补入 `R(RC)` 后的全量验证见 §82.4。
+
 ## 81.6 边界与局限
 
-* 只实现三个固定模型，不提供自动模型选择/AIC/BIC，也不支持用户自定义电路拓扑；
+* 只实现四个固定模型，不提供自动模型选择/AIC/BIC，也不支持用户自定义电路拓扑；
   每次只拟合一条谱，尚未接入批量流水线。
 * 非线性最小二乘可能落入局部极小；多起点只是缓解，不能保证全局最优。合成无噪声数据能
   精确恢复不等于真实有噪声/含感抗/多时间常数谱一定能找到物理上正确的模型。
@@ -5355,3 +5364,113 @@ weighting、所有指标与优化状态，以及 `derived_rows()`/`summary_lines
   R2 可能因数据范围/权重形式显得很高，应结合残差图与物理意义判断。
 * 拟合在 GUI 主线程同步执行（与当前单谱反演等的简单路径一致），对常规几十个点的谱足够快；
   超大数据/批量拟合若有需求再迁到后台 worker。
+
+---
+
+# 82. 按用户图示补入 `R(RC)`，并用 `D:\experimentaldata\JYM\Cs` 的 EIS-n/p 实测谱验证
+
+## 82.1 图示电路与改动
+
+用户给出图 a：`Rs` 串联一个并联组合，上支路是 `C_DL`（理想电容）、下支路是 `R_CT`，要求加入该拟合电路，
+并使用 `D:\experimentaldata\JYM\Cs` 下的 `EIS-p-*.csv` / `EIS-n-*.csv` 测试、修复发现的问题。
+
+按图直接写复阻抗，不把 `Cdl` 偷换成带 α 的 CPE：
+
+```
+Z(jω) = Rs + 1 / (1/Rct + jω Cdl) = Rs + Rct / (1 + jω Rct Cdl)
+```
+
+`CIRCUIT_MODELS["R(RC)"]` 新增：
+
+* 参数 `Rs`（Ω）、`Rct`（Ω）、`Cdl`（F），三者都为正参数、log10 缩放；`Cdl` 边界
+  `[1e-15, 1e3] F`（与 R 的 `[1e-6, 1e7] Ω` 一起夹在物理可行域内）；
+* 标签 `R(RC) — Rs + Rct∥Cdl（理想电容器，图示电路）`，说明显示并联关系与完整公式；
+* 派生量只有 `f0_1_Hz = 1/(2π·Rct·Cdl)`；不用 Q（Cdl 本身已是参数）；
+* 设为默认：`DEFAULT_MODEL_KEY = "R(RC)"`、`fit_circuit` 的默认 `model_key` 改为它，
+  `CIRCUIT_MODELS` 中排第一，界面 `dd_model` 构造时再显式 `findData(DEFAULT_MODEL_KEY)` 选中；
+  原三个模型键与接口不变，仍可显式选择。
+
+新增模型时必须同步处理的原有代码假设（否则会出问题）：
+
+1. `_initial_guesses` 旧逻辑只认识三个 RQ 系列键，其它键会落到 `R(RQ)W` 的初值（含 `tau/alpha/sigma_w`，
+   没有 `Cdl`，Cdl 等于边界下界）。为 `R(RC)` 新增独立分支：在整个测量频段上取 7 个 log 等距 τ，
+   Rct 交替用 `r_span = max(Re)-Rs` 与 `2·max(-Im)`；再补 3 个围绕 `-Im` 峰 τ 的起点
+   （0.3/1/3 倍），共 10 个起点。这样即使低频扩散尾巴使 `-Im` 最大值落在频段边界，
+   仍能覆盖到真正的半圆时间常数；55 条实谱上分别用 7~31 次函数评估就收敛。
+2. 派生量旧代码用 `if model_key in ("R(RQ)", "R(RQ)W") ... else: 两支路`。`R(RC)` 落入 else 会访问
+   不存在的 `R1/tau1/alpha1` 抛 KeyError。现在先显式判断 `R(RC)` 只算 f0，其余才走原来的分支。
+3. 界面旧默认是列表第一项 `R(RQ)`。为了让用户打开就能用图示电路，模型列表把 RC 放首位并显式设默认；
+   测试断言初始 `dd_model.currentData() == "R(RC)"`，初始拟合结果表为 3 参数 + f0（无 CPE Q）。
+4. 文档/测试中旧的“三个模型”“默认 R(RQ)”同步改为四个模型、默认 R(RC)（见 README、CHANGELOG、
+   使用手册与 `tests/test_circuit_fit.py` catalog 断言）。
+
+## 82.2 Cs 实测数据检查
+
+`D:\experimentaldata\JYM\Cs` 下 `EIS-p-*.csv` 28 条 + `EIS-n-*.csv` 27 条，共 55 条：
+
+* 都是无表头 5 列文本：`频率, Z', Z'', |Z|, 相位`（逗号分隔，保留 4 位有效数字的指数写法）；
+  53 条 72 点，`EIS-n-30.csv` / `EIS-n-32.csv` 为 67 点；
+* `core.io.read_eis` 对 55 条全部读取成功，无异常、无需改读取层。每条仅产生一条提示
+  “未识别到表头列名，按前三列（频率、实部、虚部）解析”，|Z|/相位两列被忽略；
+  这也验证了无表头回退路径，因此新增一个按同格式生成 60 点 5 列文件的界面回归测试。
+
+另在 offscreen Qt 下用 `ModCircuitFit` 对 `EIS-p-1.csv`、`EIS-p-28.csv`、`EIS-n-29.csv`、`EIS-n-55.csv`
+实际走 `load_file` → 默认 `_run_fit`，参数表为 Rs/Rct/Cdl/f0（4 行）并正确显示 R2、RMSE 等；
+这确认了不只是核心函数，界面加载、默认模型、绘表全链路也使用图示 RC。
+
+## 82.3 55 条实谱的默认 `R(RC)` 结果
+
+默认加权 `modulus`、线性损失、默认模型 `R(RC)`，逐条调用 `fit_circuit`：
+
+* **55/55 成功**（`success is True`，无异常，10 个起点，nfev 7~31）；
+* `R2`：最小值 0.493（EIS-n-31），中位 0.815，最大 0.910（EIS-p-5）；`R2≥0.9` 仅 4 条，`<0.6` 有 10 条；
+* 相对 RMSE 23.0%~33.5%（中位 27.7%）；
+* 参数范围：Rs 5.63~6.25 Ω，Rct 118~2424 Ω，Cdl 3.87e-6~4.79e-6 F，f0 16.2~293 Hz；
+  全部在边界内，标准误差有限。
+
+同一批数据把 3 种加权 × 2 种损失（linear / soft_l1）全部组合各跑 55 条：6×55=330 次拟合全部成功。
+默认 `modulus` 的相对 RMSE 中位 27.7%；`uniform` 为 80.9%（`soft_l1` 时 49.8%），
+`proportional` 为 70.1% —— 支持保留 modulus 作为默认的工程选择。
+
+**拟合优度结论（不能只看“全部成功”）：** `R(RC)` 能运行且能给出数值，但这组 Cs 谱的 Nyquist 明显是
+压扁弧、并在低频继续上翘，单一理想 RC 的残差有系统结构（例如 EIS-p-1 的 R2=0.788，相对 RMSE=27%，
+橙色单半圆在 Re≈2200 Ω 就回落，而实测低频已到 3650 Ω）。同批数据用默认加权比较：
+
+| 模型 | R2 最小 | R2 中位 | R2 最大 |
+|---|---:|---:|---:|
+| `R(RC)`（理想图示电路，默认） | 0.493 | 0.815 | 0.910 |
+| `R(RQ)` | 0.559 | 0.907 | 0.962 |
+| `R(RQ)(RQ)` | 0.995 | 0.997 | 1.000 |
+| `R(RQ)W` | 0.906 | 0.995 | 0.998 |
+
+因此：模型严格按用户图片实现并默认展示；但**不**宣称理想 RC 足以解释这组实测谱。用户界面已有 R2、
+相对 RMSE、Nyquist/Bode/残差图可用于判断；如果目标是高质量拟合，应改用 `R(RQ)(RQ)` 或 `R(RQ)W`
+（或后续按需增加带扩散/CPE 的图示组合），并检查参数物理意义。
+
+## 82.4 回归测试与结果
+
+`tests/test_circuit_fit.py` 从 12 项扩到 14 项：
+
+* `test_r_rc_recovers_the_pictured_circuit_parameters`：用并联导纳
+  `Rs + 1/(1/Rct + 1jωCdl)` 直接生成参考 Z，验证 `R(RC)` 精确恢复 Rs/Rct/Cdl（相对 1e-4）、
+  R2≈1、dof=2N−3、stderr 有限、派生集合只有 f0 且数值正确、summary 正常，并断言默认 key 为 `R(RC)`；
+* `test_module_reads_headerless_five_column_cs_format`：模拟 Cs 无表头 5 列文件，
+  验证 `load_file` 成功、日志出现按前三列解析的提示、默认 R(RC) 拟合恢复参数；
+* 原 UI 主测试增加断言：初始模型为 `R(RC)`；默认 Run 后 4 行（Rs/Rct/Cdl/f0）、没有 CPE Q；
+  随后切到 `R(RQ)` 得到 6 行（4 参数+f0+Q），旧的 R(RQ)/RQ(2)/RQW 回归继续通过；
+* catalog 断言改为四个 key、首项与 `DEFAULT_MODEL_KEY` 都为 `R(RC)`。
+
+`python -m pytest -c tests\pytest.ini tests\test_circuit_fit.py tests\test_layout.py -q` 定向通过
+（18 项）；`tools/lint_probe.py` 0/0/0。全量回归见下：
+
+全量回归：`python -m pytest -c tests\pytest.ini -m "slow or not slow" -q --tb=short` —— **通过**：
+822 项（820 passed、1 xfailed、1 skipped），退出码 0。
+
+## 82.5 边界
+
+* `R(RC)` 中 Cdl 是理想电容（Z_CPE 的 α=1），不吸收 CPE 弥散；实测压扁弧不应期待它给出好 R2。
+  若后续需要“图示 RC + CPE/扩散修正”的混合模型，应另立模型键，不能悄悄改变 `R(RC)` 的定义。
+* 55 条实谱的 `R2/RMSE` 是本次运行的一次性验证记录，不写进自动化测试（测试数据不在仓库内）；
+  自动化测试用同格式合成谱锁定解析与默认模型，并用给定真实路径完成本次全量验证。
+* 拟合的统计/局部极小边界同 §81.6；`success=True` 只表示优化器收敛，不代表模型正确或残差无结构。
+* 这批数据只有 p/n 两类、没有表头；本次没有修改原始数据文件，也没有把 D:\ 路径硬编码进代码。

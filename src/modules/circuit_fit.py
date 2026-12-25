@@ -3,10 +3,11 @@
 
 功能：
 * 加载一条 EIS 谱（走统一读取层 `core.io.read_eis`）；
-* 选择等效电路模型（R(RQ) / R(RQ)(RQ) / R(RQ)W）、加权方式与是否稳健损失；
+* 选择等效电路模型（R(RC)（默认，图示电路）/ R(RQ) / R(RQ)(RQ) / R(RQ)W）、
+  加权方式与是否稳健损失；
 * 用 `core.circuit_fit.fit_circuit` 做复数非线性最小二乘拟合；
 * 右侧显示实测 + 拟合 Nyquist、Bode（|Z| 与相位）与相对残差；
-* 左侧列出参数、标准误差、派生量（CPE Q、特征频率 f0）与拟合优度；
+* 左侧列出参数、标准误差、派生量（RQ 支路的 CPE Q、特征频率 f0）与拟合优度；
 * 可将逐频点拟合曲线导出为 CSV。
 """
 
@@ -26,7 +27,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.circuit_fit import (
-    CIRCUIT_MODELS, CIRCUIT_MODEL_CHOICES, DEFAULT_WEIGHTING, WEIGHTINGS,
+    CIRCUIT_MODELS, CIRCUIT_MODEL_CHOICES, DEFAULT_MODEL_KEY, DEFAULT_WEIGHTING, WEIGHTINGS,
     export_fit_curve, fit_circuit,
 )
 from core.io import read_eis
@@ -217,6 +218,9 @@ class ModCircuitFit(QWidget):
         self.dd_model = QComboBox()
         for label, key in CIRCUIT_MODEL_CHOICES:
             self.dd_model.addItem(label, key)
+        default_index = self.dd_model.findData(DEFAULT_MODEL_KEY)
+        if default_index >= 0:
+            self.dd_model.setCurrentIndex(default_index)
         self.dd_model.setToolTip("选择等效电路模型；所有参数都带物理上下界")
         self.dd_model.currentIndexChanged.connect(self._on_model_changed)
         gm.addWidget(self.dd_model)

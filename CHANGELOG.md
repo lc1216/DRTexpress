@@ -13,8 +13,10 @@
 
 * 左侧 `MODULE NAVIGATION ROUTER` 新增 **`🔌 EIS Equivalent Circuit Fitting`**：
   加载一条 EIS 谱（与单谱相同的 `core.io.read_eis` 读取层）→ 选择等效电路 → `🔌 Run Circuit Fit`
-  → 在 `3. Fit Results` 查看参数、标准误差、CPE Q、特征频率与拟合优度。
-* 提供三个电路模型：
+  → 在 `3. Fit Results` 查看参数、标准误差、CPE Q（RQ 支路）、特征频率与拟合优度。
+* 提供四个电路模型（第一个为默认，严格对应图中电路）：
+  - `R(RC)`（默认，图示电路）：Rs + Rct/(1+jω·Rct·Cdl) = Rs + (Rct ∥ Cdl)，参数直接为
+    Rs、Rct、Cdl（F），并派生 f0 = 1/(2π·Rct·Cdl)；
   - `R(RQ)`：Rs + Rct/(1+(jωτ)^α)；
   - `R(RQ)(RQ)`：Rs + 两个 R∥CPE 支路；
   - `R(RQ)W`：Rs + Rct/(1+(jωτ)^α) + σw/√(jω)。
@@ -22,13 +24,18 @@
   以及可选的 soft-L1 稳健损失（抗离群点）。正参数 log10 缩放并带物理上下界，
   数据启发式初值 + 多起点取最优，使用 `scipy.optimize.least_squares`（TRF）。
 * 结果给出参数标准误差（Jacobian 协方差、自由度校正、log 参数 delta 方法）、派生量
-  `Q = τ^α/R`、`f0 = 1/(2πτ)`，以及 `R2`、`RMSE`、相对 RMSE 与加权 `chi2/dof`；
+  `Q = τ^α/R`（RQ 支路）、`f0 = 1/(2πτ)`（或 RC 的 `1/(2π·Rct·Cdl)`），以及 `R2`、`RMSE`、
+  相对 RMSE 与加权 `chi2/dof`；
   数据不足或不可辨识时不伪造数值（标准误差显示 `—`）。
 * 右侧可切换 **Nyquist (measured + fit)**、**Bode (|Z| & phase)** 与 **Residuals** 三个视图，
   空状态只显示居中提示、不画坐标轴/刻度；**`💾 Export Fit CSV...`** 导出逐频点的实测/拟合/残差。
 * 核心 `src/core/circuit_fit.py`（不依赖 Qt）与界面 `src/modules/circuit_fit.py` 分层；
-  新增 `tests/test_circuit_fit.py`（12 项：三模型合成恢复、所有加权/稳健损失、非法输入、
-  CSV 导出、界面加载/拟合/三视图/失效重算/导出）。
+  新增 `tests/test_circuit_fit.py`（14 项：四模型合成恢复、所有加权/稳健损失、非法输入、
+  CSV 导出、界面默认 R(RC)/加载/拟合/三视图/失效重算/导出，以及 Cs 无表头 5 列格式）。
+* 用 `D:\experimentaldata\JYM\Cs` 的 55 条 EIS-p/EIS-n 实测谱（28 + 27，67~72 点）逐条验证：
+  `R(RC)` 55/55 收敛，`R2` 0.493~0.910（中位 0.815），相对 RMSE 23.0%~33.5%。这些谱有压扁弧和
+  低频上翘，单个理想 RC 可运行但不能完整描述；同批数据 `R(RQ)(RQ)` 的 `R2` 为 0.995~1.000，
+  `R(RQ)W` 为 0.906~0.998，实际分析请结合残差选型（详见 `CODE_REVIEW.md` §82）。
 
 ### 批量预览空状态修复
 

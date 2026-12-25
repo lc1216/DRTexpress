@@ -1,11 +1,12 @@
-"""EIS 等效电路拟合：CNLS 核心（三个电路模型/加权/指标）与拟合界面。"""
+"""EIS 等效电路拟合：CNLS 核心（四个电路模型/加权/指标）与拟合界面。"""
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from core.circuit_fit import (
-    CIRCUIT_MODELS, CIRCUIT_MODEL_CHOICES, WEIGHTINGS, export_fit_curve, fit_circuit,
+    CIRCUIT_MODELS, CIRCUIT_MODEL_CHOICES, DEFAULT_MODEL_KEY, WEIGHTINGS,
+    export_fit_curve, fit_circuit,
 )
 
 
@@ -21,7 +22,38 @@ def _r_rq(f, rs=10.0, rct=150.0, tau=1e-3, alpha=0.85):
     return rs + rct / (1.0 + (1j * w * tau) ** alpha)
 
 
+def _r_rc(f, rs=4.8, rct=150.0, cdl=2.0e-4):
+    w = 2.0 * np.pi * f
+    return rs + 1.0 / (1.0 / rct + 1j * w * cdl)
+
+
 # ---------------------------------------------------------------- 核心拟合
+def test_r_rc_recovers_the_pictured_circuit_parameters():
+    """图示电路：Rs 串联 (R_CT ∥ C_DL)，用导纳并联公式写参考 Z 并精确恢复参数。"""
+    f = np.logspace(5, -2, 60)
+    z = _r_rc(f)
+
+    result = fit_circuit(f, z, "R(RC)")
+
+    assert result.success is True
+    assert result.model_key == "R(RC)"
+    assert result.params["Rs"] == pytest.approx(4.8, rel=1e-4)
+    assert result.params["Rct"] == pytest.approx(150.0, rel=1e-4)
+    assert result.params["Cdl"] == pytest.approx(2.0e-4, rel=1e-4)
+    assert result.r2 == pytest.approx(1.0, abs=1e-8)
+    assert result.dof == 2 * len(f) - 3
+    assert result.success and result.n_starts > 1
+    for name in ("Rs", "Rct", "Cdl"):
+        assert np.isfinite(result.stderr[name]) and result.stderr[name] >= 0.0
+    assert set(result.derived) == {"f0_1_Hz"}
+    assert result.derived["f0_1_Hz"] == pytest.approx(1.0 / (2 * np.pi * 150.0 * 2.0e-4))
+    assert [row[0] for row in result.derived_rows()] == ["f0 (branch 1)"]
+    assert "R(RC)" in "\n".join(result.summary_lines())
+    # 核心默认模型也切到图示 RC 电路。
+    assert DEFAULT_MODEL_KEY == "R(RC)"
+    assert fit_circuit(f, z).model_key == "R(RC)"
+
+
 def test_r_rq_recovers_exact_synthetic_parameters():
     f = np.logspace(5, -2, 55)
     z = _r_rq(f)
@@ -83,10 +115,11 @@ def test_randles_warburg_model_recovers_warburg_coefficient():
     assert result.r2 == pytest.approx(1.0, abs=1e-8)
 
 
-def test_catalogue_exposes_three_models_and_three_weightings():
+def test_catalogue_exposes_four_models_with_rc_default_and_three_weightings():
     keys = [key for _label, key in CIRCUIT_MODEL_CHOICES]
     assert keys == list(CIRCUIT_MODELS)
-    assert set(CIRCUIT_MODELS) == {"R(RQ)", "R(RQ)(RQ)", "R(RQ)W"}
+    assert set(CIRCUIT_MODELS) == {"R(RC)", "R(RQ)", "R(RQ)(RQ)", "R(RQ)W"}
+    assert keys[0] == "R(RC)" and DEFAULT_MODEL_KEY == "R(RC)"
     assert set(WEIGHTINGS) == {"uniform", "modulus", "proportional"}
 
 
@@ -145,6 +178,32 @@ def test_export_fit_curve_writes_measured_fitted_and_residuals(tmp_workdir):
 
 
 # ---------------------------------------------------------------- 拟合界面
+def test_module_reads_headerless_five_column_cs_format(qapp, tmp_workdir):
+    """Cs 数据为无表头 5 列：频率、实部、虚部、|Z|、相位；取前三列即可拟合。"""
+    from modules.circuit_fit import ModCircuitFit
+
+    f = np.logspace(5, -2, 60)
+    z = _r_rc(f)
+    path = tmp_workdir / "EIS-n-29.csv"
+    path.write_text("\n".join(
+        f"{fi:.6e}, {zi.real:.6e}, {zi.imag:.6e}, {abs(zi):.6e}, "
+        f"{np.degrees(np.angle(zi)):.1f}"
+        for fi, zi in zip(f, z)) + "\n", encoding="utf-8")
+    module = ModCircuitFit()
+    logs = []
+    module.log_ready.connect(logs.append)
+
+    assert module.load_file(str(path)) is True
+    assert len(module.freq) == len(f)
+    assert any("按前三列" in line for line in logs), logs
+    assert module._run_fit() is True
+    result = module.fit_result
+    assert result.model_key == "R(RC)"
+    for name, expected in (("Rs", 4.8), ("Rct", 150.0), ("Cdl", 2.0e-4)):
+        assert result.params[name] == pytest.approx(expected, rel=1e-3)
+    assert result.r2 == pytest.approx(1.0, abs=1e-6)
+
+
 def test_module_loads_data_and_runs_fit(qapp, tmp_workdir):
     from modules.circuit_fit import ModCircuitFit
 
@@ -154,6 +213,7 @@ def test_module_loads_data_and_runs_fit(qapp, tmp_workdir):
     module = ModCircuitFit()
     logs = []
     module.log_ready.connect(logs.append)
+    assert module.dd_model.currentData() == "R(RC)", "图示 Rs+(Rct∥Cdl) 应是默认电路"
 
     assert module.load_file(str(path)) is True
     assert module.freq is not None and len(module.freq) == len(f)
@@ -161,6 +221,14 @@ def test_module_loads_data_and_runs_fit(qapp, tmp_workdir):
     assert module.btn_export_fit.isEnabled() is False
     assert module.plot_panel.freq is not None
     assert any("已加载 EIS 数据" in line for line in logs)
+
+    # 默认的图示 RC 模型：3 个参数 + f0，无 CPE Q
+    assert module._run_fit() is True
+    assert module.fit_result.model_key == "R(RC)"
+    assert module.table_params.rowCount() == 4
+    assert module.table_params.item(3, 0).text().startswith("f0")
+    assert not any("CPE Q" in module.table_params.item(row, 0).text()
+                   for row in range(module.table_params.rowCount()))
 
     module.dd_model.setCurrentIndex(module.dd_model.findData("R(RQ)"))
     assert module._run_fit() is True
@@ -184,6 +252,7 @@ def test_module_plot_views_render_after_fit(qapp, tmp_workdir):
     path = _write_eis_csv(tmp_workdir / "EIS-p-1.csv", f, _r_rq(f))
     module = ModCircuitFit()
     module.load_file(str(path))
+    module.dd_model.setCurrentIndex(module.dd_model.findData("R(RQ)"))
     module._run_fit()
     panel = module.plot_panel
 
@@ -212,6 +281,7 @@ def test_module_clears_stale_fit_when_model_or_options_change(qapp, tmp_workdir)
     path = _write_eis_csv(tmp_workdir / "EIS-p-1.csv", f, _r_rq(f))
     module = ModCircuitFit()
     module.load_file(str(path))
+    module.dd_model.setCurrentIndex(module.dd_model.findData("R(RQ)"))
     module._run_fit()
     assert module.fit_result is not None
 
@@ -261,6 +331,7 @@ def test_module_exports_fit_csv(qapp, tmp_workdir, monkeypatch):
                         staticmethod(lambda *args, **kwargs: (str(target), "")))
     module = ModCircuitFit()
     module.load_file(str(path))
+    module.dd_model.setCurrentIndex(module.dd_model.findData("R(RQ)"))
     module._run_fit()
 
     module._handle_export()

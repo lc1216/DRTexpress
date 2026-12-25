@@ -12,16 +12,19 @@
   ===================  =====================================================
   key                  电路（串联）与公式
   ===================  =====================================================
+  ``R(RC)``            Rs + Rct / (1 + jω Rct Cdl)（图示：R_CT ∥ C_DL）
   ``R(RQ)``            Rs + Rct / (1 + (jωτ)^α)
   ``R(RQ)(RQ)``        Rs + R1/(1 + (jωτ1)^α1) + R2/(1 + (jωτ2)^α2)
   ``R(RQ)W``           Rs + Rct/(1 + (jωτ)^α) + σw / sqrt(jω)
   ===================  =====================================================
 
-  其中 R∥CPE 支路写成 `(jωτ)^α` 形式，便于给 τ 设合理边界；CPE 系数由
+  `R(RC)` 是理想双电层电容 `Cdl` 与 `Rct` 并联后再串 `Rs`，与常见 Nyquist
+  图中的 `Rs + (Rct ∥ Cdl)` 一致（参数直接为 Rct 与 Cdl，便于按图读数），
+  也是界面与核心的默认模型。其余模型的 R∥CPE 支路写成 `(jωτ)^α` 形式，便于给 τ 设合理边界；CPE 系数由
   `Q = τ^α / R` 换算（Y_CPE = Q (jω)^α，单位 F·s^(α-1)），同时报告特征频率
   `f0 = 1/(2πτ)`。Warburg 系数 σw 的单位为 Ω·s^(-1/2)。
 
-* 优化在变换空间进行：所有正参数（R、τ、σw）用 log10 缩放，α 保持线性
+* 优化在变换空间进行：所有正参数（R、τ、Cdl、σw）用 log10 缩放，α 保持线性
   （0 < α ≤ 1）。每个参数都有物理上下界，避免负电阻、负时间常数与非物理 α。
 * 多起点：用数据启发式初值 + 若干 τ/电阻分配不同的起点，取加权代价最小者，
   降低非线性最小二乘落入局部极小的风险。
@@ -49,6 +52,7 @@ WEIGHTINGS: Dict[str, str] = {
     "proportional": "Proportional（1/|Z|²）",
 }
 DEFAULT_WEIGHTING = "modulus"
+DEFAULT_MODEL_KEY = "R(RC)"
 
 
 @dataclass(frozen=True)
@@ -90,6 +94,15 @@ def _alpha_spec(name: str) -> ParamSpec:
     return ParamSpec(name, "-", 0.1, 1.0, False, "CPE 指数 α（1 = 理想电容）")
 
 
+def _c_spec(name: str) -> ParamSpec:
+    return ParamSpec(name, "F", 1e-15, 1e3, True, "双电层电容 C_DL（理想电容）")
+
+
+def _eval_r_rc(values: Sequence[float], omega: np.ndarray) -> np.ndarray:
+    rs, rct, cdl = values
+    return rs + rct / (1.0 + 1j * omega * rct * cdl)
+
+
 def _eval_r_rq(values: Sequence[float], omega: np.ndarray) -> np.ndarray:
     rs, rct, tau, alpha = values
     return rs + rct / (1.0 + np.power(1j * omega * tau, alpha))
@@ -110,6 +123,14 @@ def _eval_r_rq_w(values: Sequence[float], omega: np.ndarray) -> np.ndarray:
 
 
 CIRCUIT_MODELS: Dict[str, CircuitModel] = {
+    "R(RC)": CircuitModel(
+        key="R(RC)",
+        label="R(RC) — Rs + Rct∥Cdl（理想电容器，图示电路）",
+        description=("Rs + (R_CT ∥ C_DL)：Rs + Rct/(1 + jω·Rct·Cdl)，即图示电路；"
+                     "Cdl 为理想双电层电容。"),
+        params=(_r_spec("Rs"), _r_spec("Rct"), _c_spec("Cdl")),
+        evaluator=_eval_r_rc,
+    ),
     "R(RQ)": CircuitModel(
         key="R(RQ)",
         label="R(RQ) — Rs + Rct∥CPE（单时间常数）",
@@ -251,6 +272,31 @@ def _initial_guesses(freq: np.ndarray, z: np.ndarray, model_key: str) -> List[Di
     tau_fast = 1.0 / (2.0 * np.pi * max(f_max, 1e-12))
     tau_slow = 1.0 / (2.0 * np.pi * max(f_min, 1e-12))
 
+    if model_key == "R(RC)":
+        # 单一理想 RC 只有一个时间常数。真实谱的 -Im 最大点可能落在频段边界
+        # （例如低频扩散尾巴），所以除了峰值启发式初值，还在整个测量频段上扫描 τ，
+        # 给多起点优化覆盖不同量级的时间常数。
+        tau_lo = max(min(tau_fast, tau_slow), 1e-9)
+        tau_hi = max(max(tau_fast, tau_slow), tau_lo * 10.0)
+        tau_hi = min(tau_hi, 1e6)
+        tau_grid = np.geomspace(tau_lo, tau_hi, 7)
+        peak_amp = float(np.max(neg_im)) if neg_im.size else 0.0
+        rct_peak = (2.0 * peak_amp if np.isfinite(peak_amp) and peak_amp > 0
+                    else r_span)
+        guesses: List[Dict[str, float]] = []
+        for index, tau_candidate in enumerate(tau_grid):
+            rct_candidate = r_span if index % 2 == 0 else rct_peak
+            guesses.append({
+                "Rs": rs, "Rct": rct_candidate,
+                "Cdl": tau_candidate / rct_candidate,
+            })
+        for factor in (0.3, 1.0, 3.0):
+            guesses.append({
+                "Rs": rs, "Rct": rct_peak,
+                "Cdl": tau_peak * factor / rct_peak,
+            })
+        return guesses
+
     if model_key == "R(RQ)":
         return [
             {"Rs": rs, "Rct": r_span, "tau": tau_peak, "alpha": 0.85},
@@ -303,7 +349,7 @@ def _initial_guesses(freq: np.ndarray, z: np.ndarray, model_key: str) -> List[Di
 
 
 # ------------------------------------------------------------------ 拟合核心
-def fit_circuit(freq, z, model_key: str = "R(RQ)", weighting: str = DEFAULT_WEIGHTING,
+def fit_circuit(freq, z, model_key: str = DEFAULT_MODEL_KEY, weighting: str = DEFAULT_WEIGHTING,
                 loss: str = "linear", max_nfev: int = 4000) -> CircuitFitResult:
     """用复数非线性最小二乘拟合 EIS 等效电路。
 
@@ -427,9 +473,11 @@ def fit_circuit(freq, z, model_key: str = "R(RQ)", weighting: str = DEFAULT_WEIG
             else:
                 stderr[spec.name] = float(np.sqrt(variance))
 
-    # 派生量（不参与拟合）：CPE 系数 Q = τ^α/R 与特征频率 f0 = 1/(2πτ)
+    # 派生量（不参与拟合）：RC 的 f0 = 1/(2πRctCdl)；RQ 另有 CPE Q = τ^α/R 与 f0 = 1/(2πτ)
     derived: Dict[str, float] = {}
-    if model_key in ("R(RQ)", "R(RQ)W"):
+    if model_key == "R(RC)":
+        derived["f0_1_Hz"] = float(1.0 / (2.0 * np.pi * params["Rct"] * params["Cdl"]))
+    elif model_key in ("R(RQ)", "R(RQ)W"):
         r_value, tau, alpha = params["Rct"], params["tau"], params["alpha"]
         derived["f0_1_Hz"] = float(1.0 / (2.0 * np.pi * tau))
         derived["Q1"] = float(tau ** alpha / r_value)
