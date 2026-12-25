@@ -12,7 +12,7 @@
 ### 仓库布局重构（根目录只保留 git / md / cmd）
 
 * 根目录不再保留 Python 源码与配置文件：`main.py`、`drtcli.py`、`core/`、`modules/`、
-  `style/` 全部迁入 `src/`；根目录现在只有子目录、`.gitignore`/`.gitattributes`、
+`style/` 全部迁入 `src/`；根目录现在只有子目录、`.gitignore`、
   Markdown 文档和两个 `.cmd` 启动器。
 * 测试夹具与配置迁入 `tests/`（`conftest.py`、`pytest.ini`）；依赖与打包配置迁入
   `packaging/`（`requirements.txt`、`pyproject.toml`、`DRTexpress.spec`、运行时钩子）；

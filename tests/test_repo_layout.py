@@ -10,10 +10,10 @@ def test_repo_root_has_no_python_sources_or_misplaced_configs():
 
     assert not [name for name in files if name.endswith(".py")]
     assert not [name for name in files if name.endswith((".toml", ".ini", ".spec", ".txt"))]
-    allowed = {".gitignore", ".gitattributes"}
+    allowed = {".gitignore"}
     allowed |= {name for name in files if name.endswith((".md", ".cmd"))}
     assert files <= allowed, f"根目录出现了布局之外的文件: {sorted(files - allowed)}"
-    assert {".gitignore", ".gitattributes", "README.md", "CHANGELOG.md",
+    assert {".gitignore", "README.md", "CHANGELOG.md",
             "CODE_REVIEW.md", "Start-DRTexpress.cmd", "drtcli.cmd"} <= files
 
 

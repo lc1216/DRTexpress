@@ -1,3 +1,0 @@
-# Windows 批处理必须保持 CRLF（cmd 对纯 LF 的解析不可靠；测试也按 CRLF 校验）
-*.cmd text eol=crlf
-*.bat text eol=crlf

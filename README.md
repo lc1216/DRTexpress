@@ -132,7 +132,7 @@ drtcli project compare <目录A> <目录B> [--tolerance 1e-9]       # 逐谱逐�
 
 开发说明：
 
-* 目录布局：根目录只保留 `.gitignore`/`.gitattributes`、Markdown 文档与 `.cmd` 启动器；
+* 目录布局：根目录只保留 `.gitignore`、Markdown 文档与 `.cmd` 启动器；
   Python 源码在 `src/`（`main.py`、`drtcli.py`、`core/`、`modules/`、`style/`），
   测试与 pytest 配置在 `tests/`（`conftest.py`、`pytest.ini`），依赖与打包配置在
   `packaging/`（`requirements.txt`、`pyproject.toml`、`DRTexpress.spec`、运行时钩子），

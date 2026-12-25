@@ -5137,7 +5137,10 @@ X-Y-Frame+标签）全部挤在一个方法里。现在拆为：
 | `tests/` | 全部测试 + `conftest.py` + `pytest.ini` |
 | `packaging/` | `requirements.txt`、`pyproject.toml`、`DRTexpress.spec`、`rthook_mplconfig.py` |
 | `docs/` | `Instruction manual.txt` |
-| 根目录（保留） | `.gitignore`、`.gitattributes`、`README.md`、`CHANGELOG.md`、`CODE_REVIEW.md`、`Start-DRTexpress.cmd`、`drtcli.cmd` 与上述子目录 |
+| 根目录（保留） | `.gitignore`、`README.md`、`CHANGELOG.md`、`CODE_REVIEW.md`、`Start-DRTexpress.cmd`、`drtcli.cmd` 与上述子目录 |
+
+* 根目录只保留 `.gitignore` 一个 git 文件；先前为了让 `.cmd` 固定 CRLF 加入的
+  `.gitattributes` 已按用户要求移除（工作副本里的 `.cmd` 仍保持 CRLF）。
 
 同步更新的引用：
 
