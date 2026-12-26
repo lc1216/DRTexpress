@@ -25,7 +25,7 @@ from matplotlib.figure import Figure
 from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QGroupBox,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGroupBox,
     QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -41,12 +41,18 @@ from core.circuit_search import (
 )
 from core.circuit_report import default_report_path, write_fit_report
 from core.io import read_eis
+from modules.circuit_builder import CircuitBuilderDialog, CircuitSchematicView
 
 _LOGGER = logging.getLogger(__name__)
 
+_LEGACY_MODEL_KEYS = tuple(key for _label, key in CIRCUIT_MODEL_CHOICES
+                           if isinstance(key, str))
+# 四个命名模型只用于手动拟合；这里用等价的 DSL 拓扑画原理图（不改变拟合参数名）。
+_LEGACY_SCHEMATIC = dict(zip(_LEGACY_MODEL_KEYS, default_seed_circuits()[:4]))
+
 
 class CircuitPlotPanel(QWidget):
-    """右侧绘图区：Nyquist / Bode / 残差三个视图 + 空状态占位。"""
+    """右侧绘图区：电路原理图 + Nyquist / Bode / 残差三个视图 + 空状态占位。"""
 
     def __init__(self):
         super().__init__()
@@ -67,6 +73,11 @@ class CircuitPlotPanel(QWidget):
         bar.addStretch(1)
         layout.addLayout(bar)
 
+        self.schematic_view = CircuitSchematicView()
+        self.schematic_view.setMinimumHeight(105)
+        self.schematic_view.setMaximumHeight(290)
+        layout.addWidget(self.schematic_view)
+
         self.fig = Figure(figsize=(7, 5), dpi=100)
         self.canvas = FigureCanvas(self.fig)
         layout.addWidget(self.canvas, 1)
@@ -82,6 +93,10 @@ class CircuitPlotPanel(QWidget):
     def set_result(self, result):
         self.result = result
         self.render()
+
+    def set_circuit(self, circuit):
+        """更新右侧上方原理图（模型/候选切换时调用）；None 显示占位。"""
+        self.schematic_view.set_circuit(circuit)
 
     def clear_result(self):
         self.result = None
@@ -129,7 +144,7 @@ class CircuitPlotPanel(QWidget):
                 markersize=5, label="Measured")
         if result is not None:
             ax.plot(np.real(result.z_fit), -np.imag(result.z_fit), "-", color="#D95319",
-                    linewidth=1.8, label=f"Fit: {result.model_key}")
+                    linewidth=1.8, label="Fit")
         ax.set_xlabel("Z' (Ω)", fontweight="bold")
         ax.set_ylabel("-Z'' (Ω)", fontweight="bold")
         ax.set_title("EIS Nyquist — measured" + (" + fit" if result is not None else ""),
@@ -232,6 +247,7 @@ class ModCircuitFit(QWidget):
         self._auto_running = False
         self._active_candidate_index = None
         self.last_report_path = None
+        self._custom_model_indices = set()
         self.plot_panel = CircuitPlotPanel()
         self._init_ui()
 
@@ -286,6 +302,13 @@ class ModCircuitFit(QWidget):
         self.lbl_model_desc.setWordWrap(True)
         self.lbl_model_desc.setStyleSheet("color: #4B5563;")
         gm.addWidget(self.lbl_model_desc)
+        self.btn_builder = QPushButton("🧩 Circuit Builder / Set My Circuit...")
+        self.btn_builder.setToolTip(
+            "打开可视化电路设置控件：选择元件（R/C/L/CPE/W/Ws/Wo），增删并设置串/并联，"
+            "实时查看电路原理图；接受后自动用你的电路做 fit_network 多起点拟合。"
+        )
+        self.btn_builder.clicked.connect(self._open_circuit_builder)
+        gm.addWidget(self.btn_builder)
 
         gm.addWidget(QLabel("<b>Weighting:</b>"))
         self.dd_weighting = QComboBox()
@@ -493,7 +516,9 @@ class ModCircuitFit(QWidget):
     def _on_model_changed(self, *_):
         key = self.dd_model.currentData() if hasattr(self, "dd_model") else None
         if isinstance(key, (Element, Series, Parallel)):
-            description = (f"扩展预设（通用 DSL）：{key.formula}\n"
+            custom = self.dd_model.currentIndex() in self._custom_model_indices
+            prefix = "自定义电路" if custom else "扩展预设"
+            description = (f"{prefix}（通用 DSL）：{key.formula}\n"
                            f"{len(key.params)} 个拟合参数；Run Circuit Fit 用 fit_network "
                            "自动多起点。（Auto Build 可继续自动扩展其它拓扑）")
         else:
@@ -501,7 +526,66 @@ class ModCircuitFit(QWidget):
             description = model.description if model else ""
         if hasattr(self, "lbl_model_desc"):
             self.lbl_model_desc.setText(description)
+        if hasattr(self, "plot_panel"):
+            self.plot_panel.set_circuit(self._schematic_for_model_key(key))
         self._invalidate_fit()
+
+    def _schematic_for_model_key(self, key):
+        """把 dd_model 的 data（命名 key 或 CircuitNode）映射为可用于画图的节点。"""
+        if isinstance(key, (Element, Series, Parallel)):
+            return key
+        return _LEGACY_SCHEMATIC.get(key)
+
+    def _circuit_for_builder(self):
+        """自定义设置对话框的初始电路：优先当前自动候选，其次是当前模型。"""
+        index = self._active_candidate_index
+        if (self.search_result is not None and index is not None
+                and 0 <= index < len(self.search_result.candidates)):
+            candidate = self.search_result.candidates[index]
+            if candidate.circuit is not None:
+                return candidate.circuit
+        return self._schematic_for_model_key(self.dd_model.currentData())
+
+    def _ensure_custom_model_item(self, circuit) -> int:
+        """把自定义电路放入模型下拉框（与已有 DSL 项同构时复用），返回索引。"""
+        for index in range(self.dd_model.count()):
+            data = self.dd_model.itemData(index)
+            if (isinstance(data, (Element, Series, Parallel))
+                    and data.canonical == circuit.canonical):
+                return index
+        self.dd_model.addItem(
+            f"🧩 自定义电路（{len(circuit.params)} 个参数）", circuit)
+        index = self.dd_model.count() - 1
+        self._custom_model_indices.add(index)
+        self.dd_model.setItemData(index, circuit.formula, Qt.ItemDataRole.ToolTipRole)
+        return index
+
+    def _use_custom_circuit(self, circuit, *, fit: bool = True) -> bool:
+        """选用用户设置的电路；fit=True 且数据已加载时立即运行 fit_network。"""
+        index = self._ensure_custom_model_item(circuit)
+        self.dd_model.setCurrentIndex(index)
+        self.log_ready.emit(
+            f"🧩 已设置自定义电路: {circuit.formula} "
+            f"({len(circuit.params)} 个参数)"
+        )
+        if fit and self.freq is not None:
+            return self._run_fit()
+        return True
+
+    def _open_circuit_builder(self):
+        if self._auto_running:
+            self.log_ready.emit("⚠️ 自动建电路搜索仍在运行，请先取消或等待完成。")
+            return
+        initial = self._circuit_for_builder()
+        dialog = CircuitBuilderDialog(self, circuit=initial)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            circuit = dialog.circuit()
+        except Exception as exc:               # noqa: BLE001 - 错误反馈到日志
+            self.log_ready.emit(f"❌ 自定义电路无效: {exc}")
+            return
+        self._use_custom_circuit(circuit, fit=True)
 
     def _on_options_changed(self, *_):
         if hasattr(self, "table_candidates") and not self._auto_running:
@@ -636,7 +720,7 @@ class ModCircuitFit(QWidget):
         self.btn_auto_cancel.setEnabled(self._auto_running)
         for widget in (self.btn_load, self.dd_model, self.dd_weighting, self.cb_robust,
                        self.btn_fit, self.cb_auto_expand, self.cb_auto_drt,
-                       self.cb_auto_thorough, self.table_candidates):
+                       self.cb_auto_thorough, self.table_candidates, self.btn_builder):
             widget.setEnabled(not self._auto_running)
         self.btn_export_candidates.setEnabled(
             (not self._auto_running) and self.search_result is not None
@@ -674,6 +758,9 @@ class ModCircuitFit(QWidget):
         self.lbl_candidate_detail.setText(message)
         self.btn_export_candidates.setEnabled(False)
         self._clear_report_state()
+        if hasattr(self, "plot_panel"):
+            self.plot_panel.set_circuit(
+                self._schematic_for_model_key(self.dd_model.currentData()))
 
     def _start_auto_search(self):
         if self._auto_running:
@@ -832,6 +919,7 @@ class ModCircuitFit(QWidget):
     def _apply_candidate(self, candidate, index: int):
         self.lbl_candidate_detail.setText(self._candidate_details(candidate, index))
         self._active_candidate_index = index
+        self.plot_panel.set_circuit(candidate.circuit)
         if candidate.result is None:
             self.fit_result = None
             self._clear_table("Selected candidate failed to fit.")

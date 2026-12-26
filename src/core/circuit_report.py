@@ -24,6 +24,7 @@ import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
+from core.circuit_schematic import circuit_schematic_base64
 from core.circuit_search import CircuitCandidate, CircuitSearchResult
 
 FLAG_EXPLANATIONS: Dict[str, str] = {
@@ -246,6 +247,7 @@ def build_fit_report_html(search_result: CircuitSearchResult, selected_index: in
     nyquist = _plot_nyquist(result)
     bode = _plot_bode(result)
     residual = _plot_residuals(result)
+    schematic = circuit_schematic_base64(candidate.circuit)
     flags_html = _flags_section(candidate.flags)
     feasible_note = "" if candidate.feasible else (
         '<p class="warn"><strong>该候选 feasible=False</strong>：优化器报告不收敛或无有限指标，'
@@ -319,6 +321,9 @@ origin = <code>{_esc(candidate.origin)}</code></p>
 <h2>2. 所选电路与拟合结果</h2>
 <p><strong>电路公式：</strong><span class="formula">{_esc(candidate.formula)}</span></p>
 <p><strong>规范形式：</strong><code>{_esc(candidate.canonical)}</code></p>
+<figure><img alt="Equivalent circuit" src="data:image/png;base64,{schematic}">
+<figcaption>所选候选的等效电路原理图：R 为锯齿、C 为平行极板、Q 为标有 CPE 的方框、
+L 为线圈、W/Ws/Wo 为标有相应符号的方框；元件上方是参数名 tag。</figcaption></figure>
 <div class="metrics">
 <div class="metric"><div class="k">R²</div><div class="v">{_num(result.r2, 7)}</div></div>
 <div class="metric"><div class="k">RMSE</div><div class="v">{_num(result.rmse)} Ω</div></div>

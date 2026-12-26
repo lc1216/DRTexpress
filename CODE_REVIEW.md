@@ -6261,3 +6261,97 @@ flags 只剩 residual_structure——残差仍有轻微系统结构，**不是�
   不能仅凭 flag 断定模型缺项；最小/最大频率范围改变时最低 20% 点的实际位置会变。
 * Thorough 是有限邻域（加/换一个元件）3 轮，不是任意嵌套图枚举；如果右端物理过程
   需要 Gerischer/传输线/更高阶扩散，现有 DSL 仍表达不了，需未来扩展元件库。
+
+---
+
+# 89. 原理图显示与自定义电路设置控件（“除了公式，还要电路图并可设图拟合”）
+
+## 89.1 需求与拆分
+
+用户反馈：图例/候选详情只有很长的符号公式（例如
+`L1 + (Q(Q1) ∥ R1) + (Q(Q2) ∥ R2) + Q(Q3) + Rs + Ws(D1)`），希望：
+1. 除了符号公式还显示**电路原理图**；
+2. 增加**电路图设置控件**，可按自己设置的电路进行拟合（不只是自动搜索）；
+3. 自动拟合仍保留。
+
+实现分为四层：core 原理图渲染器、Qt 原理图显示控件、自定义电路构建对话框、主界面/报告接入。
+没有改拟合算法或 BIC 排序，只是让模型拓扑“可见、可编辑、可再次拟合”。
+
+## 89.2 原理图渲染器 `core/circuit_schematic.py`
+
+* **递归块布局**：把任意 `CircuitNode` 递归算成 `_Block(width, height, draw)`，两端口在块中心
+  左右两侧；Series 子块水平排列 + 导线，Parallel 子块上下堆叠 + 左右竖向母线，母线通过水平
+  导线接到每个子块端口。每个子块内部仍是同一套块坐标，所以任意 Series/Parallel 嵌套都可画。
+* **符号**：R 锯齿 + 引线；C 两块极板；L 四段弧形线圈；CPE(Q) 方框内标 `CPE`；
+  W/Ws/Wo 方框内标对应记号；每个元件上方标 `tag`（Rs、Cdl、Q1、W1、D1…）。图上不画拟合值，
+  避免数值变化后需要重绘；参数值与标准误差仍在参数表/报告中。
+* **输出**：`draw_circuit(circuit) -> Figure`（不经过 pyplot 全局 backend），
+  `circuit_schematic_png(circuit, dpi=140) -> bytes`（FigureCanvasAgg + BytesIO），
+  `circuit_schematic_base64(circuit, dpi=120) -> str`（纯 base64，不含 data URI 前缀）。
+  HTML 报告用 base64 直接嵌入，Qt 用 `QPixmap.loadFromData(png, "PNG")`。
+* **图例**：Nyquist 的拟合线标签从 `Fit: {result.model_key}`（长符号公式，挤满图例）改成
+  固定 `"Fit"`；完整公式仍由模型描述、候选详情、报告显示。这是用户截图里图例很长的直接修复。
+* **验证**：`tests/test_circuit_schematic.py` 3 项——15 个种子全部能渲染且每个元件 tag 出现在
+  图中、PNG magic；嵌套 Series/Parallel + 全部 7 种符号；Series 与 Parallel 同元件集合的
+  PNG 不同、base64 解码后仍是 PNG。测试环境用 `pytest` 夹具的 qapp 之外，core 渲染器完全不依赖 Qt。
+
+## 89.3 Qt 原理图与自定义构建器 `modules/circuit_builder.py`
+
+* `CircuitSchematicView(QWidget)`：持有 `circuit`、内部 `QPixmap`；`set_circuit(None)` 清空；
+  `paintEvent` 按当前窗口大小等比缩放居中并画边框；`sizeHint` 根据 PNG 宽高比动态给高度
+  （R∥C 这类高窄图分到更高，长链图更矮，限制 120~260 px）；`has_pixmap()` 供测试。
+* 主界面 `CircuitPlotPanel` 在 View 工具条下、Figure 上方加入 `schematic_view`；
+  `set_circuit()` 由 `ModCircuitFit._on_model_changed`、`_apply_candidate`、`_clear_auto_results`
+  调用。命名模型（`R(RC)` 等）通过 `default_seed_circuits()[:4]` 的等价 DSL 拓扑显示；
+  扩展预设/自定义直接是 CircuitNode；候选被清空/Weighting 变化时回到当前手动模型图。
+* `CircuitBuilderDialog`：
+  - 打开入口是模型组中的 `🧩 Circuit Builder / Set My Circuit...`；初始电路优先当前选中的自动
+    候选（若 `_active_candidate_index` 有效），否则当前模型，没有时回退到 seed 0；
+  - 15 个种子在下拉框作为模板；树用 `QTreeWidget` 显示 Series/Parallel 组与 Elements；
+  - **草稿树** `_DraftGroup(kind, children)` 允许 Parallel 暂时只有 1 个元件。否则
+    `parallel()` 会按 DSL 规则折叠该孩子，导致“新建并联支路后马上又被选中它的第二个元件”成为
+    不可能。`_draft_to_circuit()` 在预览/接受时才经 DSL `series()`/`parallel()` 规范化，
+    单子 Parallel 自动折叠为它唯一的孩子（DSL 仍严格 ≥2 个分支）；
+  - 添加语义：选中 Series/Parallel 组 → 追加到该组；选中 Element → 追加到其父组；顶层根始终
+    是 Series 草稿组。`New parallel branch` 总是追加一个仅含所选元件的 P 组到顶层，并自动选中它，
+    接着 Add element 就形成同一支路的多个并联元件。`Remove selected` 不能删根组，且至少保留
+    一个元件；删除后叶子组通过 `_prune_empty_draft_groups` 清掉，空/单子组自然折叠；
+  - 命名：`_fresh_element(circuit, kind)` 检查全电路 `params` 名，与已有参数名不相交才使用
+    R1/R2、C1/C2、Q1/Q2(alpha1/alpha2)、W1(sigma_w1)、D1(R_D1/tau_D1)...；没有手工改名 UI
+    （自动名足够定位参数表/报告中的值）；
+  - 预览：右侧 `CircuitSchematicView` + 当前 `formula`/`canonical`/参数数实时刷新；
+  - 接受：`_use_custom_circuit()` 调用 `_ensure_custom_model_item()` 选择/新增模型下拉项
+    `🧩 自定义电路（p 参数）`（`itemData` 是 CircuitNode，tooltip 为完整公式）；若同 canonical
+    的已有 DSL 项就直接复用（不会重复插入）。`fit=True` 且已加载数据时立即 `_run_fit()`，
+    所以走的是已有的 `fit_network()` 多起点路径，并沿用当前 Weighting/Robust；不是只选一个种子。
+  - 自动搜索运行中 `btn_builder` 与其它控件一起被 `_set_auto_running` 禁用；结束后恢复。
+* 报告：`build_fit_report_html` 在“2. 所选电路与拟合结果”里插入
+  `<figure><img alt="Equivalent circuit" src="data:image/png;base64,...">`，现在报告共 4 张内嵌 PNG；
+  原三张 Nyquist/Bode/相对残差位置不变。测试断言更新为 4 并检查 alt/中文图注/原理图。
+* UI 测试更新：`test_circuit_fit_ui_auto.py` 断言默认原理图、切扩展预设后图随动、
+  自动候选的图和 PNG、自动搜索过程中 builder 被锁/结束后恢复、报告 4 张图；
+  新 `test_circuit_builder.py` 两项：
+  1. 从 R(RC) 开始：Add Q 两次 → Q1/Q2 和 alpha1/alpha2；新建 W 支路再 Add Wo → 找出真正的
+     W∥Wo Parallel；删除 Wo→折叠；根不能删；预设 7 加载；期间预览 pixmap 有效。
+  2. monkeypatch 假对话框返回 `Rx+(Ry∥Cy)`，主界面真实 `_open_circuit_builder()` → 自动加入
+     `🧩 自定义电路` 项 → `fit_network()` 精确恢复参数（R²≈1）→ 再次 ensure 同电路不重复添加。
+
+## 89.4 已知边界
+
+* 原理图是**拓扑图**，不显示参数值/单位/拟合误差；这些在参数表和报告里，避免绘图与数值耦合。
+  图里元件 tag 只标名字（Q1、W1、D1 等），CPE/Ws/Wo 通过方框内记号区分。
+* 构建器的“新建”操作目前是：给任意已有 Series/Parallel 组添加 Element，或在顶层 Series
+  新建 Parallel 支路；不会从零创建“Parallel 中嵌套的新 Series 子组”或嵌套 Parallel 的新层。
+  已有预设/自定义中的嵌套结构可被载入、查看和增删叶子/组；任意复杂嵌套仍可用 DSL API
+  （`series()`/`parallel()` + `fit_network()`）。这满足常见 EIS（串联 Rs + 若干支路）的编辑，
+  但不应宣称是完整图形化任意图编辑器。
+* 构建器自动给参数 tag，不支持重命名或设置初值/边界；用户若需与旧模型精确参数名对应，
+  可在代码中构造 DSL 或先选同 tag 的预设作模板。
+* 对话框大图预览按窗口宽度等比缩放；非常长的链路图在左侧 470 px 底部可能偏小（可拉宽窗口/
+  用对话框右侧大预览看）。Qt offscreen 测试缺中文字体只影响截图外观，不影响文本断言。
+* 报告因此比之前多一张 PNG（约几 KB~几十 KB）；仍自包含、无外链。原理图用 `bbox_inches=tight`
+  生成，长图在浏览器中会按 max-width:100% 缩放。原理图不是拟合/物理正确性的证据，只是拓扑展示。
+
+全量回归：`python -m pytest -c tests\pytest.ini -m "slow or not slow" -q --tb=short`
+—— **通过**：855 项（853 passed、1 xfailed、1 skipped），退出码 0。
+`tools/lint_probe.py` 0/0/0；本轮电路/原理图/构建器/报告/UI/布局定向测试全部通过。

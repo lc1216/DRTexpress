@@ -43,7 +43,9 @@ def test_report_has_summary_parameters_metrics_and_embedded_figures():
         assert name in report
     for marker in ("R²", "RMSE", "chi2/dof", "BIC", "AICc", "Std. Error"):
         assert marker in report
-    assert report.count("data:image/png;base64,") == 3
+    assert report.count("data:image/png;base64,") == 4
+    assert 'alt="Equivalent circuit"' in report
+    assert "等效电路原理图" in report
     assert "候选排名" in report
     assert "自动诊断未发现上述 flags" in report
 
@@ -98,7 +100,7 @@ def test_write_fit_report_and_default_report_path(tmp_workdir):
     assert written == str(target)
     assert "fixed-time" in text
     assert "EIS-p-1.csv" in text
-    assert text.count("data:image/png;base64,") == 3
+    assert text.count("data:image/png;base64,") == 4
 
     source = tmp_workdir / "EIS-p-1.csv"
     assert default_report_path(source) == str(

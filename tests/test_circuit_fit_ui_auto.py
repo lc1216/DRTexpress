@@ -44,6 +44,8 @@ def test_module_has_extended_circuit_presets_and_can_fit_one(qapp, tmp_workdir):
     seeds = default_seed_circuits()
     assert module.dd_model.count() == 4 + len(seeds[4:]) == 15
     assert module.lbl_weighting_hint.isHidden() is True
+    assert module.plot_panel.schematic_view.has_pixmap() is True
+    assert module.plot_panel.schematic_view.circuit.formula == "(Cdl ∥ Rct) + Rs"
 
     module.cb_auto_thorough.setChecked(True)
     thorough = module._build_auto_config()
@@ -63,6 +65,7 @@ def test_module_has_extended_circuit_presets_and_can_fit_one(qapp, tmp_workdir):
     assert matches, "扩展预设应当在下拉框中"
     module.dd_model.setCurrentIndex(matches[0])
     assert "通用 DSL" in module.lbl_model_desc.text()
+    assert module.plot_panel.schematic_view.circuit.formula == preset.formula
 
     q = 1e-3 ** 0.85 / 150.0
     mapping = {"L0": 1e-5, "Rs": 10.0, "Rct": 150.0, "Q1": q, "alpha1": 0.85}
@@ -76,6 +79,9 @@ def test_module_has_extended_circuit_presets_and_can_fit_one(qapp, tmp_workdir):
     assert module.fit_result.params["L0"] == pytest.approx(1e-5, rel=1e-3)
     assert module.table_params.rowCount() == 5       # 5 个拟合参数，无旧模型派生量
     assert module.btn_export_fit.isEnabled()
+    legend = module.plot_panel.fig.axes[0].get_legend()
+    assert legend is not None
+    assert [text.get_text() for text in legend.get_texts()] == ["Measured", "Fit"]
 
 
 def test_auto_build_runs_in_background_shows_ranked_candidate_and_exports(
@@ -113,6 +119,7 @@ def test_auto_build_runs_in_background_shows_ranked_candidate_and_exports(
     assert module.btn_auto_search.isEnabled() is False
     assert module.btn_auto_cancel.isEnabled() is True
     assert module.btn_load.isEnabled() is False
+    assert module.btn_builder.isEnabled() is False
     assert module.progress_auto.isHidden() is False
 
     _wait_for_worker(qapp, module, 30000)
@@ -126,11 +133,15 @@ def test_auto_build_runs_in_background_shows_ranked_candidate_and_exports(
     assert module.table_params.rowCount() == 3       # RC 的 3 个参数（通用 derived 为空）
     assert module.table_params.item(0, 1).text()
     assert module.plot_panel.result is module.fit_result
+    assert module.plot_panel.schematic_view.circuit.formula == rc.formula
+    assert module.plot_panel.schematic_view.has_pixmap() is True
+    assert module._circuit_for_builder().formula == rc.formula
     assert module.btn_export_fit.isEnabled() is True
     assert module.btn_export_candidates.isEnabled() is True
     assert module.btn_auto_search.isEnabled() is True
     assert module.btn_auto_cancel.isEnabled() is False
     assert module.btn_load.isEnabled() is True
+    assert module.btn_builder.isEnabled() is True
     assert "Done:" in module.lbl_auto_status.text()
     assert rc.formula in module.lbl_candidate_detail.text()
     assert "rel. RMSE=" in module.lbl_candidate_detail.text()
@@ -141,7 +152,9 @@ def test_auto_build_runs_in_background_shows_ranked_candidate_and_exports(
     assert module.last_report_path == str(report_path)
     report_text = report_path.read_text(encoding="utf-8")
     assert rc.formula in report_text and "EIS-p-1.csv" in report_text
-    assert report_text.count("data:image/png;base64,") == 3
+    assert report_text.count("data:image/png;base64,") == 4
+    assert 'alt="Equivalent circuit"' in report_text
+    assert "等效电路原理图" in report_text
     assert module.btn_save_report.isEnabled() is True
     assert module.btn_open_report.isEnabled() is True
     assert "auto-saved" in module.lbl_report_status.text()

@@ -536,7 +536,21 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
 
    模型下拉框后面还列出 **11 个扩展预设**（共 15 个可选拓扑），覆盖 `L+R(RQ)`、`L+R(RC)`、
    2×RC、RC+RQ、`R(RC)W`、RC/RQ+`Ws`/`Wo`、2×RQ+W 等，由电路 DSL（元件 R/C/L/CPE(Q)/W/Ws/Wo）
-   构造，选择后点 `Run Circuit Fit` 即走通用 `fit_network()` 拟合。更自由的组合用下方 Auto Build。
+   构造，选择后点 `Run Circuit Fit` 即走通用 `fit_network()` 拟合。更自由的组合用下方 Auto Build
+   或下面的电路设置控件。
+
+   **电路原理图**：右侧绘图区上方始终显示当前模型或所选自动候选的真实原理图（电阻锯齿、
+   电容极板、CPE 方框、线圈、W/Ws/Wo 方框，上方标元件 tag），切换模型/候选时同步刷新；
+   Nyquist 图例只显示 `Fit`，完整公式仍显示在左侧描述、候选详情与报告中（不再把长公式塞进图例）。
+
+   **自定义电路设置（`🧩 Circuit Builder / Set My Circuit...`）**：打开可视化电路构建对话框，
+   右侧实时显示原理图和公式，左侧树展示串/并联结构。可从 15 个预设载入起点（若当前已选中
+   自动候选，则默认用该候选作为起点）；在元件类型下拉框选 R/C/L/CPE(Q)/W/Ws/Wo 后，选树中的
+   Series/Parallel 组点 `＋ Add element` 添加元件（选中元件时加入其父组）；`＋ New parallel branch`
+   在顶层新建并行支路（随后选中该 Parallel 组再 Add element 即形成真正并联）；`🗑 Remove selected`
+   删除元件/子组。参数名自动去重（如 Q1→alpha1、Q2→alpha2；W/Ws/Wo 使用 sigma_w*/R_D*/tau_D*）。
+   点 `✅ Use Circuit & Fit` 后，该电路加入模型下拉框（`🧩 自定义电路`），在已加载数据时立即用
+   当前 Weighting/Robust 选项调用 `fit_network()` 多起点拟合，而不只是套用 15 个预设。
 3. **选择选项**：
    * `Weighting`：`Modulus（1/|Z|）`（默认；高低频阻抗量级相差大时更均衡）、`Uniform（等权）`、
      `Proportional（1/|Z|²）`；
@@ -563,13 +577,13 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
    finalists=8、精修 32 起点；本机 72 点 Cs 谱常见约 1~2 分钟（EIS-p-1 实测 98.5 秒），
    后台运行，可取消）。标准模式为 6 / 10 / 1 轮 / 64 个候选 / 16 精修起点。
 3. 完成后 `Candidates` 表列出 `# / Circuit / BIC / R² / p`；**点击任意候选行**，左侧 `Fit Results`
-   与右侧 Nyquist/Bode/Residuals 切到该候选，下方详情显示完整公式、BIC、ΔBIC、AICc、**rel. RMSE**、
+   与右侧原理图、Nyquist/Bode/Residuals 切到该候选，下方详情显示完整公式、BIC、ΔBIC、AICc、**rel. RMSE**、
    feasible、refined、origin 与 **flags**（warning）。表格可滚动查看前若干名。
 4. **自动生成分析报告**：搜索完成并选中候选后，自动在源文件同目录写出
    `<源文件名>_EIS_Analysis_Report.html`（切换候选会按当前候选用同名文件更新）；状态行显示
    `Analysis report: ... (auto-saved)`。报告是自包含 HTML（无外链资源），包含：数据与搜索概况、
    所选电路公式/规范形式、R²/RMSE/相对 RMSE/χ²/dof/BIC/AICc、参数 ± 标准误差与相对标准误差、
-   自动诊断 flags 及中文解释、完整候选排名表、内嵌的 Nyquist/Bode/相对残差 PNG 图、
+   自动诊断 flags 及中文解释、完整候选排名表、内嵌的所选候选电路原理图与 Nyquist/Bode/相对残差 PNG 图、
    搜索预算/方法/可复现信息与解释边界。**`💾 Save Analysis Report As...`** 可另存到指定位置，
    **`📄 Open Report`** 用系统默认浏览器打开当前报告。
 5. **`💾 Export Candidate Ranking CSV...`** 保存全部候选（Circuit/BIC/AICc/ΔBIC/R²/参数/Flags/Origin 等），
@@ -650,6 +664,13 @@ warm = fit_network(freq_hz, z_complex, circuit,
 * 参数名由工厂生成且全网必须唯一：`R("Rs")→Rs`、`C("Cdl")→Cdl`、`Q("Q1")→Q1/alpha1`、
   `W("W1")→sigma_w1`、`Ws("D1")/Wo("D1")→R_D1/tau_D1`。`series()`/`parallel()` 会展开嵌套、
   按 canonical 排序去重；`node.formula` 是可读公式，`node.canonical`/`node.structure` 适合去重。
+* 原理图渲染位于 `src/core/circuit_schematic.py`（不依赖 Qt）：`draw_circuit(circuit)` 返回
+  Matplotlib `Figure`，`circuit_schematic_png(circuit, dpi=...)` 返回 PNG 字节，
+  `circuit_schematic_base64(...)` 返回纯 base64（HTML 报告内嵌用）。递归块布局支持任意
+  Series/Parallel 嵌套；元件画 R 锯齿、C 极板、CPE 方框、L 线圈、W/Ws/Wo 方框并标注 tag。
+  界面右侧原理图控件是 `modules.circuit_builder.CircuitSchematicView`；自定义电路设置对话框
+  为同模块的 `CircuitBuilderDialog`，接受后的 `circuit()` 返回标准 DSL 节点，可直接传给
+  `fit_network()`。
 * DSL 与 `fit_network` 同时是核心编程接口与界面拟合后端（15 个预设 + Auto Build 的后台搜索）。
 
 #### 自动建电路/自动选模（P3，核心编程接口）

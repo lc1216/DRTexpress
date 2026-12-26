@@ -139,6 +139,19 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
    - R(RQ)W: Rs + Rct/(1+(jωτ)^α) + σw/√(jω)，一个 ZARC 支路再串半无限 Warburg。
    模型下拉框还提供 11 个扩展预设 (共 15 个)：L+RC/RQ、2×RC、RC+RQ、
    R(RC)W、RC/RQ+Ws/Wo、2×RQ+W 等，元件来自 R/C/L/CPE(Q)/W/Ws/Wo。
+   - 右侧绘图区上方始终显示当前模型或所选自动候选的电路原理图 (R 锯齿、C 极板、CPE 方框、
+     L 线圈、W/Ws/Wo 方框，上方标参数名 tag)；Nyquist 图例只显示 Fit，完整公式仍在
+     左侧描述/候选详情/报告里。
+   - 自定义电路设置控件: 点击 "🧩 Circuit Builder / Set My Circuit..." 打开对话框。
+     右侧实时显示原理图和公式，左侧树列出串/并联结构；可从 15 个预设载入起点，
+     若当前选中了自动候选则以该候选为起点。选择元件类型 (R/C/L/CPE(Q)/W/Ws/Wo) 后：
+        * 选中 Series/Parallel 组，点 "＋ Add element" 把元件加入该组；
+        * "＋ New parallel branch" 在顶层新开并联支路，再选中新 Parallel 组继续 Add element
+          添加第二个元件即可形成真正并联 (单个待建支路会在 DSL 转换时折叠为元件)；
+        * "🗑 Remove selected" 删除所选元件/子组 (根组至少保留一个元件)。
+        参数名自动去重 (Q1→alpha1、Q2→alpha2；W/Ws/Wo 自动用 sigma_w*/R_D*/tau_D*)。
+        点 "✅ Use Circuit & Fit" 后该电路成为模型下拉框中的 "🧩 自定义电路" 并在已加载数据时
+        立即用 fit_network() 多起点拟合 (继续使用当前 Weighting/Robust 选项)。
 3. 选择加权与损失:
    - Weighting 默认 Modulus (1/|Z|)；可选 Uniform (等权) 或 Proportional (1/|Z|²)；
    - 勾选 "Robust loss (soft-L1, 抗离群点)" 可减小个别离群频点的影响。
@@ -160,7 +173,7 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
      3 轮扩展、最多 160 个候选/finalists=8/精修 32 起点；更慢 (本机约 1~2 分钟)
      但允许 9~10 元件，可补上 Nyquist 右端低频上翘所需的 RC/CPE/扩散支路；
    - 候选表列为 # / Circuit / BIC / R² / p。点击任一候选行，左侧参数表、指标与右侧
-     Nyquist/Bode/Residuals 切换到该候选；下方显示公式、BIC、ΔBIC、AICc 与 flags 警告；
+     原理图、Nyquist/Bode/Residuals 切换到该候选；下方显示公式、BIC、ΔBIC、AICc 与 flags 警告；
    - "💾 Export Candidate Ranking CSV..." 导出全部候选排名与参数；"💾 Export Fit CSV..."
      导出当前选中候选的逐频点拟合曲线；
    - Auto Build 固定用 linear loss 计算 BIC/AICc (Robust loss 只用于手动 Run Circuit Fit)；
@@ -170,7 +183,7 @@ DRTexpress 是一款面向电化学阻抗谱 (EIS) 的高性能弛豫时间分�
      "<源文件名>_EIS_Analysis_Report.html" (切换候选会按当前候选更新同名报告)；
    - 报告含数据/搜索概况、所选电路公式、R2/RMSE/相对 RMSE/chi2/dof/BIC/AICc、
      参数 ± 标准误差与相对标准误差、诊断 flags 及解释、全部候选排名表、
-     内嵌 Nyquist/Bode/残差图、搜索预算/方法与解释边界；
+     内嵌所选候选的电路原理图、Nyquist/Bode/残差图、搜索预算/方法与解释边界；
    - 状态行显示 "Analysis report: ... (auto-saved)"；点 "💾 Save Analysis Report As..."
      可另存 HTML，点 "📄 Open Report" 用系统浏览器打开当前报告；
    - 报告是自动拟合辅助材料，不能代替物理机理、重复性与残差判断。

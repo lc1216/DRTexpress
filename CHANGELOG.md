@@ -9,6 +9,32 @@
 
 ## Unreleased
 
+### 等效电路原理图与自定义电路设置控件
+
+* 新增 `src/core/circuit_schematic.py`（不依赖 Qt）：把任意电路 DSL（Series/Parallel 嵌套，
+  R/C/L/CPE(Q)/W/Ws/Wo）递归画成两端口原理图——Series 水平排列并用导线连接，Parallel
+  上下堆叠并有左右母线，元件符号带 tag 标签。提供 `draw_circuit()`、
+  `circuit_schematic_png()` 与 `circuit_schematic_base64()`。
+* 拟合界面右侧绘图区上方新增 `CircuitSchematicView` 原理图控件：随手动模型/扩展预设/所选自动候选
+  实时刷新（切换候选时显示该候选的拓扑）；清空候选或改 Weighting 时回到当前模型图。
+  Nyquist 图例从很长的 `Fit: <符号公式>` 改成短 `Fit`；完整公式仍显示在模型描述、
+  候选详情/诊断和报告里。
+* 新增 **`🧩 Circuit Builder / Set My Circuit...`**：打开自定义电路设置对话框。
+  - 左侧树展示 Series/Parallel 结构与元件；右侧实时显示原理图和公式；
+  - 可从 15 个预设载入起点；若已选中自动候选，对话框默认以该候选为起点；
+  - 选择 R/C/L/CPE(Q)/W/Ws/Wo 后，对所选 Series/Parallel 组 `Add element`（选中元件则加入
+    父组）；`New parallel branch` 新建顶层并联支路；`Remove selected` 删除子元件/组；
+  - 参数 tag 自动保持全网唯一（Q1/Q2、alpha1/alpha2、sigma_w1、R_D1/tau_D1 等）；
+  - `Use Circuit & Fit` 将结果放进模型下拉框（`🧩 自定义电路`）并用当前 Weighting/Robust
+    调用 `fit_network()` 自动多起点拟合；自动搜索运行中构建按钮被禁用。
+* HTML 分析报告在“所选电路”章节内嵌所选候选的等效电路原理图（报告现共 4 张内嵌 PNG：
+  原理图 + Nyquist + Bode + 相对残差）。
+* 测试：新增 `tests/test_circuit_schematic.py`（3 项：15 个种子全部渲染/标签、嵌套 + 全部
+  元件符号、Series/Parallel 图不同 + base64 PNG）与 `tests/test_circuit_builder.py`
+  （2 项：增删/新建并联支路/自动命名/预设、Builder 接受后真实 fit_network 拟合）；
+  更新报告与 UI 测试的 4 张图断言和原理图随模型/候选切换的断言。README/使用手册/
+  CODE_REVIEW §89 已更新。
+
 ### 修复 Nyquist 右端低频下垂：tail flag + 更深的 Thorough 搜索
 
 * 新增 `low_frequency_tail_misfit` 诊断 flag：最低 20% 频率点的相对残差 RMS >3% 时触发；
