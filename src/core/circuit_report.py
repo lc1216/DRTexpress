@@ -35,6 +35,8 @@ FLAG_EXPLANATIONS: Dict[str, str] = {
                            "R² 可能仍被大阻抗点抬高，请查看相对残差图并考虑 Weighting=Modulus。",
     "high_correlation": "参数强相关（|相关系数|>0.98），不宜脱离其它参数单独解释。",
     "residual_structure": "按频率排序的归一化残差仍有强 lag-1 自相关，提示模型缺项或系统误差；请结合残差图并比较其它候选。",
+    "low_frequency_tail_misfit": "最低 20% 频率点的相对残差 RMS >3%：Nyquist 图右侧低频端仍不贴合；"
+                                  "可能缺少串联 C/CPE、有限扩散等低频元件，或搜索预算不足。",
     "duplicate_tau": "两个支路的时间常数比值 <2，可能过度参数化或不可区分。",
     "tau_outside_band": "支路 τ 超出测量频段两端 10 倍以上，属于外推，需谨慎。",
 }

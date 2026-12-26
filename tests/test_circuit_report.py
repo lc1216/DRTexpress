@@ -52,7 +52,8 @@ def test_report_renders_diagnostics_and_rejects_invalid_selection():
     result = _rc_case()
     best = result.best
     flagged = replace(
-        best, flags=("residual_structure", "high_correlation", "high_relative_error"))
+        best, flags=("residual_structure", "high_correlation", "high_relative_error",
+                     "low_frequency_tail_misfit"))
     flagged_result = replace(result, candidates=[flagged])
     report = build_fit_report_html(flagged_result, 0, source_name="EIS-p-1.csv")
     assert "residual_structure" in report
@@ -60,6 +61,7 @@ def test_report_renders_diagnostics_and_rejects_invalid_selection():
     assert "high_correlation" in report
     assert "参数强相关" in report
     assert "按 |Z| 归一化" in report
+    assert "最低 20% 频率点" in report
 
     with pytest.raises(IndexError):
         build_fit_report_html(result, 99)

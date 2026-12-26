@@ -98,6 +98,13 @@ def test_diagnose_fit_flags_boundary_uncertainty_correlation_and_structure():
     structured = replace(result, residuals=trend)
     assert "residual_structure" in diagnose_fit(structured, node)
 
+    tail_length = max(5, n // 5)
+    low_order = np.argsort(result.freq)[:tail_length]
+    tail_residuals = np.asarray(result.residuals, dtype=complex).copy()
+    tail_residuals[low_order] = 0.05 * np.abs(result.z_exp[low_order])
+    assert "low_frequency_tail_misfit" in diagnose_fit(
+        replace(result, residuals=tail_residuals), node)
+
 
 def test_characteristic_times_for_rc_rq_and_diffusion():
     circuit = series(R("R1"), parallel(R("R2"), C("C1")), parallel(R("R3"), Q("Q1")))

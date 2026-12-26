@@ -240,6 +240,7 @@ def diagnose_fit(result: CircuitFitResult,
     flags: not_converged / near_boundary / stderr_unavailable / high_stderr /
     high_relative_error（相对 |Z| 的 RMSE >10%）/ high_correlation（|corr|>0.98）/
     residual_structure（相邻频率归一化残差 lag-1 自相关绝对值 > max(0.5, 2.5/√N)）/
+    low_frequency_tail_misfit（最低 20% 频率点的相对残差 RMS >3%）/
     duplicate_tau（两支路 τ 比 <2）/ tau_outside_band（超出频段两端 10 倍之外，提示外推）。
     """
     flags: List[str] = []
@@ -307,6 +308,14 @@ def diagnose_fit(result: CircuitFitResult,
                 if math.isfinite(rho) and abs(rho) >= threshold:
                     add("residual_structure")
                     break
+    if residual.size == z_exp.size and residual.size >= 5:
+        order = np.argsort(result.freq)
+        relative_magnitude = (np.abs(residual[order])
+                              / np.maximum(np.abs(z_exp[order]), 1e-30))
+        tail_count = max(5, residual.size // 5)      # 最低频 20% 点
+        tail_rms = float(np.sqrt(np.mean(relative_magnitude[:tail_count] ** 2)))
+        if math.isfinite(tail_rms) and tail_rms > 0.03:
+            add("low_frequency_tail_misfit")
 
     if circuit is not None:
         try:

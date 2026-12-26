@@ -9,6 +9,26 @@
 
 ## Unreleased
 
+### 修复 Nyquist 右端低频下垂：tail flag + 更深的 Thorough 搜索
+
+* 新增 `low_frequency_tail_misfit` 诊断 flag：最低 20% 频率点的相对残差 RMS >3% 时触发；
+  HTML 报告补充中文解释（缺少串联 C/CPE、有限扩散等低频元件，或搜索预算不足）。
+* `Thorough topology search` 搜索预算加深：max_elements 8→10、max_rounds 2→3、
+  max_evaluated 100→160、refine_starts 16→32（max_parameters=12、beam_width=4、
+  finalists=8 保持）；本机 EIS-p-1 实测 98.5 s，允许 9~10 元件模型以补上低频支路。
+  标准模式不变（6/10/1轮/64/16）。
+* 界面 Auto Build 的对策建议新增：出现 `low_frequency_tail_misfit` 时提示 Nyquist 右端
+  最低频 20% 点相对 RMS >3%，建议开 Thorough search 自动扩展更多元件组合。
+* EIS-p-1 验证（Modulus、DRT hints 关）：
+  - 旧 Thorough 第一 `L1+RC+2RQ+Rs`（8 元件/10 参数）：R²=0.998367、rel. RMSE=1.947%、
+    BIC=-1184.485，Nyquist 右端 0.1212 Hz 拟合 −Im=1102 vs 实测 1281（最低20%相对 RMS 3.47%、
+    最大5.63%）；新 flag 命中其 `low_frequency_tail_misfit`；
+  - 新 Thorough 第一 `L1+2×RC+2×RQ+Rs`（10 元件/12 参数）：BIC=-1356.209、R²=0.999690、
+    rel. RMSE=1.036%、最低20%相对 RMS 1.43%、0.1212 Hz 拟合 −Im=1273 vs 实测 1281；
+    仍 flags residual_structure（非完美，但右端不再下垂）。
+* 测试：diagnose_fit 的新 flag（人为抬高最低频 20% 残差）、HTML 报告的 flag 说明、
+  Thorough 配置值（10/12/3/4/160/8/32）更新断言。README/使用手册/CODE_REVIEW §88。
+
 ### EIS 拟合贴合度诊断与 Thorough 搜索
 
 * 新增诊断 flag `high_relative_error`（`rmse_rel >10%`，即对 |Z| 的 RMSE 归一化）：

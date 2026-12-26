@@ -370,8 +370,9 @@ class ModCircuitFit(QWidget):
         self.cb_auto_thorough = QCheckBox("Thorough topology search (more elements, slower)")
         self.cb_auto_thorough.setChecked(False)
         self.cb_auto_thorough.setToolTip(
-            "更充分的搜索：max_elements=8、max_parameters=12、2 轮邻域扩展、"
-            "最多评估 100 个拓扑（标准为 6/10/1 轮/64）。后台运行，通常更慢但可能找到更贴合的模型。")
+            "更充分的搜索：max_elements=10、max_parameters=12、3 轮邻域扩展、"
+            "最多评估 160 个拓扑、精修 32 起点（标准为 6/10/1 轮/64/16）。"
+            "允许 9~10 元件模型，可补上低频右端；后台运行，通常约 1~2 分钟。")
         ga.addWidget(self.cb_auto_thorough)
 
         self.table_candidates = QTableWidget(0, 5)
@@ -618,12 +619,13 @@ class ModCircuitFit(QWidget):
         return CircuitSearchConfig(
             weighting=self.dd_weighting.currentData(),
             loss="linear",                     # BIC/AICc 只用于 linear 损失
-            max_rounds=(2 if thorough else 1) if expand else 0,
-            max_elements=8 if thorough else 6,
+            max_rounds=(3 if thorough else 1) if expand else 0,
+            max_elements=10 if thorough else 6,
             max_parameters=12 if thorough else 10,
             beam_width=4 if thorough else 3,
-            max_evaluated=100 if thorough else 64,
+            max_evaluated=160 if thorough else 64,
             finalists=8 if thorough else 5,
+            refine_starts=32 if thorough else 16,
             use_drt_hints=self.cb_auto_drt.isChecked(),
         )
 
@@ -692,8 +694,8 @@ class ModCircuitFit(QWidget):
         self._set_auto_running(True)
         if self.cb_auto_thorough.isChecked():
             self.lbl_auto_status.setText(
-                "Thorough search: more elements / 2 expansion rounds in background ... "
-                "(typical 30–90 s; click Cancel to stop)")
+                "Thorough search: more elements / 3 expansion rounds in background ... "
+                "(typical 1–2 min; click Cancel to stop)")
         else:
             self.lbl_auto_status.setText(
                 "Searching 15 seed circuits + automatic neighbors in background ... "
@@ -775,6 +777,9 @@ class ModCircuitFit(QWidget):
                          "让拟合兼顾高频低阻抗点的相对误差")
         if "residual_structure" in flags:
             notes.append("残差仍有系统结构；可勾选 Thorough topology search 比较更多元件拓扑")
+        if "low_frequency_tail_misfit" in flags:
+            notes.append("Nyquist 右端（最低频 20% 点）相对残差 RMS >3%，可能缺少串联 C/CPE "
+                         "或有限扩散等低频元件；勾选 Thorough topology search 自动扩展更多元件组合")
         return "⚠ " + "；".join(notes) if notes else ""
 
     def _on_auto_search_done(self, result: CircuitSearchResult):

@@ -6158,3 +6158,106 @@ flags=high_stderr, high_correlation, residual_structure）。看起来 R² 极�
 * `high_relative_error` 的 10% 阈值是工程提示，不是统计检验；不同实验应用可调整/忽略。
 * Thorough 会将搜索空间和运行时间显著增大（本机 EIS-p-1 约 58 s），且增加候选的 flags
   需要仔细检查；它只做更多元件/轮次搜索，不是任意拓扑全局枚举。
+
+---
+
+# 88. Nyquist 右端低频下垂：Thorough 搜索的元件/轮次上限 + tail 诊断
+
+## 88.1 截图复现与根因
+
+用户截图配置：EIS-p-1.csv，Modulus，DRT hints 关，Thorough topology search 开。
+自动第一是 `L1 + (C1∥R3) + (Q1∥R1) + (Q2∥R2) + Rs`（8 元件/10 参数），
+BIC=-1184.485、R²=0.998367、rel. RMSE=1.947%，flags=residual_structure。
+整体指标很好，但 Nyquist 右端（最低频几个点）实测仍在上翘，橙色拟合线却向下弯：
+
+| 最低频附近 | 实测 -Im | 拟合 -Im | 残差 |
+|---|---:|---:|---:|
+| 0.1212 Hz | 1281.0 Ω | 1101.9 Ω | 拟合低 14.0% |
+| 0.1468 Hz | 1224.0 Ω | 1111.7 Ω | 拟合低 9.2% |
+| 0.1778 Hz | 1169.0 Ω | 1109.6 Ω | 拟合低 5.1% |
+
+最低 20% 频率点（14 个）的相对残差 RMS=3.47%、最大=5.63%；整体 rel. RMSE 却只有
+1.947%，R² 为 0.998367——所以只看整体指标/ flags 的 `residual_structure` 不够，右端
+局部失配被平均掉了。
+
+根因：该 8 元件模型为 L + 一个 RC 支路 + 两个 RQ 支路 + Rs，**没有任何串联低频
+电容/CPE/有限扩散元件**；在最低频，几个 R∥Q 都趋向各自 R，总虚部回落、曲线必然向下弯。
+实测右端仍上翘说明需要再加一个低频过程（串联 C/CPE，或额外 RC/扩散支路）。
+
+而在上一版 Thorough 预算 `max_elements=8, max_rounds=2, max_evaluated=100,
+refine_starts=16` 下，top 本身已有 8 个元件，再加一个元件就超过 max_elements=8；
+同时 top 是通过第 2 轮才生成的，再加元件还需要第 3 轮。**不是邻域操作不能生成，而是
+Thorough 的上限不够**。手动给 top 加一个元件可立即验证：
+
+* `L1 + ... + C2`（9 元件/11 参数）：BIC -1266.62、R²=0.999230、rel. RMSE=1.439%，
+  右端 −Im 1225 vs 1281（-4.4%）；
+* `L1 + ... + Q3`（9 元件/12 参数）：BIC -1291.09、R²=0.9994、rel. RMSE=1.299%，
+  右端 −Im 1266 vs 1281（-1.1%），但有 high_stderr/high_correlation。
+
+## 88.2 修复：加深 Thorough 预算并让“右端不贴合”可见
+
+### 搜索配置
+
+`_build_auto_config()` 的 Thorough 分支（默认关，标准模式不变）：
+
+| 项 | 旧 Thorough | 新 Thorough |
+|---|---:|---:|
+| max_elements | 8 | **10** |
+| max_parameters | 12 | 12 |
+| max_rounds | 2 | **3** |
+| beam_width | 4 | 4 |
+| max_evaluated | 100 | **160** |
+| finalists | 8 | 8 |
+| refine_starts | 16（默认） | **32** |
+
+`max_elements=10`/`max_rounds=3` 允许 top-8 元件候选在下一轮加第 9、10 个低频元件；
+`refine_starts=32` 也重要：同一个 10 元件候选，16 起点时只到 BIC ≈−1320，32 起点后
+到 −1356.21（不同局部极小）。标准模式仍 6/10/1/64/16，约 10~35 s；新 Thorough 在本机
+EIS-p-1 实测 98.5 s（94 个筛选 + 8 个精修，3 轮），后台运行可取消。
+
+新 Thorough 自动第一（EIS-p-1，Modulus，DRT hints 关）：
+`L1 + (C1∥R3) + (C2∥R4) + (Q1∥R1) + (Q2∥R2) + Rs`（10 元件/12 参数）
+BIC=-1356.209、ΔBIC=0（比旧 top −1184.485 改善 171.7）、R²=0.999690、
+rel. RMSE=1.036%、最低 20% 相对残差 RMS=1.43%、最大=2.22%；
+最低点 0.1212 Hz：实测 −Im 1281，拟合 1273（相对 |Z| 残差 0.21%），右端下垂消失。
+flags 只剩 residual_structure——残差仍有轻微系统结构，**不是完美拟合**，但用户指出的
+右端问题已明显修复。旧 top 在新诊断下会得到 `low_frequency_tail_misfit` flag。
+
+候选对照（同数据/Modulus/无 DRT hints）：
+
+| 候选 | p | BIC | R² | rel.RMSE | 最低20% rms | 最低点 -Im 实测→拟合 |
+|---|---:|---:|---:|---:|---:|---:|
+| 旧 top `L1+RC+2RQ+Rs` | 10 | -1184.49 | 0.998367 | 1.947% | 3.47% | 1281 → 1102 |
+| 新 top `L1+2RC+2RQ+Rs` | 12 | -1356.21 | 0.999690 | 1.036% | 1.43% | 1281 → 1273 |
+
+### 诊断与提示
+
+1. `diagnose_fit` 新增 `low_frequency_tail_misfit`：把残差按频率升序，取最低 20% 的
+   频点（至少 5 个），`tail_rms = sqrt(mean((|r|/|Z_exp|)^2))`；`tail_rms >0.03` 时加 flag。
+   这是对“整体 rel.RMSE 不错但 Nyquist 右端翘尾”的局部警告，不自动淘汰候选。
+   `FLAG_EXPLANATIONS`（HTML 报告）加入中文解释：最低 20% 频率点相对 RMS >3%，可能缺
+   串联 C/CPE、有限扩散等低频元件，或搜索预算不足。
+2. `_quality_advice`：出现该 flag 时明确写“Nyquist 右端（最低频20%点）相对残差 RMS >3%，
+   可能缺少串联 C/CPE 或有限扩散等低频元件；勾选 Thorough topology search 自动扩展更多
+   元件组合”。
+3. UI Thorough 的 tooltip/状态文案更新为 10/12/3/4/160/8/32 与“约 1~2 分钟”；测试的
+   Thorough 配置断言同步更新。报告和 README/使用手册都记录该 flag。
+4. 新增诊断测试：人为把最低 20% 频点残差改成 0.05·|Z|，断言
+   `low_frequency_tail_misfit` 被触发；报告测试检查该 flag 的中文说明。之前
+   `high_relative_error` 的覆盖保持。
+
+全量回归：`python -m pytest -c tests\pytest.ini -m "slow or not slow" -q --tb=short`
+—— **通过**：850 项（848 passed、1 xfailed、1 skipped），退出码 0。
+`tools/lint_probe.py` 0/0/0；本轮电路/搜索/报告/UI/布局定向测试全部通过。
+
+## 88.3 边界
+
+* 新 Thorough 的 10 元件/12 参数模型仍 `residual_structure`；不能宣称完美，也不能自动
+  断言物理上存在恰好 2 个 RC+2 个 RQ；参数（如 C1/R3、C2/R4 两组）可能相关，见 flags。
+  需要结合实验机理、参数合理性、重复测量与更多数据判断。
+* 增加 max_elements/max_rounds/refine_starts 会增加搜索空间和局部极小，虽然 BIC 惩罚参数，
+  仍然不是全局最优保证；本机 72 点谱 98.5 s，其他数据可能更久。标准模式仍是快速默认。
+* `low_frequency_tail_misfit` 3% 阈值是工程诊断；噪声大/数据本身漂移时 tail RMS 也可能高，
+  不能仅凭 flag 断定模型缺项；最小/最大频率范围改变时最低 20% 点的实际位置会变。
+* Thorough 是有限邻域（加/换一个元件）3 轮，不是任意嵌套图枚举；如果右端物理过程
+  需要 Gerischer/传输线/更高阶扩散，现有 DSL 仍表达不了，需未来扩展元件库。

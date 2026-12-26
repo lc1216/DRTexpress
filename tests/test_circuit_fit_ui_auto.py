@@ -48,11 +48,12 @@ def test_module_has_extended_circuit_presets_and_can_fit_one(qapp, tmp_workdir):
     module.cb_auto_thorough.setChecked(True)
     thorough = module._build_auto_config()
     assert (thorough.max_elements, thorough.max_parameters, thorough.max_rounds,
-            thorough.beam_width, thorough.max_evaluated, thorough.finalists) == (8, 12, 2, 4, 100, 8)
+            thorough.beam_width, thorough.max_evaluated, thorough.finalists,
+            thorough.refine_starts) == (10, 12, 3, 4, 160, 8, 32)
     module.cb_auto_thorough.setChecked(False)
     standard = module._build_auto_config()
     assert (standard.max_elements, standard.max_parameters, standard.max_rounds,
-            standard.max_evaluated) == (6, 10, 1, 64)
+            standard.max_evaluated, standard.refine_starts) == (6, 10, 1, 64, 16)
 
     # L + R(RQ)：通用 DSL 预设，走 fit_network 而不是旧的命名模型
     preset = seeds[7]

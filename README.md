@@ -559,8 +559,9 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
    已完成的候选会保留。默认预算下 72 点 Cs 谱本机约 10~35 秒，界面不会卡住。
 2. 可选项：`Auto neighbor expansion`（默认开，束搜索邻域）、`DRT τ hints`（默认关；从默认 DRT 的
    γ 局部峰额外提供 τ 初值提示，会增加耗时）与 `Thorough topology search`（默认关；允许更多
-   元件 `max_elements=8`、更多参数 `max_parameters=12`、2 轮扩展、最多 100 个候选、finalists=8；
-   本机 72 点 Cs 谱常见 30~90 秒，后台运行，可取消）。标准模式为 6 / 10 / 1 轮 / 64 个候选。
+   元件 `max_elements=10`、更多参数 `max_parameters=12`、3 轮扩展、最多 160 个候选、
+   finalists=8、精修 32 起点；本机 72 点 Cs 谱常见约 1~2 分钟（EIS-p-1 实测 98.5 秒），
+   后台运行，可取消）。标准模式为 6 / 10 / 1 轮 / 64 个候选 / 16 精修起点。
 3. 完成后 `Candidates` 表列出 `# / Circuit / BIC / R² / p`；**点击任意候选行**，左侧 `Fit Results`
    与右侧 Nyquist/Bode/Residuals 切到该候选，下方详情显示完整公式、BIC、ΔBIC、AICc、**rel. RMSE**、
    feasible、refined、origin 与 **flags**（warning）。表格可滚动查看前若干名。
@@ -583,8 +584,16 @@ GUI 批处理面板勾选 `Resume`（命令行 `--resume`）后：
 EIS-p-1（DRT hints 开）：Uniform 的自动第一 `R²=0.999786` 但 `rel. RMSE=25.45%`，
 `Rs=0.18±2.52 Ω`、实测高频 Re=4.99 Ω 而拟合 1.42 Ω；切回 Modulus 后同数据
 `R²=0.999162`、`rel. RMSE=3.45%`、`Rs=4.34 Ω`，高频点正常。再开 Thorough + Modulus
-可找到 8 元件/10 参数模型，`rel. RMSE=2.11%`、BIC 从 -1024.48 降到 -1161.17，
-但残差仍有 `residual_structure`，并非完美。
+可找到 `L1 + 2×RC + 2×RQ + Rs`（10 元件/12 参数）模型，`R²=0.999690`、`rel. RMSE=1.036%`、
+BIC −1356.209（从标准 Modulus 的 −1024.48 改善），最低 20% 频率点的相对残差 RMS 1.43%，
+Nyquist 右端 0.1212 Hz 实测 −Im=1281 而拟合 1273（之前右端拟合 1102、明显下垂的问题解决）；
+仍有 `residual_structure`，并非完美。
+
+**Nyquist 右端下垂**：如果最低频 20% 点的相对残差 RMS >3%，`diagnose_fit` 会给出
+`low_frequency_tail_misfit` flag；界面建议开 `Thorough topology search`。原理是该模型缺少
+低频上翘元件（串联 C/CPE、有限扩散等）或有 RC/RQ 时间常数组成不匹配。此前 8 元件/10 参数
+模型 `L1 + RC + 2RQ + Rs` 的右端 0.1212 Hz 拟合 −Im=1102 vs 实测 1281（最低 20% 点 rms 3.47%、
+最大 5.63%），被此 flag 命中；新的 Thorough 预算允许 9~10 元件，才加入低频 RC 支路而修复右端。
 
 #### 注意：
 
@@ -677,6 +686,7 @@ for line in result.summary_lines(5):
   `stderr_unavailable`、`high_stderr`（相对标准误差 >50%）、`high_relative_error`
   （相对 |Z| 的 RMSE >10%）、`high_correlation`（|相关|>0.98）、
   `residual_structure`（相邻频率归一化残差的 lag-1 自相关 > max(0.5, 2.5/√N)）、
+  `low_frequency_tail_misfit`（最低 20% 频率点的相对残差 RMS >3%，即 Nyquist 右端不贴合）、
   `duplicate_tau`（支路 τ 比值 <2）、`tau_outside_band`（τ 超出测量频段两端 10 倍）。
   `flags` 是警告不是自动淘汰；BIC 第一仍需检查残差与物理意义。
 * **DRT 提示**：默认搜索直接由 EIS 的频段、`-Z''` 局部峰等估计初值，`use_drt_hints=False`；
